@@ -21,7 +21,8 @@ public sealed record PendingConfirmation(
     string Summary,
     string Reason,
     string CommandPreview,
-    RectD? TargetRect = null);
+    RectD? TargetRect = null,
+    bool AllowSessionRemember = true);
 
 public sealed record PermissionStatus(
     bool Microphone = false,
@@ -122,8 +123,11 @@ public sealed record SafetyRisk(
     string Summary,
     string Preview,
     bool HardBlocked = false,
-    RectD? TargetRect = null)
+    RectD? TargetRect = null,
+    bool AllowSessionRemember = true,
+    string? FullPayload = null)
 {
+    public bool AllowSessionRemember { get; init; } = !HardBlocked && AllowSessionRemember;
     public SafetyRisk WithTargetRect(RectD? rect) => this with { TargetRect = rect ?? TargetRect };
 }
 

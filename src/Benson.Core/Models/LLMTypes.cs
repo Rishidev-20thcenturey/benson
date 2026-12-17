@@ -99,6 +99,9 @@ public sealed record ActionStep
     [JsonPropertyName("command")] public string? Command { get; init; }
     [JsonPropertyName("ms")] public int? Ms { get; init; }
     [JsonPropertyName("label")] public string? Label { get; init; }
+    [JsonPropertyName("kind")] public string? Kind { get; init; }
+    [JsonPropertyName("color")] public string? Color { get; init; }
+    [JsonPropertyName("persist")] public bool? Persist { get; init; }
     [JsonPropertyName("steps")] public List<GuideStepSpec>? Steps { get; init; }
     [JsonPropertyName("condition")] public string? Condition { get; init; }
     [JsonPropertyName("then_command")] public string? ThenCommand { get; init; }
@@ -172,4 +175,6 @@ public interface IJarvisLLMClient
     void PrewarmConnection(string? customBaseUrl = null);
     Task<LLMResponseResult> ExecutePlanAsync(LLMRequestPayload payload, CancellationToken ct = default);
     Task<LLMResponseResult> ExecutePlanStreamingAsync(LLMRequestPayload payload, Action<ActionStep> onActionReady, CancellationToken ct = default);
+    Task<LLMResponseResult> ExecutePlanStreamingAsync(LLMRequestPayload payload, Action<ActionStep> onActionReady, Action<string>? onSayDelta, CancellationToken ct = default) =>
+        ExecutePlanStreamingAsync(payload, onActionReady, ct);
 }

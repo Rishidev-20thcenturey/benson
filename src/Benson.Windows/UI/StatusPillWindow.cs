@@ -71,6 +71,8 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
     private readonly WpfControls.TextBlock _confirmReasonText;
     private readonly WpfControls.Border _confirmPreviewBorder;
     private readonly WpfControls.TextBlock _confirmPreviewText;
+    private readonly WpfControls.Button _confirmSessionBtn;
+    private readonly WpfControls.TextBlock _confirmVoiceHint;
 
     private static readonly TimeSpan ConfirmationClickCooldown = TimeSpan.FromMilliseconds(300);
 
@@ -134,7 +136,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         (_pipCardButton, _pipTitleText, _pipImage) = BuildPipCard();
 
         // 6. Confirm popover card
-        (_confirmCard, _confirmSummaryText, _confirmReasonText, _confirmPreviewBorder, _confirmPreviewText) = BuildConfirmCard();
+        (_confirmCard, _confirmSummaryText, _confirmReasonText, _confirmPreviewBorder, _confirmPreviewText, _confirmSessionBtn, _confirmVoiceHint) = BuildConfirmCard();
 
         _rootStack = new WpfControls.StackPanel
         {
@@ -303,6 +305,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             case nameof(AppState.ScreenRecordingCountdown):
             case nameof(AppState.LiveStatusText):
             case nameof(AppState.StealthOnScreenShare):
+            case nameof(AppState.RequireVoiceConfirmation):
                 SyncNow();
                 break;
         }
@@ -399,6 +402,9 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             bool hasPreview = !string.IsNullOrWhiteSpace(pending.CommandPreview);
             _confirmPreviewBorder.Visibility = hasPreview ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _confirmPreviewText.Text = pending.CommandPreview;
+
+            _confirmSessionBtn.Visibility = pending.AllowSessionRemember ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _confirmVoiceHint.Visibility = _appState.RequireVoiceConfirmation ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
         }
         else if (guideActive && phase == JarvisPhase.Sleeping && !isRecActive)
         {
@@ -976,71 +982,129 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         return (btn, title, img);
     }
 
-    private (WpfControls.Border, WpfControls.TextBlock, WpfControls.TextBlock, WpfControls.Border, WpfControls.TextBlock) BuildConfirmCard()
+    private (WpfControls.Border, WpfControls.TextBlock, WpfControls.TextBlock, WpfControls.Border, WpfControls.TextBlock, WpfControls.Button, WpfControls.TextBlock) BuildConfirmCard()
     {
         var stack = new WpfControls.StackPanel
         {
             Orientation = WpfControls.Orientation.Vertical
         };
 
+        // Header row: 28x28 amber shield badge + summary & reason
+        var headerGrid = new WpfControls.Grid();
+        headerGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+
+        var shieldGeom = WpfHelpers.Freeze(WpfMedia.Geometry.Parse("M 7,1 L 13,3.2 V 7.4 C 13,11.1 10.4,13.9 7,15 C 3.6,13.9 1,11.1 1,7.4 V 3.2 Z"));
+        var shieldIcon = new WpfShapes.Path
+        {
+            Data = shieldGeom,
+            Width = 13,
+            Height = 14,
+            Stretch = WpfMedia.Stretch.Uniform,
+            Fill = WpfHelpers.BrushOf(WpfMedia.Color.FromRgb(255, 199, 92)),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        var shieldBadge = new WpfControls.Border
+        {
+            Width = 28,
+            Height = 28,
+            CornerRadius = new Wpf.CornerRadius(14),
+            Background = WpfHelpers.BrushOf(WpfMedia.Color.FromRgb(255, 189, 77), 0.16),
+            BorderBrush = WpfHelpers.BrushOf(WpfMedia.Color.FromRgb(255, 199, 92), 0.28),
+            BorderThickness = new Wpf.Thickness(0.75),
+            VerticalAlignment = Wpf.VerticalAlignment.Top,
+            Margin = new Wpf.Thickness(0, 1, 10, 0),
+            Child = shieldIcon
+        };
+        WpfControls.Grid.SetColumn(shieldBadge, 0);
+
+        var titleStack = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Vertical,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+
         var summary = new WpfControls.TextBlock
         {
             FontFamily = WpfHelpers.UiFont,
-            FontSize = 12.5,
+            FontSize = 13,
             FontWeight = Wpf.FontWeights.SemiBold,
             Foreground = WpfHelpers.WhiteBrush,
             TextWrapping = Wpf.TextWrapping.Wrap,
             TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
-            MaxHeight = 36
+            MaxHeight = 38
         };
 
         var reason = new WpfControls.TextBlock
         {
             FontFamily = WpfHelpers.UiFont,
-            FontSize = 11,
+            FontSize = 11.2,
             FontWeight = Wpf.FontWeights.Medium,
-            Foreground = WpfHelpers.HexBrush("#FFBD57"),
+            Foreground = WpfHelpers.HexBrush("#FFD078"),
             TextWrapping = Wpf.TextWrapping.Wrap,
             TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
-            MaxHeight = 32,
-            Margin = new Wpf.Thickness(0, 4, 0, 0)
+            MaxHeight = 34,
+            Margin = new Wpf.Thickness(0, 2.5, 0, 0)
         };
+        titleStack.Children.Add(summary);
+        titleStack.Children.Add(reason);
+        WpfControls.Grid.SetColumn(titleStack, 1);
+
+        headerGrid.Children.Add(shieldBadge);
+        headerGrid.Children.Add(titleStack);
 
         var previewText = new WpfControls.TextBlock
         {
             FontFamily = WpfHelpers.MonoFont,
             FontSize = 10.5,
-            Foreground = WpfHelpers.HexBrush("#D1FFFFFF"),
+            Foreground = WpfHelpers.HexBrush("#D6FFFFFF"),
             TextWrapping = Wpf.TextWrapping.Wrap,
             TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
-            MaxHeight = 46
+            MaxHeight = 52
         };
-        var previewBorder = WpfHelpers.MakeRoundedBorder(
-            child: previewText,
-            cornerRadius: 7,
-            background: WpfHelpers.HexBrush("#14FFFFFF"),
-            padding: new Wpf.Thickness(7, 4, 7, 4));
-        previewBorder.Margin = new Wpf.Thickness(0, 5, 0, 0);
-
-        var btnRow = new WpfControls.StackPanel
+        var previewBorder = new WpfControls.Border
         {
-            Orientation = WpfControls.Orientation.Horizontal,
-            HorizontalAlignment = Wpf.HorizontalAlignment.Right,
-            Margin = new Wpf.Thickness(0, 8, 0, 0)
+            CornerRadius = new Wpf.CornerRadius(8),
+            Background = WpfHelpers.HexBrush("#0FFFFFFF"),
+            BorderBrush = WpfHelpers.HexBrush("#17FFFFFF"),
+            BorderThickness = new Wpf.Thickness(0.75),
+            Padding = new Wpf.Thickness(9, 6, 9, 6),
+            Margin = new Wpf.Thickness(0, 9, 0, 0),
+            Child = previewText
         };
+
+        var divider = new WpfControls.Border
+        {
+            Height = 0.75,
+            Background = WpfHelpers.HexBrush("#17FFFFFF"),
+            Margin = new Wpf.Thickness(0, 10, 0, 9)
+        };
+
+        var btnGrid = new WpfControls.Grid();
+        btnGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        btnGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        btnGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
 
         var cancelBtn = WpfHelpers.MakeModernButton(
             content: "Cancel",
             onClick: () => _onResolveConfirmation(false, false),
-            cornerRadius: 12,
-            padding: new Wpf.Thickness(10, 4.5, 10, 4.5),
-            background: WpfHelpers.HexBrush("#24FFFFFF"),
-            hoverBackground: WpfHelpers.HexBrush("#38FFFFFF"),
+            cornerRadius: 13,
+            padding: new Wpf.Thickness(12, 5, 12, 5),
+            background: WpfHelpers.HexBrush("#14FFFFFF"),
+            hoverBackground: WpfHelpers.HexBrush("#24FFFFFF"),
             foreground: WpfHelpers.HexBrush("#D9FFFFFF"),
-            borderBrush: WpfHelpers.TransparentBrush,
+            borderBrush: WpfHelpers.HexBrush("#1AFFFFFF"),
+            borderThickness: 0.75,
             fontSize: 11.5,
             focusable: false);
-        cancelBtn.Margin = new Wpf.Thickness(0, 0, 6, 0);
+        WpfControls.Grid.SetColumn(cancelBtn, 0);
+
+        var rightBtns = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Horizontal,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Right
+        };
 
         var sessionBtn = WpfHelpers.MakeModernButton(
             content: "This session",
@@ -1049,12 +1113,13 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
                 if (CanAcceptConfirmationApproval())
                     _onResolveConfirmation(true, true);
             },
-            cornerRadius: 12,
-            padding: new Wpf.Thickness(10, 4.5, 10, 4.5),
-            background: WpfHelpers.HexBrush("#2E63B3FF"),
-            hoverBackground: WpfHelpers.HexBrush("#4A63B3FF"),
-            foreground: WpfHelpers.HexBrush("#FF80CCFF"),
-            borderBrush: WpfHelpers.TransparentBrush,
+            cornerRadius: 13,
+            padding: new Wpf.Thickness(11, 5, 11, 5),
+            background: WpfHelpers.HexBrush("#1C63B3FF"),
+            hoverBackground: WpfHelpers.HexBrush("#3063B3FF"),
+            foreground: WpfHelpers.HexBrush("#FF94D2FF"),
+            borderBrush: WpfHelpers.HexBrush("#3363B3FF"),
+            borderThickness: 0.75,
             fontSize: 11,
             focusable: false);
         sessionBtn.Margin = new Wpf.Thickness(0, 0, 6, 0);
@@ -1066,48 +1131,69 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
                 if (CanAcceptConfirmationApproval())
                     _onResolveConfirmation(true, false);
             },
-            cornerRadius: 12,
-            padding: new Wpf.Thickness(12, 4.5, 12, 4.5),
-            background: WpfHelpers.HexBrush("#FF24B361"),
-            hoverBackground: WpfHelpers.HexBrush("#FF2CC96F"),
-            pressedBackground: WpfHelpers.HexBrush("#FF1C9650"),
-            foreground: WpfHelpers.WhiteBrush,
+            cornerRadius: 13,
+            padding: new Wpf.Thickness(14, 5, 14, 5),
+            background: WpfHelpers.HexBrush("#F5FFFFFF"),
+            hoverBackground: WpfHelpers.WhiteBrush,
+            pressedBackground: WpfHelpers.HexBrush("#FFDCE0E6"),
+            foreground: WpfHelpers.HexBrush("#FF0F1217"),
             borderBrush: WpfHelpers.TransparentBrush,
+            borderThickness: 0,
             fontSize: 11.5,
             focusable: false);
+        confirmBtn.FontWeight = Wpf.FontWeights.SemiBold;
 
-        btnRow.Children.Add(cancelBtn);
-        btnRow.Children.Add(sessionBtn);
-        btnRow.Children.Add(confirmBtn);
+        rightBtns.Children.Add(sessionBtn);
+        rightBtns.Children.Add(confirmBtn);
+        WpfControls.Grid.SetColumn(rightBtns, 2);
+
+        btnGrid.Children.Add(cancelBtn);
+        btnGrid.Children.Add(rightBtns);
 
         var voiceHint = new WpfControls.TextBlock
         {
-            Text = "Say \"confirm\" to approve or \"cancel\" to stop",
+            Text = "Or say \"confirm\" or \"cancel\"",
             FontFamily = WpfHelpers.UiFont,
             FontSize = 10,
-            Foreground = WpfHelpers.HexBrush("#80FFFFFF"),
-            Margin = new Wpf.Thickness(0, 6, 0, 0),
-            HorizontalAlignment = Wpf.HorizontalAlignment.Right
+            Foreground = WpfHelpers.HexBrush("#6EFFFFFF"),
+            Margin = new Wpf.Thickness(0, 8, 0, 0),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center
         };
 
-        stack.Children.Add(summary);
-        stack.Children.Add(reason);
+        stack.Children.Add(headerGrid);
         stack.Children.Add(previewBorder);
-        stack.Children.Add(btnRow);
+        stack.Children.Add(divider);
+        stack.Children.Add(btnGrid);
         stack.Children.Add(voiceHint);
 
-        var card = WpfHelpers.MakeRoundedBorder(
-            child: stack,
-            cornerRadius: 18,
-            background: WpfHelpers.HexBrush("#EB0A0B0E"),
-            borderBrush: WpfHelpers.HexBrush("#8CFFB340"),
-            borderThickness: 1.0,
-            padding: new Wpf.Thickness(14, 10, 14, 9),
-            effect: WpfHelpers.MakeShadow(blurRadius: 16, shadowDepth: 6, opacity: 0.36));
-        card.Width = 344;
-        card.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
-        card.Visibility = Wpf.Visibility.Collapsed;
-        return (card, summary, reason, previewBorder, previewText);
+        var cardBg = new WpfMedia.LinearGradientBrush(
+            WpfHelpers.Rgba(23, 26, 33, 0.94),
+            WpfHelpers.Rgba(13, 15, 20, 0.96),
+            new Wpf.Point(0, 0),
+            new Wpf.Point(0, 1));
+        WpfHelpers.Freeze(cardBg);
+
+        var cardBorder = new WpfMedia.LinearGradientBrush(
+            WpfHelpers.Rgba(255, 255, 255, 0.22),
+            WpfHelpers.Rgba(255, 255, 255, 0.08),
+            new Wpf.Point(0, 0),
+            new Wpf.Point(0, 1));
+        WpfHelpers.Freeze(cardBorder);
+
+        var card = new WpfControls.Border
+        {
+            CornerRadius = new Wpf.CornerRadius(20),
+            Background = cardBg,
+            BorderBrush = cardBorder,
+            BorderThickness = new Wpf.Thickness(0.9),
+            Padding = new Wpf.Thickness(15, 13, 15, 12),
+            Width = 344,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            Visibility = Wpf.Visibility.Collapsed,
+            Effect = WpfHelpers.MakeShadow(blurRadius: 20, shadowDepth: 8, opacity: 0.44),
+            Child = stack
+        };
+        return (card, summary, reason, previewBorder, previewText, sessionBtn, voiceHint);
     }
 
     private bool CanAcceptConfirmationApproval() =>

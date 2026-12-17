@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
@@ -6,6 +7,7 @@ using System.Security.Authentication;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Benson.Core.Models;
 using Benson.Core.Security;
@@ -223,4 +225,56 @@ public static class LlmNetworking
 
     internal static StringContent CreateJsonContent(string json) =>
         new(json, Encoding.UTF8, "application/json");
+
+    /// <summary>
+    /// Serializes a <see cref="JsonNode"/> with all object keys sorted deterministically
+    /// (<see cref="StringComparer.Ordinal"/>) and relaxed escaping so provider prompt-cache prefixes stay byte-identical.
+    /// </summary>
+    public static string SerializeSortedJson(JsonNode? node)
+    {
+        var buffer = new ArrayBufferWriter<byte>(1024);
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            Indented = false
+        }))
+        {
+            WriteSortedNode(writer, node);
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    private static void WriteSortedNode(Utf8JsonWriter writer, JsonNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                writer.WriteNullValue();
+                break;
+            case JsonObject obj:
+            {
+                writer.WriteStartObject();
+                var entries = new List<KeyValuePair<string, JsonNode?>>(obj.Count);
+                foreach (var kvp in obj)
+                    entries.Add(kvp);
+                entries.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
+                foreach (var kvp in entries)
+                {
+                    writer.WritePropertyName(kvp.Key);
+                    WriteSortedNode(writer, kvp.Value);
+                }
+                writer.WriteEndObject();
+                break;
+            }
+            case JsonArray arr:
+                writer.WriteStartArray();
+                foreach (var item in arr)
+                    WriteSortedNode(writer, item);
+                writer.WriteEndArray();
+                break;
+            default:
+                node.WriteTo(writer, JsonOptions);
+                break;
+        }
+    }
 }

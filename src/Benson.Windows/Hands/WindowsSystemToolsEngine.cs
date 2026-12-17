@@ -884,7 +884,9 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
                 val.ValueKind == JsonValueKind.String)
             {
                 string trimmed = PrivacyRedactor.RedactText((val.GetString() ?? string.Empty).Trim());
-                return trimmed.Length > 0 ? "Interactive Browser DOM (viewport px):\n" + trimmed : null;
+                return trimmed.Length > 0
+                    ? "Interactive Browser DOM (viewport CSS px - reference only; use screenshot px for click/annotate):\n" + trimmed
+                    : null;
             }
         }
         catch
@@ -914,7 +916,12 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             TimeSpan.FromSeconds(3),
             ct).ConfigureAwait(false);
 
-        if (!ok) return new ToolExecResult(false, PrivacyRedactor.RedactText(errOrSummary));
+        if (!ok)
+        {
+            string err = PrivacyRedactor.RedactText(errOrSummary);
+            if (err.Length > 3000) err = err[..3000];
+            return new ToolExecResult(false, err);
+        }
         string output = PrivacyRedactor.RedactText(fullJson ?? errOrSummary);
         if (output.Length > 3000) output = output[..3000];
         return new ToolExecResult(true, output);
@@ -1219,7 +1226,7 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
                     continue;
 
                 string rawText = Encoding.UTF8.GetString(msgStream.GetBuffer(), 0, (int)msgStream.Length);
-                var parsed = BrowserUrlHelpers.ExtractCdpResponse(rawText, reqId);
+                var parsed = BrowserUrlHelpers.ExtractCdpResponse(rawText, reqId, MaxCdpMessageBytes);
                 if (!parsed.Matched) continue;
 
                 try
@@ -1254,11 +1261,20 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
     {
         detail = string.Empty;
         bool isRoot = BrowserUrlHelpers.IsRootNavigation(normalizedUrl);
-        string hostBrand = host.Split('.')[0];
-        if (hostBrand.Equals("www", StringComparison.OrdinalIgnoreCase) && host.Split('.').Length > 1)
-        {
-            hostBrand = host.Split('.')[1];
-        }
+        string normHost = host.Trim().ToLowerInvariant();
+        if (normHost.StartsWith("www.", StringComparison.Ordinal) && normHost.IndexOf('.', 4) >= 0)
+            normHost = normHost[4..];
+        else if (normHost.StartsWith("m.", StringComparison.Ordinal) && normHost.IndexOf('.', 2) >= 0)
+            normHost = normHost[2..];
+        bool isBareGoogle = normHost == "google.com";
+        string[] googleSubAppTitles =
+        [
+            "gmail", "google mail", "google docs", "google sheets", "google slides", "google meet",
+            "google drive", "google calendar", "google maps", "google cloud", "google photos",
+            "google keep", "google translate", "google analytics", "google classroom", "google forms",
+            "google chat", "google news", "google finance", "google scholar", "google colab", "google play"
+        ];
+        string hostBrand = normHost.Split('.')[0];
 
         var processes = Process.GetProcesses();
         try
@@ -1287,7 +1303,9 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
                         {
                             var tab = tabs[i];
                             string name = (tab.Current.Name ?? string.Empty).Trim();
-                            if (name.Contains(host, StringComparison.OrdinalIgnoreCase) ||
+                            if (isBareGoogle && googleSubAppTitles.Any(t => name.Contains(t, StringComparison.OrdinalIgnoreCase)))
+                                continue;
+                            if (name.Contains(normHost, StringComparison.OrdinalIgnoreCase) ||
                                 (hostBrand.Length >= 4 && name.Contains(hostBrand, StringComparison.OrdinalIgnoreCase)))
                             {
                                 if (WindowsAccessibilityEngine.TryInvokeElement(tab))

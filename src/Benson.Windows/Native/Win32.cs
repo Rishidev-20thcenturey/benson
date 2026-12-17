@@ -27,6 +27,12 @@ internal static class Win32
     internal const int WH_MOUSE_LL = 14;
     internal const uint WM_QUIT = 0x0012;
     internal const uint WM_SETTINGCHANGE = 0x001A;
+    internal const uint WM_NCHITTEST = 0x0084;
+    internal const int HTCAPTION = 2;
+    internal const int HTSYSMENU = 3;
+    internal const int HTMINBUTTON = 8;
+    internal const int HTMAXBUTTON = 9;
+    internal const int HTCLOSE = 20;
     internal const uint WM_KEYDOWN = 0x0100;
     internal const uint WM_KEYUP = 0x0101;
     internal const uint WM_SYSKEYDOWN = 0x0104;
@@ -504,6 +510,16 @@ internal static class Win32
         uint msg,
         UIntPtr wParam,
         string lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out UIntPtr lpdwResult);
+
+    [DllImport(User32, CharSet = CharSet.Unicode, SetLastError = true)]
+    internal static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd,
+        uint msg,
+        UIntPtr wParam,
+        IntPtr lParam,
         uint fuFlags,
         uint uTimeout,
         out UIntPtr lpdwResult);

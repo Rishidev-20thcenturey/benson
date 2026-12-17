@@ -13,6 +13,11 @@ public static class WakeWordMatcher
         "drivers", "office", "travis", "davis", "chavis", "jovis"
     ];
 
+    public static readonly string[] BensonPhoneticNearMisses =
+    [
+        "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson"
+    ];
+
     private static readonly string[] JarvisVariants =
     [
         "jarvis's", "javis's", "javavis", "jarvish", "jarviss", "jarvice", "charvis",
@@ -20,8 +25,15 @@ public static class WakeWordMatcher
         "gervis", "jovis", "javis", "javas", "chvis", "jarv"
     ];
 
+    private static readonly string[] BensonVariants =
+    [
+        "benson's", "benson", "bensen", "bensin", "bentsen", "bentson"
+    ];
+
     private static readonly HashSet<string> JarvisVariantSet = new(JarvisVariants, StringComparer.Ordinal);
     private static readonly HashSet<string> JarvisNearMissSet = new(PhoneticWakeNearMisses, StringComparer.Ordinal);
+    private static readonly HashSet<string> BensonVariantSet = new(BensonVariants, StringComparer.Ordinal);
+    private static readonly HashSet<string> BensonNearMissSet = new(BensonPhoneticNearMisses, StringComparer.Ordinal);
 
     private static readonly HashSet<string> FuzzyBlockedCommonWords = new(StringComparer.Ordinal)
     {
@@ -69,13 +81,16 @@ public static class WakeWordMatcher
     {
         var baseWord = (wakeWord ?? string.Empty).Trim().ToLowerInvariant();
         if (baseWord == "jarvis") return JarvisVariants;
+        if (baseWord == "benson") return BensonVariants;
         return baseWord.Length == 0 ? [] : [baseWord];
     }
 
     public static IReadOnlyList<string> PhoneticWakeNearMissesFor(string wakeWord)
     {
         var baseWord = (wakeWord ?? string.Empty).Trim().ToLowerInvariant();
-        return baseWord == "jarvis" ? PhoneticWakeNearMisses : [];
+        if (baseWord == "jarvis") return PhoneticWakeNearMisses;
+        if (baseWord == "benson") return BensonPhoneticNearMisses;
+        return [];
     }
 
     internal static string TrimWhitespaceAndPunctuation(string? input, bool includeSymbols = false)
@@ -334,6 +349,11 @@ public static class WakeWordMatcher
         {
             if (JarvisVariantSet.Contains(candLow)) return true;
             if (includeNearMisses && JarvisNearMissSet.Contains(candLow)) return true;
+        }
+        else if (wakeLow == "benson")
+        {
+            if (BensonVariantSet.Contains(candLow)) return true;
+            if (includeNearMisses && BensonNearMissSet.Contains(candLow)) return true;
         }
 
         var cand = NormalizeWakeLetters(candLow);

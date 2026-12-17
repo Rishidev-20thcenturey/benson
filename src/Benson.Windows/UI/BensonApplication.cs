@@ -63,6 +63,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
     private string _lastLiveBufferKey = string.Empty;
     private bool _lastParakeetShouldLoad;
+    private bool _hasStarted;
+    private int _micPollTick;
     private int _shutdownStarted;
     private bool _disposed;
 
@@ -192,7 +194,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             onRemoveParakeet: () => _ = RemoveParakeetAsync(),
             onDownloadSileroVad: () => _ = DownloadSileroVadAsync(),
             onRefreshPermissions: RefreshPermissionsAndMemory,
-            onQuit: RequestQuit);
+            onQuit: RequestQuit,
+            onTryDemo: StartOfflineDemo);
 
         _tray = new TrayIconManager(
             _state,
@@ -217,12 +220,38 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         };
         _memoryPollTimer.Tick += (_, _) =>
         {
-            if (!_disposed && _settings.IsVisible)
+            if (_disposed) return;
+            if (_settings.IsVisible)
             {
                 SampleWorkingSetMb();
                 _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam;
                 _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
                 _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+            }
+            if (_hasStarted && _state.IsWakeListeningEnabled && !_capture.IsRunning && !_state.Permissions.Microphone)
+            {
+                _micPollTick++;
+                if (_micPollTick % 3 == 0)
+                {
+                    try
+                    {
+                        var perms = _tools.CheckPermissions();
+                        if (perms.Microphone)
+                        {
+                            _state.Permissions = perms with
+                            {
+                                Accessibility = _ax.HasPermission && perms.Accessibility,
+                                ScreenRecording = _vision.HasPermission && perms.ScreenRecording
+                            };
+                            StartWakeListenerSafe();
+                        }
+                    }
+                    catch { }
+                }
+            }
+            else
+            {
+                _micPollTick = 0;
             }
         };
 
@@ -252,8 +281,9 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         }
 
         RefreshPermissionsAndMemory();
+        _hasStarted = true;
 
-        if (_state.IsWakeListeningEnabled)
+        if (_state.IsWakeListeningEnabled && !_capture.IsRunning)
             StartWakeListenerSafe();
 
         _tray.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled, _state.IsSessionAwake);
@@ -261,7 +291,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         SyncLiveVisionBuffer();
         _memoryPollTimer.Start();
 
-        if (!_state.HasAnyPrimaryKey)
+        if (!_state.HasUsablePrimaryProvider)
         {
             _firstRunTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Normal, _dispatcher)
             {
@@ -271,7 +301,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             {
                 _firstRunTimer.Stop();
                 _firstRunTimer = null;
-                if (!_disposed && !_state.HasAnyPrimaryKey)
+                if (!_disposed && !_state.HasUsablePrimaryProvider)
                     ShowSettingsWindow();
             };
             _firstRunTimer.Start();
@@ -288,6 +318,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         // WakeAndSttController hooks & events
         _wakeStt.IsTtsSpeaking = () => _tts.IsSpeaking;
         _wakeStt.StopTtsRequested = _tts.Stop;
+        _wakeStt.GetFrontmostApp = () => _ax.GetFrontmostApp();
+        _wakeStt.GetMemorySnippet = () => _memory.LoadPromptSnippet();
         _wakeStt.LiveDictationAcceptCheck = _ =>
         {
             if (_ax.IsSecureInputEnabled()) return false;
@@ -343,6 +375,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
         _wakeStt.IsTtsSpeaking = null;
         _wakeStt.StopTtsRequested = null;
+        _wakeStt.GetFrontmostApp = null;
+        _wakeStt.GetMemorySnippet = null;
         _wakeStt.LiveDictationAcceptCheck = null;
 
         _wakeStt.CommandCommitted -= OnCommandCommitted;
@@ -489,7 +523,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 break;
 
             case nameof(AppState.SttMode):
-                if (_state.SttMode != STTProviderMode.Earlybird)
+                if (!_state.SttMode.UsesEarlybirdTriggerWhenAvailable())
                 {
                     _ = _earlybird.UnloadFromMemoryAsync().ContinueWith(_ =>
                         _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam);
@@ -560,11 +594,22 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         }
     }
 
+    private void StartOfflineDemo()
+    {
+        _settings.HideWindow();
+        if (_orchestrator.HasRunningTask)
+            _orchestrator.EmergencyStop();
+        _state.StartOfflineDemo(WpfHelpers.GetPrimaryScreenInfo().PhysicalBounds);
+        SyncStatusPillNow();
+    }
+
     private void RefreshPermissionsAndMemory()
     {
+        bool micConfirmedAvailable = false;
         try
         {
             var perms = _tools.CheckPermissions();
+            micConfirmedAvailable = perms.Microphone;
             _state.Permissions = perms with
             {
                 Accessibility = _ax.HasPermission && perms.Accessibility,
@@ -579,6 +624,9 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 Accessibility: _ax.HasPermission,
                 ScreenRecording: _vision.HasPermission);
         }
+
+        if (_hasStarted && micConfirmedAvailable && _state.IsWakeListeningEnabled && !_capture.IsRunning)
+            StartWakeListenerSafe();
 
         _state.IsEarlybirdAvailable = EarlybirdLocalStt.IsAvailableOnDisk();
         _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam;
@@ -621,6 +669,10 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         if (_state.IsParakeetDownloading) return;
         _state.IsParakeetDownloading = true;
         _state.ParakeetStatusNote = "Downloading Parakeet accuracy pack\u2026";
+        if (_state.UseSileroVad && !_silero.IsModelCachedOnDisk)
+        {
+            _ = DownloadSileroVadAsync();
+        }
         try
         {
             var progress = new Progress<string>(msg => _state.ParakeetStatusNote = msg);
@@ -731,6 +783,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _firstRunTimer?.Stop(); _firstRunTimer = null; } catch { }
         UnwireEvents();
 
+        try { _state.StopOfflineDemo(); } catch { }
         try { _tts.Stop(); } catch { }
         try { _watcher.StopWatcher(silent: true); } catch { }
         try { _guide.Stop(completed: false); } catch { }

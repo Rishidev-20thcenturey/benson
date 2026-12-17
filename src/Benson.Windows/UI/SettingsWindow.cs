@@ -13,6 +13,8 @@ using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.State;
 using Benson.Windows.Hands;
+using Benson.Windows.Security;
+using Microsoft.Win32;
 using Wpf = System.Windows;
 using WpfControls = System.Windows.Controls;
 using WpfData = System.Windows.Data;
@@ -35,6 +37,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private const int MaxOllamaResponseBytes = 1024 * 1024;
     private const string OllamaBaseUrl = "http://127.0.0.1:11434/v1";
     private const string OllamaTagsUrl = "http://127.0.0.1:11434/api/tags";
+    private const string VercelBaseUrl = "https://ai-gateway.vercel.sh/v1";
+    private const string VercelModelId = "deepseek/deepseek-v4.1-flash-1017-ultrafast";
+    private const string StartupRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string StartupRunValueName = "Benson";
 
     private static readonly HttpClient OllamaHttp = new(new SocketsHttpHandler
     {
@@ -63,6 +69,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly Action _onDownloadSileroVad;
     private readonly Action _onRefreshPermissions;
     private readonly Action _onQuit;
+    private readonly Action? _onTryDemo;
 
     // Header
     private readonly WpfShapes.Ellipse _statusDot;
@@ -94,10 +101,17 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.ProgressBar _micBar;
     private readonly WpfControls.TextBlock _micIcon;
     private readonly WpfControls.TextBlock _lastHeardText;
+    private readonly WpfControls.ComboBox _sttModeCombo;
+    private readonly WpfControls.ComboBoxItem _sttEarlybirdItem;
+    private readonly WpfControls.StackPanel _parakeetStatusPanel;
     private readonly WpfControls.TextBlock _localVoiceStatusText;
     private readonly WpfControls.Button _addParakeetBtn;
     private readonly WpfControls.Button _removeParakeetBtn;
     private readonly WpfControls.TextBlock _parakeetNoteText;
+    private readonly WpfControls.TextBlock _openAISttNoteText;
+    private readonly WpfControls.StackPanel _groqSttPanel;
+    private readonly KeyRowControls _groqKeyRow;
+    private readonly WpfControls.TextBlock _windowsSttNoteText;
     private readonly Dictionary<DarianVoiceChoice, WpfControls.Button> _voiceButtons = [];
     private readonly WpfControls.Button _voicePreviewBtn;
     private readonly WpfControls.TextBlock _voiceNoteText;
@@ -122,6 +136,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     // Advanced Expander
     private readonly WpfControls.CheckBox _useCustomEndpointToggle;
     private readonly WpfControls.StackPanel _customEndpointPanel;
+    private readonly WpfControls.Button _presetVercelBtn;
     private readonly WpfControls.Button _presetOllamaBtn;
     private readonly WpfControls.Button _presetLmStudioBtn;
     private readonly WpfControls.Button _presetOpenRouterBtn;
@@ -149,9 +164,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.TextBlock _historyTurnsLabel;
     private readonly WpfControls.CheckBox _shellScriptsToggle;
     private readonly WpfControls.CheckBox _browserCdpToggle;
+    private readonly Wpf.UIElement _cdpPortContainer;
     private readonly WpfControls.TextBox _cdpPortBox;
     private readonly WpfControls.CheckBox _confirmRiskyToggle;
     private readonly WpfControls.CheckBox _stealthToggle;
+    private readonly WpfControls.CheckBox _launchAtLoginToggle;
+    private readonly WpfControls.TextBlock _launchAtLoginSubtitle;
     private readonly WpfControls.ComboBox _cmdBarHotkeyCombo;
     private readonly WpfControls.ComboBox _abortHotkeyCombo;
     private readonly WpfControls.CheckBox _systemAudioEarToggle;
@@ -190,7 +208,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         Action onRemoveParakeet,
         Action onDownloadSileroVad,
         Action onRefreshPermissions,
-        Action onQuit)
+        Action onQuit,
+        Action? onTryDemo = null)
     {
         _appState = appState;
         _secrets = secrets;
@@ -209,6 +228,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         _onDownloadSileroVad = onDownloadSileroVad;
         _onRefreshPermissions = onRefreshPermissions;
         _onQuit = onQuit;
+        _onTryDemo = onTryDemo;
 
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
         _versionString = ver is not null ? $"v{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "v0.5.0";
@@ -253,7 +273,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         // 4. Listening & Privacy card
         var listeningCard = BuildListeningAndPrivacyCard(
             out _wakeWordBox, out _micIcon, out _micBar, out _lastHeardText,
+            out _sttModeCombo, out _sttEarlybirdItem, out _parakeetStatusPanel,
             out _localVoiceStatusText, out _addParakeetBtn, out _removeParakeetBtn, out _parakeetNoteText,
+            out _openAISttNoteText, out _groqSttPanel, out _groqKeyRow, out _windowsSttNoteText,
             out _voicePreviewBtn, out _voiceNoteText,
             out _backgroundModeToggle, out _privacyShieldToggle, out _privacySubtitleText,
             out _blockedAppsSection, out _blockedAppsWrap, out _addBlockedAppBox);
@@ -270,7 +292,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         // 6. Collapsible Advanced & Activity Log Expander
         var advanced = BuildAdvancedExpander(
             out _useCustomEndpointToggle, out _customEndpointPanel,
-            out _presetOllamaBtn, out _presetLmStudioBtn, out _presetOpenRouterBtn,
+            out _presetVercelBtn, out _presetOllamaBtn, out _presetLmStudioBtn, out _presetOpenRouterBtn,
             out _detectOllamaBtn, out _ollamaModelsWrap, out _ollamaStatusText,
             out _customBaseUrlBox, out _customModelIdBox, out _customKeyAdvRow,
             out _geminiKeyRow, out _geminiNoteText, out _jevKeyRow, out _jevNoteText,
@@ -278,7 +300,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             out _sileroToggle, out _sileroSubtitleText, out _downloadSileroBtn,
             out _pttTriggerCombo, out _pttModeRow, out _pttModeCombo,
             out _activeWindowCropToggle, out _historyTurnsLabel, out _shellScriptsToggle,
-            out _browserCdpToggle, out _cdpPortBox, out _confirmRiskyToggle, out _stealthToggle,
+            out _browserCdpToggle, out _cdpPortContainer, out _cdpPortBox, out _confirmRiskyToggle, out _stealthToggle,
+            out _launchAtLoginToggle, out _launchAtLoginSubtitle,
             out _cmdBarHotkeyCombo, out _abortHotkeyCombo,
             out _systemAudioEarToggle, out _systemAudioBufferRow,
             out _memorySubtitleText, out _copyMcpBtn,
@@ -329,6 +352,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             }
             else
             {
+                ClearAllPasswordBoxes();
                 _appState.PopoverMetrics.SetPopoverVisible(false, null);
             }
         };
@@ -430,6 +454,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         _customKeyAdvRow.Box.Clear();
         _geminiKeyRow.Box.Clear();
         _jevKeyRow.Box.Clear();
+        _groqKeyRow.Box.Clear();
     }
 
     private void DockNearBottomRight()
@@ -526,7 +551,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             }
             else if (provider == LLMProviderChoice.OpenAI)
             {
-                _modelBadgeText.Text = "GPT-6.1 Luna";
+                _modelBadgeText.Text = "GPT-6 Luna";
                 _modelBadge.Background = WpfHelpers.HexBrush("#18FFFFFF");
             }
             else
@@ -541,6 +566,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             UpdateKeyRow(_customKeyAdvRow, _appState.HasCustomKey, "Optional for localhost Ollama");
             UpdateKeyRow(_geminiKeyRow, _appState.HasGeminiDecisionKey, "Optional Google AI Studio key");
             UpdateKeyRow(_jevKeyRow, _appState.HasJevKey, "Optional Jev API key");
+            UpdateKeyRow(_groqKeyRow, _appState.HasGroqKey, "gsk_...");
 
             foreach (var (level, btn) in _effortButtons)
                 ApplySegmentStyle(btn, level == _appState.ReasoningEffort);
@@ -549,36 +575,72 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             if (!_wakeWordBox.IsKeyboardFocusWithin && _wakeWordBox.Text != _appState.WakeWord)
                 _wakeWordBox.Text = _appState.WakeWord;
 
-            if (!_appState.IsEarlybirdAvailable)
+            var sttMode = _appState.SttMode;
+            _sttEarlybirdItem.Content = _appState.IsParakeetInstalled
+                ? "Earlybird + Parakeet ($0)"
+                : "Earlybird (Fast, $0)";
+            SelectComboByTag(_sttModeCombo, sttMode);
+
+            bool showParakeetPanel = sttMode is STTProviderMode.Earlybird or STTProviderMode.Parakeet;
+            _parakeetStatusPanel.Visibility = showParakeetPanel ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _openAISttNoteText.Visibility = sttMode == STTProviderMode.OpenAI ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _groqSttPanel.Visibility = sttMode == STTProviderMode.Groq ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _windowsSttNoteText.Visibility = sttMode == STTProviderMode.WindowsLocal ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+
+            if (showParakeetPanel)
             {
-                _localVoiceStatusText.Text = "Windows Speech fallback (Earlybird weights missing)";
-                _localVoiceStatusText.Foreground = WpfHelpers.AccentAmberBrush;
-            }
-            else if (_appState.IsParakeetDownloading)
-            {
-                _localVoiceStatusText.Text = string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote)
-                    ? "Installing Parakeet accuracy pack\u2026"
-                    : _appState.ParakeetStatusNote;
-                _localVoiceStatusText.Foreground = WpfHelpers.TextSecondaryBrush;
-            }
-            else if (_appState.IsParakeetInstalled)
-            {
-                _localVoiceStatusText.Text = _appState.IsParakeetLoadedInRam
-                    ? "Earlybird-29M + Parakeet Loaded ($0 offline)"
-                    : "Earlybird-29M + Parakeet Ready ($0 offline)";
-                _localVoiceStatusText.Foreground = WpfHelpers.AccentGreenBrush;
-            }
-            else
-            {
-                _localVoiceStatusText.Text = "Earlybird-29M Ready ($0 offline)";
-                _localVoiceStatusText.Foreground = WpfHelpers.AccentBlueBrush;
+                if (_appState.IsParakeetDownloading)
+                {
+                    _localVoiceStatusText.Text = string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote)
+                        ? "Installing Parakeet accuracy pack\u2026"
+                        : _appState.ParakeetStatusNote;
+                    _localVoiceStatusText.Foreground = WpfHelpers.TextSecondaryBrush;
+                }
+                else if (_appState.IsParakeetInstalled)
+                {
+                    string prefix = _appState.IsEarlybirdAvailable ? "Earlybird + Parakeet" : "Parakeet";
+                    _localVoiceStatusText.Text = _appState.IsParakeetLoadedInRam
+                        ? $"{prefix} Loaded ($0 offline)"
+                        : $"{prefix} Ready ($0 offline)";
+                    _localVoiceStatusText.Foreground = WpfHelpers.AccentGreenBrush;
+                }
+                else if (!_appState.IsEarlybirdAvailable)
+                {
+                    _localVoiceStatusText.Text = "Earlybird weights missing \u00B7 Windows Speech trigger";
+                    _localVoiceStatusText.Foreground = WpfHelpers.AccentAmberBrush;
+                }
+                else
+                {
+                    _localVoiceStatusText.Text = sttMode == STTProviderMode.Parakeet
+                        ? "Download Parakeet to enable ($0 offline)"
+                        : "Earlybird-29M Ready ($0 offline)";
+                    _localVoiceStatusText.Foreground = sttMode == STTProviderMode.Parakeet
+                        ? WpfHelpers.AccentAmberBrush
+                        : WpfHelpers.AccentBlueBrush;
+                }
             }
 
             _addParakeetBtn.Visibility = !_appState.IsParakeetInstalled ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _addParakeetBtn.IsEnabled = !_appState.IsParakeetDownloading;
             _removeParakeetBtn.Visibility = _appState.IsParakeetInstalled && !_appState.IsParakeetDownloading ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
-            _parakeetNoteText.Visibility = !string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote) ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _parakeetNoteText.Visibility = showParakeetPanel && !string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote)
+                ? Wpf.Visibility.Visible
+                : Wpf.Visibility.Collapsed;
             _parakeetNoteText.Text = _appState.ParakeetStatusNote;
+
+            if (sttMode == STTProviderMode.OpenAI)
+            {
+                if (_appState.HasOpenAIKey)
+                {
+                    _openAISttNoteText.Text = "Uses gpt-4o-mini-transcribe (~$0.003/min). Only short command clips are sent.";
+                    _openAISttNoteText.Foreground = WpfHelpers.TextMutedBrush;
+                }
+                else
+                {
+                    _openAISttNoteText.Text = "Add an OpenAI API key above to enable OpenAI cloud refine (falls back locally otherwise).";
+                    _openAISttNoteText.Foreground = WpfHelpers.AccentAmberBrush;
+                }
+            }
 
             var voice = _appState.VoiceReplyChoice;
             foreach (var (choice, btn) in _voiceButtons)
@@ -623,6 +685,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _useCustomEndpointToggle.IsChecked = isCustom;
             _customEndpointPanel.Visibility = isCustom ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             var curUrl = (_appState.CustomBaseUrl ?? string.Empty).Trim();
+            var curModel = (_appState.CustomModelId ?? string.Empty).Trim();
+            ApplyPresetStyle(_presetVercelBtn, curUrl == VercelBaseUrl && string.Equals(curModel, VercelModelId, StringComparison.OrdinalIgnoreCase));
             ApplyPresetStyle(_presetOllamaBtn, curUrl == OllamaBaseUrl);
             ApplyPresetStyle(_presetLmStudioBtn, curUrl == "http://localhost:1234/v1");
             ApplyPresetStyle(_presetOpenRouterBtn, curUrl == "https://openrouter.ai/api/v1");
@@ -663,10 +727,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _historyTurnsLabel.Text = $"Keep last {n} screenshot{(n == 1 ? "" : "s")} in context";
             _shellScriptsToggle.IsChecked = _appState.EnableShellAndScripts;
             _browserCdpToggle.IsChecked = _appState.EnableBrowserCdp;
+            _cdpPortContainer.Visibility = _appState.EnableBrowserCdp ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             if (!_cdpPortBox.IsKeyboardFocusWithin)
                 _cdpPortBox.Text = _appState.CdpPort.ToString(CultureInfo.InvariantCulture);
             _confirmRiskyToggle.IsChecked = _appState.RequireVoiceConfirmation;
             _stealthToggle.IsChecked = _appState.StealthOnScreenShare;
+            _launchAtLoginToggle.IsChecked = ReadLaunchAtLogin();
             SelectComboByTag(_cmdBarHotkeyCombo, _appState.CommandBarHotkey);
             SelectComboByTag(_abortHotkeyCombo, _appState.AbortHotkey);
 
@@ -938,16 +1004,20 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         segWrap.Margin = new Wpf.Thickness(0, 0, 0, 8);
         stack.Children.Add(segWrap);
 
-        // Model pill
-        var modelRow = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 7) };
-        modelRow.Children.Add(new WpfControls.TextBlock
+        // Model pill + keyless offline Try Demo button
+        var modelRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 7) };
+        modelRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        modelRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        modelRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var modelLabel = new WpfControls.TextBlock
         {
             Text = "Model",
             FontSize = 11,
             Foreground = WpfHelpers.TextSecondaryBrush,
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             Margin = new Wpf.Thickness(0, 0, 7, 0)
-        });
+        };
+        WpfControls.Grid.SetColumn(modelLabel, 0);
         modelBadgeText = new WpfControls.TextBlock
         {
             Text = "Claude Haiku 5.5",
@@ -955,14 +1025,34 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             FontWeight = Wpf.FontWeights.SemiBold,
             Foreground = WpfHelpers.TextPrimaryBrush,
             TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
-            MaxWidth = 310
+            MaxWidth = 230
         };
         modelBadge = WpfHelpers.MakeRoundedBorder(
             child: modelBadgeText,
             cornerRadius: 8,
             background: WpfHelpers.HexBrush("#243A9BFF"),
             padding: new Wpf.Thickness(7, 2, 7, 2));
+        modelBadge.HorizontalAlignment = Wpf.HorizontalAlignment.Left;
+        modelBadge.VerticalAlignment = Wpf.VerticalAlignment.Center;
+        WpfControls.Grid.SetColumn(modelBadge, 1);
+
+        var tryDemoBtn = WpfHelpers.MakeModernButton(
+            content: "Try Demo",
+            onClick: TriggerOfflineDemo,
+            cornerRadius: 7,
+            padding: new Wpf.Thickness(8, 2.5, 8, 2.5),
+            background: WpfHelpers.HexBrush("#1AFFFFFF"),
+            hoverBackground: WpfHelpers.HexBrush("#2CFFFFFF"),
+            foreground: WpfHelpers.TextPrimaryBrush,
+            fontSize: 10.5,
+            toolTip: "Preview Benson's orb, highlight box, and reply card offline (no API key required)");
+        tryDemoBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
+        tryDemoBtn.VerticalAlignment = Wpf.VerticalAlignment.Center;
+        WpfControls.Grid.SetColumn(tryDemoBtn, 2);
+
+        modelRow.Children.Add(modelLabel);
         modelRow.Children.Add(modelBadge);
+        modelRow.Children.Add(tryDemoBtn);
         stack.Children.Add(modelRow);
 
         anthropicRow = BuildKeyRow("Anthropic", SecretAccount.Anthropic, "Anthropic");
@@ -973,7 +1063,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         customPanel.Children.Add(customRow.Row);
         customPanel.Children.Add(new WpfControls.TextBlock
         {
-            Text = "Configure Base URL, Model ID, presets & Ollama detection in Advanced below.",
+            Text = "Configure Base URL, Model ID & presets (Vercel, Ollama, LM Studio, OpenRouter) in Advanced below.",
             FontSize = 10,
             Foreground = WpfHelpers.TextMutedBrush,
             Margin = new Wpf.Thickness(0, 4, 0, 0)
@@ -1031,10 +1121,17 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.TextBlock micIcon,
         out WpfControls.ProgressBar micBar,
         out WpfControls.TextBlock lastHeard,
+        out WpfControls.ComboBox sttModeCombo,
+        out WpfControls.ComboBoxItem sttEarlybirdItem,
+        out WpfControls.StackPanel parakeetStatusPanel,
         out WpfControls.TextBlock localVoiceStatus,
         out WpfControls.Button addParakeetBtn,
         out WpfControls.Button removeParakeetBtn,
         out WpfControls.TextBlock parakeetNote,
+        out WpfControls.TextBlock openAISttNote,
+        out WpfControls.StackPanel groqSttPanel,
+        out KeyRowControls groqKeyRow,
+        out WpfControls.TextBlock windowsSttNote,
         out WpfControls.Button voicePreviewBtn,
         out WpfControls.TextBlock voiceNote,
         out WpfControls.CheckBox bgToggle,
@@ -1106,21 +1203,32 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         micRow.Children.Add(lastHeard);
         stack.Children.Add(micRow);
 
-        // Local voice status + Parakeet button
-        var lvRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 2) };
-        lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(68) });
+        // Voice engine picker (persisted across launches)
+        var (engineRow, sttCombo) = MakeLabeledCombo(
+            "Voice Engine",
+            new (object Value, string Display)[]
+            {
+                (STTProviderMode.Earlybird, "Earlybird (Fast, $0)"),
+                (STTProviderMode.Parakeet, "Parakeet TDT ($0, Best Offline)"),
+                (STTProviderMode.WindowsLocal, "Windows Speech ($0, Built-in)"),
+                (STTProviderMode.OpenAI, "OpenAI Cloud (Accurate)"),
+                (STTProviderMode.Groq, "Groq Whisper Turbo (Fast Cloud)")
+            },
+            v => { if (!_isSyncing) _appState.SttMode = (STTProviderMode)v; });
+        engineRow.Margin = new Wpf.Thickness(0, 0, 0, 4);
+        sttModeCombo = sttCombo;
+        sttEarlybirdItem = (WpfControls.ComboBoxItem)sttCombo.Items[0]!;
+        stack.Children.Add(engineRow);
+
+        // Local voice / Parakeet status + Download/Remove button
+        parakeetStatusPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        var lvRow = new WpfControls.Grid { Margin = new Wpf.Thickness(88, 0, 0, 2) };
         lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
 
-        lvRow.Children.Add(new WpfControls.TextBlock
-        {
-            Text = "Local Voice",
-            FontSize = 11.5,
-            VerticalAlignment = Wpf.VerticalAlignment.Center
-        });
         localVoiceStatus = new WpfControls.TextBlock
         {
-            FontSize = 11,
+            FontSize = 10.8,
             Foreground = WpfHelpers.TextSecondaryBrush,
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
@@ -1131,21 +1239,61 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         removeParakeetBtn = WpfHelpers.MakeModernButton("Remove Parakeet", _onRemoveParakeet, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10.5, isDestructive: true);
         parakeetBtns.Children.Add(addParakeetBtn);
         parakeetBtns.Children.Add(removeParakeetBtn);
-        WpfControls.Grid.SetColumn(localVoiceStatus, 1);
-        WpfControls.Grid.SetColumn(parakeetBtns, 2);
+        WpfControls.Grid.SetColumn(localVoiceStatus, 0);
+        WpfControls.Grid.SetColumn(parakeetBtns, 1);
         lvRow.Children.Add(localVoiceStatus);
         lvRow.Children.Add(parakeetBtns);
-        stack.Children.Add(lvRow);
+        parakeetStatusPanel.Children.Add(lvRow);
 
         parakeetNote = new WpfControls.TextBlock
         {
             FontSize = 10,
             Foreground = WpfHelpers.TextMutedBrush,
-            Margin = new Wpf.Thickness(68, 0, 0, 4),
+            Margin = new Wpf.Thickness(88, 0, 0, 4),
             TextWrapping = Wpf.TextWrapping.Wrap,
             Visibility = Wpf.Visibility.Collapsed
         };
-        stack.Children.Add(parakeetNote);
+        parakeetStatusPanel.Children.Add(parakeetNote);
+        stack.Children.Add(parakeetStatusPanel);
+
+        openAISttNote = new WpfControls.TextBlock
+        {
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            Margin = new Wpf.Thickness(88, 0, 0, 4),
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        stack.Children.Add(openAISttNote);
+
+        groqSttPanel = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Vertical,
+            Margin = new Wpf.Thickness(0, 2, 0, 2),
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        groqKeyRow = BuildKeyRow("Groq Key", SecretAccount.Groq, "Groq");
+        groqSttPanel.Children.Add(groqKeyRow.Row);
+        groqSttPanel.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Uses Groq whisper-large-v3-turbo (~150-300 ms, ~$0.04/hr). Only short command clips are sent.",
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            Margin = new Wpf.Thickness(78, 2, 0, 2),
+            TextWrapping = Wpf.TextWrapping.Wrap
+        });
+        stack.Children.Add(groqSttPanel);
+
+        windowsSttNote = new WpfControls.TextBlock
+        {
+            Text = "Uses built-in offline Windows Speech Recognition.",
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            Margin = new Wpf.Thickness(88, 0, 0, 4),
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        stack.Children.Add(windowsSttNote);
 
         // Voice reply picker
         var vrRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 6, 0, 2) };
@@ -1320,6 +1468,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private WpfControls.Border BuildAdvancedExpander(
         out WpfControls.CheckBox useCustomToggle,
         out WpfControls.StackPanel customPanel,
+        out WpfControls.Button presetVercel,
         out WpfControls.Button presetOllama,
         out WpfControls.Button presetLmStudio,
         out WpfControls.Button presetOpenRouter,
@@ -1347,9 +1496,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.TextBlock historyTurnsLabel,
         out WpfControls.CheckBox shellToggle,
         out WpfControls.CheckBox cdpToggle,
+        out Wpf.UIElement cdpPortContainer,
         out WpfControls.TextBox cdpPortBox,
         out WpfControls.CheckBox confirmToggle,
         out WpfControls.CheckBox stealthToggle,
+        out WpfControls.CheckBox launchAtLoginToggle,
+        out WpfControls.TextBlock launchAtLoginSubtitle,
         out WpfControls.ComboBox cmdBarHkCombo,
         out WpfControls.ComboBox abortHkCombo,
         out WpfControls.CheckBox sysAudioToggle,
@@ -1366,7 +1518,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
         // Custom endpoint
         var (ucRow, ucCb, _) = MakeToggleRow(
-            "Use Local / Custom Endpoint (Ollama, LM Studio, OpenRouter)",
+            "Use Local / Custom Endpoint (Vercel, Ollama, LM Studio, OpenRouter)",
             null,
             _appState.ProviderChoice == LLMProviderChoice.Custom,
             on => { if (!_isSyncing) _appState.ProviderChoice = on ? LLMProviderChoice.Custom : LLMProviderChoice.Anthropic; });
@@ -1375,11 +1527,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
         customPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 7, 0, 0) };
         var presetsWrap = new WpfControls.WrapPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        presetVercel = MakePresetChip("Vercel DeepSeek 1k/s", VercelBaseUrl, VercelModelId);
         presetOllama = MakePresetChip("Ollama", OllamaBaseUrl, "qwen2.5vl:7b");
         presetLmStudio = MakePresetChip("LM Studio", "http://localhost:1234/v1", "local-model");
         presetOpenRouter = MakePresetChip("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-haiku-5-5");
         detectOllamaBtn = WpfHelpers.MakeModernButton("Detect Ollama", DetectOllamaModels, cornerRadius: 6, padding: new Wpf.Thickness(8, 2.5, 8, 2.5), fontSize: 10.5);
         detectOllamaBtn.Margin = new Wpf.Thickness(0, 0, 4, 4);
+        presetsWrap.Children.Add(presetVercel);
         presetsWrap.Children.Add(presetOllama);
         presetsWrap.Children.Add(presetLmStudio);
         presetsWrap.Children.Add(presetOpenRouter);
@@ -1445,7 +1599,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         var sileroOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
         sileroOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         sileroOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
-        var (silRow, silCb, silSub) = MakeToggleRow("Silero VAD", "Local neural voice activity detection", _appState.UseSileroVad, on => { if (!_isSyncing) _appState.UseSileroVad = on; });
+        var (silRow, silCb, silSub) = MakeToggleRow("Smart Speech Detection (Recommended)", "Filters out room noise & clicks before listening", _appState.UseSileroVad, on => { if (!_isSyncing) _appState.UseSileroVad = on; });
         sileroToggle = silCb;
         sileroSubtitle = silSub!;
         downloadSileroBtn = WpfHelpers.MakeModernButton("Download (~2 MB)", _onDownloadSileroVad, cornerRadius: 6, padding: new Wpf.Thickness(8, 3, 8, 3), fontSize: 10.5);
@@ -1501,13 +1655,15 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         var cdpOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
         cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
-        var (cdpRow, cdpCb, _) = MakeToggleRow("Browser CDP", "Chrome / Edge / Brave DevTools bridge (opt-in)", _appState.EnableBrowserCdp, on => { if (!_isSyncing) _appState.EnableBrowserCdp = on; });
+        var (cdpRow, cdpCb, _) = MakeToggleRow("Background Browser Control (CDP)", "Optional Chrome / Edge / Brave DevTools bridge", _appState.EnableBrowserCdp, on => { if (!_isSyncing) _appState.EnableBrowserCdp = on; });
         cdpToggle = cdpCb;
         var (portCont, portTb, _) = WpfHelpers.MakeDarkTextBox("9222", _appState.CdpPort.ToString(CultureInfo.InvariantCulture), width: 62, fontSize: 11.5, height: 25);
+        cdpPortContainer = portCont;
         cdpPortBox = portTb;
         portTb.LostKeyboardFocus += (_, _) => CommitCdpPort();
         portTb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { CommitCdpPort(); e.Handled = true; } };
         portCont.Margin = new Wpf.Thickness(8, 0, 0, 0);
+        portCont.Visibility = _appState.EnableBrowserCdp ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
         WpfControls.Grid.SetColumn(cdpRow, 0);
         WpfControls.Grid.SetColumn(portCont, 1);
         cdpOuter.Children.Add(cdpRow);
@@ -1523,6 +1679,16 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         stealthToggle = stCb;
         stRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
         body.Children.Add(stRow);
+
+        var (llRow, llCb, llSub) = MakeToggleRow("Launch at Login", "Start Benson automatically when you sign in to Windows", ReadLaunchAtLogin(), on =>
+        {
+            if (_isSyncing) return;
+            ApplyLaunchAtLogin(on);
+        });
+        launchAtLoginToggle = llCb;
+        launchAtLoginSubtitle = llSub!;
+        llRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(llRow);
 
         var (cbHkRow, cbHk) = MakeLabeledCombo("Command Bar", Enum.GetValues<CommandBarHotkey>().Select(h => ((object)h, h.DisplayName())), v => { if (!_isSyncing) _appState.CommandBarHotkey = (CommandBarHotkey)v; });
         cmdBarHkCombo = cbHk;
@@ -1675,6 +1841,66 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     }
 
     // MARK: - Actions
+
+    private void TriggerOfflineDemo()
+    {
+        HideWindow();
+        if (_onTryDemo is not null)
+        {
+            _onTryDemo();
+        }
+        else
+        {
+            _appState.StartOfflineDemo(WpfHelpers.GetPrimaryScreenInfo().PhysicalBounds);
+        }
+    }
+
+    private static bool ReadLaunchAtLogin()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(StartupRunKeyPath, writable: false);
+            return key?.GetValue(StartupRunValueName) is string s && !string.IsNullOrWhiteSpace(s);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void ApplyLaunchAtLogin(bool enable)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(StartupRunKeyPath, writable: true)
+                            ?? (enable ? Registry.CurrentUser.CreateSubKey(StartupRunKeyPath) : null);
+            if (enable)
+            {
+                string? exePath = Environment.ProcessPath;
+                if (string.IsNullOrWhiteSpace(exePath))
+                    throw new InvalidOperationException("could not determine executable path");
+                if (key is null)
+                    throw new InvalidOperationException("could not open Windows startup registry key");
+                key.SetValue(StartupRunValueName, $"\"{exePath}\"", RegistryValueKind.String);
+            }
+            else
+            {
+                key?.DeleteValue(StartupRunValueName, throwOnMissingValue: false);
+            }
+
+            _launchAtLoginSubtitle.Text = "Start Benson automatically when you sign in to Windows";
+            _launchAtLoginSubtitle.Foreground = WpfHelpers.TextMutedBrush;
+        }
+        catch (Exception ex)
+        {
+            _launchAtLoginSubtitle.Text = $"Could not update startup setting: {ex.Message}";
+            _launchAtLoginSubtitle.Foreground = WpfHelpers.AccentAmberBrush;
+            bool prev = _isSyncing;
+            _isSyncing = true;
+            try { _launchAtLoginToggle.IsChecked = ReadLaunchAtLogin(); }
+            finally { _isSyncing = prev; }
+        }
+    }
 
     private void CommitWakeWord()
     {
@@ -1947,7 +2173,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             {
                 ClearAllPasswordBoxes();
                 _appState.RefreshSecretStatus();
-                ShowKeyStatus($"Failed to save {friendlyName} key to Windows Credential Manager.", isError: true);
+                string detail = _secrets is WindowsCredentialStore winStore && winStore.LastWin32Error != 0
+                    ? $" (Win32 error {winStore.LastWin32Error})"
+                    : string.Empty;
+                ShowKeyStatus($"Failed to save {friendlyName} key to Windows Credential Manager{detail}.", isError: true);
             }
         }
 
@@ -1956,8 +2185,11 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             bool ok = _secrets.Delete(account);
             pb.Clear();
             _appState.RefreshSecretStatus();
+            string detail = !ok && _secrets is WindowsCredentialStore winStore && winStore.LastWin32Error != 0
+                ? $" (Win32 error {winStore.LastWin32Error})"
+                : string.Empty;
             ShowKeyStatus(
-                ok ? $"{friendlyName} key removed." : $"Failed to remove {friendlyName} key from Windows Credential Manager.",
+                ok ? $"{friendlyName} key removed." : $"Failed to remove {friendlyName} key from Windows Credential Manager{detail}.",
                 isError: !ok);
         }
 
@@ -2063,6 +2295,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     {
         var btn = WpfHelpers.MakeModernButton(title, () =>
         {
+            _appState.ProviderChoice = LLMProviderChoice.Custom;
             _appState.CustomBaseUrl = url;
             _appState.CustomModelId = model;
             SetOllamaStatus(string.Empty);

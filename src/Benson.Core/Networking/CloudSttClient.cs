@@ -5,13 +5,16 @@ using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Benson.Core.Audio;
 using Benson.Core.Models;
+using Benson.Core.Security;
 
 namespace Benson.Core.Networking;
 
 /// <summary>
-/// Hardened hybrid cloud speech-to-text client (OpenAI <c>gpt-4o-mini-transcribe</c>) with peak-safe
-/// automatic gain normalization, RIFF/WAVE packaging, hallucination filtering, and wake-word cleanup.
+/// Hardened hybrid cloud speech-to-text client (OpenAI <c>gpt-4o-mini-transcribe</c> and
+/// Groq <c>whisper-large-v3-turbo</c>) with 99.5th-percentile AGC + soft clipping,
+/// privacy-safe context prompts, RIFF/WAVE packaging, hallucination filtering, and wake-word cleanup.
 /// </summary>
 public sealed class CloudSttClient
 {
@@ -27,8 +30,28 @@ public sealed class CloudSttClient
     private static readonly string[] LeadingFillers = ["hey", "okay", "ok", "yo", "hi", "hello", "uh", "um"];
 
     private static readonly string[] ElenaNearMisses = ["elena", "elenor", "eleanor", "elinor", "elener", "elenore"];
-    private static readonly string[] BensonNearMisses = ["benson's", "bensons", "bentson", "benson", "bensen"];
+    private static readonly string[] BensonNearMisses = ["benson's", "bensons", "bentson", "bentsen", "benson", "bensen", "bensin"];
     private static readonly string[] JarvisNearMisses = ["jarvis's", "jarvis", "jarvas", "jarvus"];
+
+    private static readonly string[] CoreVocabularyTerms =
+    [
+        "Benson", "Skydive", "WhatsApp", "YouTube", "GitHub", "OpenAI", "Anthropic",
+        "Claude", "ChatGPT", "Parakeet", "Earlybird", "Figma", "Notion", "Linear",
+        "Spotify", "Slack", "Discord", "Telegram", "Vercel", "Ollama", "Obsidian",
+        "Cursor", "Firefox", "Chrome", "Edge", "Teams", "Outlook", "PowerShell",
+        "Notepad", "LinkedIn", "Wikipedia"
+    ];
+
+    private static readonly HashSet<string> MemoryStopwords = new(StringComparer.Ordinal)
+    {
+        "prefer", "always", "never", "remember", "using", "usually", "default", "please",
+        "about", "after", "before", "their", "there", "these", "those", "where", "which",
+        "while", "would", "could", "should", "monday", "tuesday", "wednesday", "thursday",
+        "friday", "saturday", "sunday", "january", "february", "march", "april", "june",
+        "july", "august", "september", "october", "november", "december", "today", "tomorrow",
+        "redacted", "secret", "card", "email", "phone", "browser", "desktop", "laptop", "window",
+        "windows", "screen", "light", "dark", "mode", "mac", "macos", "apple", "user", "name", "work", "home"
+    };
 
     private readonly HttpClient _httpClient;
 
@@ -58,11 +81,25 @@ public sealed class CloudSttClient
     /// Transcribes a 16 kHz mono 16-bit PCM clip using the configured cloud STT provider.
     /// Returns <see langword="null"/> on error or timeout so callers fall back seamlessly to local STT.
     /// </summary>
+    public Task<(string Text, int LatencyMs)?> TranscribeAsync(
+        short[] pcm16k,
+        STTProviderMode mode,
+        string apiKey,
+        string wakeWord,
+        CancellationToken ct) =>
+        TranscribeAsync(pcm16k, mode, apiKey, wakeWord, contextPrompt: null, ct);
+
+    /// <summary>
+    /// Transcribes a 16 kHz mono 16-bit PCM clip using the configured cloud STT provider with an optional
+    /// compact, privacy-safe conditioning prompt.
+    /// Returns <see langword="null"/> on error or timeout so callers fall back seamlessly to local STT.
+    /// </summary>
     public async Task<(string Text, int LatencyMs)?> TranscribeAsync(
         short[] pcm16k,
         STTProviderMode mode,
         string apiKey,
         string wakeWord = "benson",
+        string? contextPrompt = null,
         CancellationToken ct = default)
     {
         var endpointUri = mode.CloudEndpointUri();
@@ -80,7 +117,10 @@ public sealed class CloudSttClient
         short[] normalizedPcm = NormalizePcm16kForStt(pcm16k);
         byte[] wavData = WrapPcm16kMonoInWav(normalizedPcm);
         string boundary = $"BensonBoundary-{Guid.NewGuid():N}";
-        string promptHint = $"Voice command for {wakeWord} Windows assistant.";
+        string trimmedPrompt = (contextPrompt ?? string.Empty).Trim();
+        string promptHint = trimmedPrompt.Length > 0
+            ? (trimmedPrompt.Length <= 480 ? trimmedPrompt : trimmedPrompt[..480])
+            : $"Voice command for {wakeWord} Windows assistant.";
         byte[] body = BuildMultipartBody(wavData, model, "en", promptHint, boundary);
 
         using var req = new HttpRequestMessage(HttpMethod.Post, endpointUri)
@@ -116,52 +156,160 @@ public sealed class CloudSttClient
     }
 
     /// <summary>
-    /// Peak-safe automatic gain normalization for quiet/relaxed 16-bit PCM voice clips
-    /// (targets ~-18 dBFS active RMS, max +21.6 dB boost, zero clipping, never amplifies silence).
+    /// Extracts a compact, deduplicated list of distinctive terms (wake word and aliases, non-blocked
+    /// frontmost app, up to 10 capitalized proper nouns from redacted personal memory, and core apps)
+    /// for cloud STT conditioning prompts. Skips short all-caps acronyms (&lt;= 4 letters) and stopwords.
     /// </summary>
-    public static short[] NormalizePcm16kForStt(short[] pcm16k)
+    public static IReadOnlyList<string> ExtractVocabularyStrings(
+        string wakeWord,
+        string? memorySnippet,
+        string? frontmostApp,
+        int maxTerms = 36)
     {
-        if (pcm16k is null || pcm16k.Length == 0)
-            return [];
+        int cap = Math.Clamp(maxTerms, 1, 48);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var output = new List<string>(cap);
 
-        const float scale = 1.0f / 32768.0f;
-        const float targetRms = 0.12f;
-        double activeSqSum = 0;
-        int activeCount = 0;
-        float maxAbs = 0;
-
-        for (int i = 0; i < pcm16k.Length; i++)
+        static bool IsSafeTerm(string trimmed, bool allowShortWake)
         {
-            float v = pcm16k[i] * scale;
-            float a = MathF.Abs(v);
-            if (a > maxAbs)
-                maxAbs = a;
-            if (a > 0.0015f)
+            if (trimmed.Length == 0 || trimmed.Length > 32)
+                return false;
+            int letterCount = 0;
+            bool allUpper = true;
+            for (int i = 0; i < trimmed.Length; i++)
             {
-                activeSqSum += (double)v * v;
-                activeCount++;
+                char c = trimmed[i];
+                if (!char.IsLetter(c)) continue;
+                letterCount++;
+                if (!char.IsUpper(c)) allUpper = false;
+            }
+            if (letterCount < (allowShortWake ? 3 : 4))
+                return false;
+            if (allUpper && letterCount <= 4)
+                return false;
+            return true;
+        }
+
+        bool AppendIfNew(string raw, bool allowShortWake = false)
+        {
+            if (output.Count >= cap || string.IsNullOrWhiteSpace(raw))
+                return false;
+            string trimmed = WakeWordMatcher.TrimWhitespaceAndPunctuation(raw);
+            if (!IsSafeTerm(trimmed, allowShortWake))
+                return false;
+            string key = trimmed.ToLowerInvariant();
+            if (MemoryStopwords.Contains(key) || !seen.Add(key))
+                return false;
+            output.Add(trimmed);
+            return true;
+        }
+
+        string cleanWake = (wakeWord ?? string.Empty).Trim();
+        if (cleanWake.Length > 0)
+        {
+            string titled = char.ToUpperInvariant(cleanWake[0]) + cleanWake[1..];
+            AppendIfNew(titled, allowShortWake: true);
+
+            int addedAliases = 0;
+            foreach (string variant in WakeWordMatcher.WakeWordVariantsFor(cleanWake))
+            {
+                if (addedAliases >= 4 || output.Count >= cap) break;
+                if (variant.Equals(cleanWake, StringComparison.OrdinalIgnoreCase)) continue;
+                if (variant.Contains('\'') || variant.Contains('\u2019') || variant.Length < 4) continue;
+                if (AppendIfNew(variant))
+                    addedAliases++;
             }
         }
 
-        if (activeCount == 0 || maxAbs <= 0.0015f)
-            return pcm16k;
-
-        float activeRms = MathF.Sqrt((float)(activeSqSum / activeCount));
-        if (activeRms <= 0.0012f || activeRms >= targetRms)
-            return pcm16k;
-
-        float gain = MathF.Max(1.0f, MathF.Min(12.0f, MathF.Min(targetRms / activeRms, 0.88f / maxAbs)));
-        if (gain <= 1.02f)
-            return pcm16k;
-
-        var boosted = new short[pcm16k.Length];
-        for (int i = 0; i < pcm16k.Length; i++)
+        string app = (frontmostApp ?? string.Empty).Trim();
+        if (app.Length > 0)
         {
-            float sample = Math.Clamp(MathF.Round(pcm16k[i] * gain, MidpointRounding.AwayFromZero), -32768f, 32767f);
-            boosted[i] = (short)sample;
+            AppendIfNew(app);
         }
-        return boosted;
+
+        if (!string.IsNullOrWhiteSpace(memorySnippet))
+        {
+            string redacted = PrivacyRedactor.RedactText(memorySnippet);
+            int addedFromMemory = 0;
+            int i = 0;
+            while (i < redacted.Length && addedFromMemory < 10 && output.Count < cap)
+            {
+                while (i < redacted.Length && !char.IsLetter(redacted[i]) && redacted[i] != '\'' && redacted[i] != '-')
+                    i++;
+                int start = i;
+                while (i < redacted.Length && (char.IsLetter(redacted[i]) || redacted[i] == '\'' || redacted[i] == '-'))
+                    i++;
+                if (i <= start) continue;
+                if (!char.IsUpper(redacted[start])) continue;
+                string tok = redacted.Substring(start, i - start);
+                if (AppendIfNew(tok))
+                    addedFromMemory++;
+            }
+        }
+
+        foreach (string term in CoreVocabularyTerms)
+        {
+            if (output.Count >= cap) break;
+            AppendIfNew(term);
+        }
+
+        return output;
     }
+
+    /// <summary>
+    /// Builds a compact (&lt;= 460 chars), privacy-safe conditioning prompt for cloud STT
+    /// (<c>gpt-4o-mini-transcribe</c> / Groq Whisper) using the wake word, non-blocked active app,
+    /// and redacted proper nouns from personal memory.
+    /// </summary>
+    public static string BuildContextPrompt(
+        string wakeWord,
+        string? memorySnippet,
+        string? frontmostApp,
+        IReadOnlyList<string>? extraTerms = null)
+    {
+        string cleanWake = (wakeWord ?? string.Empty).Trim();
+        var parts = new List<string>(3)
+        {
+            $"Voice command for {(cleanWake.Length == 0 ? "Benson" : cleanWake)}, a Windows assistant."
+        };
+        string app = (frontmostApp ?? string.Empty).Trim();
+        if (app.Length > 0)
+        {
+            parts.Add($"Active app: {app}.");
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var terms = new List<string>(28);
+        void AddCandidate(string? raw)
+        {
+            if (terms.Count >= 28 || string.IsNullOrWhiteSpace(raw)) return;
+            string t = raw.Trim();
+            if (t.Length < 3) return;
+            if (seen.Add(t.ToLowerInvariant()))
+                terms.Add(t);
+        }
+
+        foreach (string term in ExtractVocabularyStrings(cleanWake, memorySnippet, app.Length > 0 ? app : null, maxTerms: 28))
+            AddCandidate(term);
+        if (extraTerms is not null)
+        {
+            foreach (string extra in extraTerms)
+                AddCandidate(extra);
+        }
+
+        if (terms.Count > 0)
+            parts.Add($"Terms: {string.Join(", ", terms)}.");
+
+        string joined = string.Join(' ', parts);
+        return joined.Length <= 460 ? joined : joined[..460];
+    }
+
+    /// <summary>
+    /// Percentile-based automatic gain normalization with soft clipping for quiet/relaxed 16-bit PCM voice clips
+    /// (targets ~-18 dBFS active RMS, max +21.6 dB boost, ignores single-sample clicks/pops, never amplifies silence).
+    /// </summary>
+    public static short[] NormalizePcm16kForStt(short[] pcm16k) =>
+        SttAudioHelpers.NormalizePcm16k(pcm16k);
 
     /// <summary>
     /// Converts 16-bit signed PCM samples to normalized <see langword="float"/> samples in <c>[-1.0, 1.0)</c>.

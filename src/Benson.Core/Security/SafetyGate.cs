@@ -187,11 +187,12 @@ public sealed class SafetyGate
     private static readonly string[] RiskyJsTokens =
     [
         "delete", "submit(", "purchase", "checkout", "payment",
-        "fetch(", "xmlhttprequest", "sendbeacon", "websocket",
-        "document.cookie", "localstorage", "sessionstorage", "indexeddb",
+        "fetch(", "fetch`", "xmlhttprequest", "sendbeacon", "websocket",
+        "document.cookie", "document[cookie]", ".cookie", "['cookie']", "[\"cookie\"]",
+        "localstorage", "sessionstorage", "indexeddb",
         "clipboard", "password", "credential",
         "window.open", "window.location", "location.href", "location.assign", "location.replace",
-        "eval(", "function(", "document.write", "new image", "import(", "createelement(script)"
+        "eval(", "eval`", "function(", "document.write", "new image", "import(", "createelement(script)"
     ];
 
     public static readonly HashSet<string> TerminalAndScriptingApps = new(StringComparer.OrdinalIgnoreCase)
@@ -248,14 +249,14 @@ public sealed class SafetyGate
 
     public static string SessionAllowKey(SafetyRisk risk)
     {
-        var previewBytes = Encoding.UTF8.GetBytes(risk.Preview ?? string.Empty);
-        var hashHex = Convert.ToHexString(SHA256.HashData(previewBytes))[..16].ToLowerInvariant();
-        return $"{risk.Reason.ToLowerInvariant()}|{risk.Summary.ToLowerInvariant()}|{hashHex}";
+        var payload = risk.FullPayload ?? risk.Preview ?? string.Empty;
+        var canonical = $"{(risk.Reason ?? string.Empty).ToLowerInvariant()}|{(risk.Summary ?? string.Empty).ToLowerInvariant()}|{payload}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
     }
 
-    private static bool IsSessionAllowable(SafetyRisk risk)
+    public static bool IsSessionAllowable(SafetyRisk risk)
     {
-        if (risk.HardBlocked) return false;
+        if (risk.HardBlocked || !risk.AllowSessionRemember) return false;
         var reasonLow = (risk.Reason ?? string.Empty).ToLowerInvariant();
         return !reasonLow.Contains("shell", StringComparison.Ordinal) &&
                !reasonLow.Contains("script", StringComparison.Ordinal) &&
@@ -354,7 +355,9 @@ public sealed class SafetyGate
                     return new SafetyRisk(
                         "Potentially privileged, shell-bridging, or outbound script",
                         "Run automation script",
-                        Truncate(raw, 120));
+                        Truncate(raw, 120),
+                        AllowSessionRemember: false,
+                        FullPayload: raw);
                 }
                 break;
             }
@@ -369,7 +372,9 @@ public sealed class SafetyGate
                     return new SafetyRisk(
                         webTainted ? "Screen watcher requested in web-tainted session" : "Screen watcher includes a follow-up command",
                         "Watch screen",
-                        Truncate(preview, 120));
+                        Truncate(preview, 120),
+                        AllowSessionRemember: !webTainted && string.IsNullOrWhiteSpace(action.ThenCommand),
+                        FullPayload: preview);
                 }
                 break;
             }
@@ -440,17 +445,21 @@ public sealed class SafetyGate
 
                 var normName = PrivacyAppPolicy.NormalizeProcessName(target);
                 var appKey = normName.EndsWith(".app", StringComparison.Ordinal) ? normName[..^4] : normName;
-                if (PrivacyAppPolicy.IsSystemSecurityOrSelf(normName) || PrivacyAppPolicy.IsSystemSecurityOrSelf(appKey))
+                var fileBase = Path.GetFileNameWithoutExtension(target.TrimEnd('.').Replace('\\', '/')).ToLowerInvariant();
+                if (PrivacyAppPolicy.IsSystemSecurityOrSelf(normName) || PrivacyAppPolicy.IsSystemSecurityOrSelf(appKey) ||
+                    PrivacyAppPolicy.IsSystemSecurityOrSelf(fileBase))
                 {
                     return new SafetyRisk($"Blocked launching protected system or Benson app ({target})", $"Blocked open_app {target}", Truncate(target, 80), HardBlocked: true);
                 }
-                if (privacyShieldEnabled && PrivacyAppPolicy.IsPrivacyBlocked(normName, normName, excludedAppNames))
+                if (privacyShieldEnabled && (PrivacyAppPolicy.IsPrivacyBlocked(normName, normName, excludedAppNames) ||
+                    PrivacyAppPolicy.IsPrivacyBlocked(fileBase, fileBase, excludedAppNames)))
                 {
                     return new SafetyRisk($"Blocked launching Privacy Shield hidden app ({target})", $"Blocked open_app {target}", target, HardBlocked: true);
                 }
-                if ((TerminalAndScriptingApps.Contains(normName) || TerminalAndScriptingApps.Contains(appKey)) && webTainted)
+                if ((TerminalAndScriptingApps.Contains(normName) || TerminalAndScriptingApps.Contains(appKey) ||
+                     TerminalAndScriptingApps.Contains(fileBase)) && webTainted)
                 {
-                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target);
+                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target, AllowSessionRemember: false);
                 }
                 break;
             }
@@ -468,7 +477,7 @@ public sealed class SafetyGate
                 }
                 if (webTainted && (hasEnc || MatchesDangerousShellPattern(norm, pathSepNorm, rawLow) || HasUncOrDoubleSlash(txt) || PrivacyRedactor.ContainsSecret(txt)))
                 {
-                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80));
+                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt);
                 }
                 break;
             }
@@ -493,7 +502,7 @@ public sealed class SafetyGate
                 }
                 if (action.Op == "replace_selection" && webTainted)
                 {
-                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80));
+                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt);
                 }
                 break;
             }
@@ -505,7 +514,8 @@ public sealed class SafetyGate
                     return new SafetyRisk(
                         $"Right-clicking inside {effectiveDisplayApp} in web-tainted session may paste clipboard (QuickEdit)",
                         $"Right-click in {effectiveDisplayApp}",
-                        Truncate(action.Label ?? action.Target ?? effectiveDisplayApp, 80));
+                        Truncate(action.Label ?? action.Target ?? effectiveDisplayApp, 80),
+                        AllowSessionRemember: false);
                 }
                 break;
             }
@@ -545,20 +555,20 @@ public sealed class SafetyGate
 
                 if (hasShift && hasDelete && (hasCmd || (!hasCtrl && !hasAlt) || isExplorer || isFinder))
                 {
-                    return new SafetyRisk("Irreversible delete / Empty Trash shortcut requires confirmation", $"Press {preview}", preview);
+                    return new SafetyRisk("Irreversible delete / Empty Trash shortcut requires confirmation", $"Press {preview}", preview, AllowSessionRemember: !webTainted);
                 }
                 if ((isFinder && hasCmd && hasDelete) ||
                     (isExplorer && ((hasForwardDelete && !hasCtrl && !hasAlt) || (hasCtrl && keyList.Contains("d")))))
                 {
-                    return new SafetyRisk("Deleting file in Explorer requires confirmation", $"Press {preview} in {effectiveDisplayApp}", preview);
+                    return new SafetyRisk("Deleting file in Explorer requires confirmation", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: !webTainted);
                 }
                 if (webTainted && ((hasAlt && keyList.Contains("f4")) || ((hasCmd || hasCtrl) && keyList.Contains("q"))))
                 {
-                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview);
+                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false);
                 }
                 if (webTainted && hasCtrl && hasShift && hasDelete)
                 {
-                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview);
+                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false);
                 }
                 if (webTainted && (
                         (hasCmd && !hasCtrl && !hasAlt && !hasShift && !hasNonModifier) ||
@@ -566,7 +576,7 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "esc" or "escape")) ||
                         (hasAlt && keyList.Contains("space"))))
                 {
-                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview);
+                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview, AllowSessionRemember: false);
                 }
                 if (isTerminal && webTainted)
                 {
@@ -575,7 +585,7 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "m" or "j")) ||
                         keyList.Any(k => k is "return" or "enter"))
                     {
-                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview);
+                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: false);
                     }
                 }
                 break;
@@ -604,7 +614,7 @@ public sealed class SafetyGate
                         : (query.Length > 64 || uri.AbsolutePath.Length > 180 || fragment.Length > 64);
                     if (looksExfil || suspiciousLen)
                     {
-                        return new SafetyRisk("Possible URL data exfiltration after web content", $"Open URL on {uri.Host}", Truncate(uri.AbsoluteUri, 100));
+                        return new SafetyRisk("Possible URL data exfiltration after web content", $"Open URL on {uri.Host}", Truncate(uri.AbsoluteUri, 100), AllowSessionRemember: false, FullPayload: uri.AbsoluteUri);
                     }
                 }
                 break;
@@ -626,7 +636,7 @@ public sealed class SafetyGate
                     var hostLow = uri.Host.ToLowerInvariant();
                     if (!HostMatchesAllowed(hostLow, allowedWebHosts))
                     {
-                        return new SafetyRisk($"Background fetch to unrequested domain ({hostLow}) after web content", $"Fetch {hostLow}", Truncate(uri.AbsoluteUri, 100));
+                        return new SafetyRisk($"Background fetch to unrequested domain ({hostLow}) after web content", $"Fetch {hostLow}", Truncate(uri.AbsoluteUri, 100), AllowSessionRemember: false, FullPayload: uri.AbsoluteUri);
                     }
                 }
                 break;
@@ -657,7 +667,7 @@ public sealed class SafetyGate
                     bool matchedShort = trimmed.Length <= 36 && ShortButtonDangerousWords.Any(w => ContainsWholePhrase(w, low));
                     if (matchedUnambiguous || matchedShort)
                     {
-                        return new SafetyRisk("Irreversible, privileged, or outbound UI action", $"Click \"{Truncate(trimmed, 40)}\"", trimmed);
+                        return new SafetyRisk("Irreversible, privileged, or outbound UI action", $"Click \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: !webTainted);
                     }
                 }
                 break;
@@ -675,11 +685,11 @@ public sealed class SafetyGate
                     bool matchedShort = trimmed.Length <= 48 && ShortButtonDangerousWords.Any(w => ContainsWholePhrase(w, low));
                     if (matchedUnambiguous || matchedShort)
                     {
-                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed);
+                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: !webTainted);
                     }
                     if (webTainted && WebTaintDestructiveMenuWords.Any(w => ContainsWholePhrase(w, low)))
                     {
-                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed);
+                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: false);
                     }
                 }
                 break;
@@ -695,13 +705,17 @@ public sealed class SafetyGate
                 {
                     return new SafetyRisk("Blocked browser script accessing credentials or Benson settings", "Blocked browser script", Truncate(raw, 100), HardBlocked: true);
                 }
-                if (webTainted)
+                bool isRiskyJs = RiskyJsTokens.Any(t => norm.Contains(t, StringComparison.Ordinal) || rawLow.Contains(t, StringComparison.Ordinal));
+                if (webTainted || isRiskyJs)
                 {
-                    return new SafetyRisk("Browser script requested in web-tainted session", "Run browser script", Truncate(raw, 100));
-                }
-                if (RiskyJsTokens.Any(t => norm.Contains(t, StringComparison.Ordinal)))
-                {
-                    return new SafetyRisk("Browser script accesses cookies/storage, network, navigation, or submits data", "Run browser script", Truncate(raw, 100));
+                    return new SafetyRisk(
+                        isRiskyJs
+                            ? "Browser script accesses cookies/storage, network, navigation, or submits data"
+                            : "Browser script requested in web-tainted session",
+                        "Run browser script",
+                        Truncate(raw, 100),
+                        AllowSessionRemember: false,
+                        FullPayload: raw);
                 }
                 break;
             }
@@ -1081,19 +1095,19 @@ public sealed class SafetyGate
         }
         if (webTainted)
         {
-            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
+            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
         }
         if (hasEncodedCmd)
         {
-            return new SafetyRisk($"Encoded shell command in {sourceLabel} requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
+            return new SafetyRisk($"Encoded shell command in {sourceLabel} requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
         }
         if (MatchesDangerousShellPattern(norm, pathSepNorm, rawLow) || HasUncOrDoubleSlash(trimmed))
         {
-            return new SafetyRisk($"Potentially destructive, privileged, or data-exfiltrating {sourceLabel}", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
+            return new SafetyRisk($"Potentially destructive, privileged, or data-exfiltrating {sourceLabel}", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
         }
         if (trimmed.IndexOfAny(['|', ';', '&', '>', '<', '$', '`', '%', '[', ']', '\n', '\r']) >= 0)
         {
-            return new SafetyRisk($"Shell metacharacters in {sourceLabel} require confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
+            return new SafetyRisk($"Shell metacharacters in {sourceLabel} require confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
         }
         if (requireReadOnlyAllowlist)
         {
@@ -1102,7 +1116,7 @@ public sealed class SafetyGate
             var firstToken = spaceIdx >= 0 ? norm[..spaceIdx] : norm;
             if (hasExtraMeta || !SilentReadOnlyShellBinaries.Contains(firstToken))
             {
-                return new SafetyRisk($"Non-read-only {sourceLabel} command requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed);
+                return new SafetyRisk($"Non-read-only {sourceLabel} command requires confirmation", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
             }
         }
         return null;
@@ -1129,7 +1143,7 @@ public sealed class SafetyGate
         }
 
         resetSttForConfirmation();
-        var pending = new PendingConfirmation(risk.Summary, risk.Reason, risk.Preview, risk.TargetRect);
+        var pending = new PendingConfirmation(risk.Summary, risk.Reason, risk.Preview, risk.TargetRect, IsSessionAllowable(risk));
         TaskCompletionSource<bool> tcs;
         CancellationTokenSource timeoutCts;
         TaskCompletionSource<bool>? replacedTcs;

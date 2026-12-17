@@ -83,9 +83,17 @@ public sealed class OpenAIClient : IJarvisLLMClient
     }
 
     /// <inheritdoc />
+    public Task<LLMResponseResult> ExecutePlanStreamingAsync(
+        LLMRequestPayload payload,
+        Action<ActionStep> onActionReady,
+        CancellationToken ct = default) =>
+        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta: null, ct);
+
+    /// <inheritdoc />
     public async Task<LLMResponseResult> ExecutePlanStreamingAsync(
         LLMRequestPayload payload,
         Action<ActionStep> onActionReady,
+        Action<string>? onSayDelta,
         CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(payload.ApiKey))
@@ -96,12 +104,12 @@ public sealed class OpenAIClient : IJarvisLLMClient
 
         try
         {
-            return await StreamResponsesRequestAsync(payload, effort, start, onActionReady, ct).ConfigureAwait(false);
+            return await StreamResponsesRequestAsync(payload, effort, start, onActionReady, onSayDelta, ct).ConfigureAwait(false);
         }
         catch (LLMClientException ex) when (ex.Kind == LLMClientErrorKind.HttpError && ex.StatusCode == 400 && effort is "xhigh" or "none")
         {
             string fallback = effort == "xhigh" ? "high" : "low";
-            return await StreamResponsesRequestAsync(payload, fallback, start, onActionReady, ct).ConfigureAwait(false);
+            return await StreamResponsesRequestAsync(payload, fallback, start, onActionReady, onSayDelta, ct).ConfigureAwait(false);
         }
     }
 
@@ -187,7 +195,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         if (stream)
             root["stream"] = true;
 
-        return root.ToJsonString(LlmNetworking.JsonOptions);
+        return LlmNetworking.SerializeSortedJson(root);
     }
 
     /// <summary>
@@ -272,6 +280,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         string effortOverride,
         long startTimestamp,
         Action<ActionStep> onActionReady,
+        Action<string>? onSayDelta,
         CancellationToken ct)
     {
         string json = BuildRequestJson(payload, effortOverride, stream: true);
@@ -286,6 +295,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
 
         var sseDecoder = new SseLineDecoder();
         var scanner = new StreamingActionScanner();
+        var sayScanner = onSayDelta is not null ? new StreamingSayScanner() : null;
         var argBuffer = new StringBuilder(512);
         var textBuffer = new StringBuilder(256);
         string? activeItemId = null;
@@ -325,6 +335,12 @@ public sealed class OpenAIClient : IJarvisLLMClient
                                 throw LLMClientException.InvalidResponse("OpenAI streaming response exceeded 2 MB limit.");
                             argBuffer.Append(delta);
                             scanner.Feed(delta, onActionReady);
+                            if (sayScanner is not null)
+                            {
+                                string sayDelta = sayScanner.Feed(delta);
+                                if (sayDelta.Length > 0)
+                                    onSayDelta!(sayDelta);
+                            }
                         }
                         break;
                     }

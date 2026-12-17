@@ -21,6 +21,9 @@ public sealed class WindowsCredentialStore : ISecretStore
     private readonly object _lock = new();
     private readonly Dictionary<SecretAccount, (bool Cached, string? Value)> _cache = [];
     private readonly Dictionary<SecretAccount, long> _generations = [];
+    private int _lastWin32Error;
+
+    public int LastWin32Error => Volatile.Read(ref _lastWin32Error);
 
     public WindowsCredentialStore()
     {
@@ -57,12 +60,18 @@ public sealed class WindowsCredentialStore : ISecretStore
             };
 
             bool ok = Win32.CredWriteW(ref cred, 0);
+            int err = ok ? 0 : Marshal.GetLastWin32Error();
+            Volatile.Write(ref _lastWin32Error, err);
             lock (_lock)
             {
                 BumpGenerationLocked(account);
                 if (ok)
                 {
                     _cache[account] = (true, trimmed);
+                }
+                else
+                {
+                    _cache.Remove(account);
                 }
             }
             return ok;
@@ -108,11 +117,19 @@ public sealed class WindowsCredentialStore : ISecretStore
         }
 
         string key = account.KeyName();
-        string? loaded = TryReadTarget(PrimaryPrefix + key) ?? TryReadTarget(LegacyPrefix + key);
+        var primary = TryReadTarget(PrimaryPrefix + key);
+        string? loaded = primary.Value;
+        bool canCacheNull = false;
+        if (loaded is null)
+        {
+            var legacy = TryReadTarget(LegacyPrefix + key);
+            loaded = legacy.Value;
+            canCacheNull = loaded is null && primary.DefiniteMiss && legacy.DefiniteMiss;
+        }
 
         lock (_lock)
         {
-            if (GetGenerationLocked(account) == generation)
+            if (GetGenerationLocked(account) == generation && (loaded is not null || canCacheNull))
             {
                 _cache[account] = (true, loaded);
             }
@@ -123,9 +140,10 @@ public sealed class WindowsCredentialStore : ISecretStore
     public bool Delete(SecretAccount account)
     {
         string key = account.KeyName();
-        bool primaryOk = TryDeleteTarget(PrimaryPrefix + key);
-        bool legacyOk = TryDeleteTarget(LegacyPrefix + key);
-        bool allOk = primaryOk && legacyOk;
+        var primary = TryDeleteTarget(PrimaryPrefix + key);
+        var legacy = TryDeleteTarget(LegacyPrefix + key);
+        bool allOk = primary.Ok && legacy.Ok;
+        Volatile.Write(ref _lastWin32Error, allOk ? 0 : (!primary.Ok ? primary.Error : legacy.Error));
 
         lock (_lock)
         {
@@ -175,11 +193,16 @@ public sealed class WindowsCredentialStore : ISecretStore
         }
     }
 
-    private static string? TryReadTarget(string targetName)
+    private static (string? Value, bool DefiniteMiss) TryReadTarget(string targetName)
     {
-        if (!Win32.CredReadW(targetName, Win32.CRED_TYPE_GENERIC, 0, out IntPtr credPtr) || credPtr == IntPtr.Zero)
+        if (!Win32.CredReadW(targetName, Win32.CRED_TYPE_GENERIC, 0, out IntPtr credPtr))
         {
-            return null;
+            int err = Marshal.GetLastWin32Error();
+            return (null, err == Win32.ERROR_NOT_FOUND);
+        }
+        if (credPtr == IntPtr.Zero)
+        {
+            return (null, false);
         }
 
         IntPtr nativeBlob = IntPtr.Zero;
@@ -189,9 +212,13 @@ public sealed class WindowsCredentialStore : ISecretStore
             var cred = Marshal.PtrToStructure<Win32.CREDENTIAL>(credPtr);
             nativeBlob = cred.CredentialBlob;
             nativeBlobSize = cred.CredentialBlobSize;
-            if (nativeBlob == IntPtr.Zero || nativeBlobSize == 0 || nativeBlobSize > 65_536)
+            if (nativeBlob == IntPtr.Zero || nativeBlobSize == 0)
             {
-                return null;
+                return (null, true);
+            }
+            if (nativeBlobSize > 65_536)
+            {
+                return (null, false);
             }
 
             byte[] bytes = new byte[nativeBlobSize];
@@ -199,7 +226,7 @@ public sealed class WindowsCredentialStore : ISecretStore
             {
                 Marshal.Copy(nativeBlob, bytes, 0, bytes.Length);
                 string decoded = Encoding.UTF8.GetString(bytes).Trim();
-                return decoded.Length > 0 ? decoded : null;
+                return decoded.Length > 0 ? (decoded, false) : (null, true);
             }
             finally
             {
@@ -208,7 +235,7 @@ public sealed class WindowsCredentialStore : ISecretStore
         }
         catch
         {
-            return null;
+            return (null, false);
         }
         finally
         {
@@ -230,12 +257,13 @@ public sealed class WindowsCredentialStore : ISecretStore
         }
     }
 
-    private static bool TryDeleteTarget(string targetName)
+    private static (bool Ok, int Error) TryDeleteTarget(string targetName)
     {
         if (Win32.CredDeleteW(targetName, Win32.CRED_TYPE_GENERIC, 0))
         {
-            return true;
+            return (true, 0);
         }
-        return Marshal.GetLastWin32Error() == Win32.ERROR_NOT_FOUND;
+        int err = Marshal.GetLastWin32Error();
+        return err == Win32.ERROR_NOT_FOUND ? (true, 0) : (false, err);
     }
 }

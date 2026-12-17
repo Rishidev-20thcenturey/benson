@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using Benson.Core.Abstractions;
+using Benson.Core.Audio;
 using Benson.Core.Models;
 using Benson.Core.Networking;
 using SherpaOnnx;
@@ -15,7 +16,7 @@ namespace Benson.Windows.Audio;
 /// Offline Sherpa-ONNX Parakeet TDT 0.6B v3 (int8) speech-to-text engine:
 /// - Deduplicated lazy load so concurrent warm-loads and transcriptions share one model allocation.
 /// - Deferred unload while <c>_activeTranscriptions &gt; 0</c> so inference never tears down mid-decode.
-/// - Peak-safe AGC, minimum padding (18,400 samples), 1,600 trailing silence, and 240,000-sample cap.
+/// - 99.5th-percentile AGC + soft clipping, minimum padding (18,400 samples), 1,600 trailing silence, and 240,000-sample cap.
 /// - Explicit download via <see cref="DownloadModelAsync"/> (never downloads silently).
 /// </summary>
 public sealed class SherpaParakeetStt : IParakeetStt
@@ -835,55 +836,8 @@ public sealed class SherpaParakeetStt : IParakeetStt
         }
     }
 
-    private static float[] PrepareAudioForParakeet(short[] pcm16k)
-    {
-        if (pcm16k.Length == 0) return [];
-        float[] normalized = CloudSttClient.Pcm16ToNormalizedFloat(pcm16k);
-        if (normalized.Length == 0) return [];
-
-        const int usableMax = MaxSamples - TrailingSilenceSamples;
-        int start = normalized.Length > usableMax ? normalized.Length - usableMax : 0;
-        int count = normalized.Length - start;
-
-        int targetCount = Math.Min(MaxSamples, Math.Max(MinPaddedSamples, count + TrailingSilenceSamples));
-        var output = new float[targetCount];
-
-        float maxAbs = 0f;
-        double activeSqSum = 0.0;
-        int activeCount = 0;
-        for (int i = 0; i < count; i++)
-        {
-            float v = Math.Clamp(normalized[start + i], -1f, 1f);
-            output[i] = v;
-            float a = MathF.Abs(v);
-            if (a > maxAbs) maxAbs = a;
-            if (a > 0.0015f)
-            {
-                activeSqSum += (double)v * v;
-                activeCount++;
-            }
-        }
-
-        // Peak-safe AGC targeting ~-18 dBFS active RMS without amplifying dead silence.
-        if (maxAbs > 0.0015f && activeCount > 0)
-        {
-            float activeRms = MathF.Sqrt((float)(activeSqSum / activeCount));
-            const float targetRms = 0.12f;
-            if (activeRms > 0.0012f && activeRms < targetRms)
-            {
-                float gain = MathF.Max(1.0f, MathF.Min(12.0f, MathF.Min(targetRms / activeRms, 0.88f / maxAbs)));
-                if (gain > 1.02f)
-                {
-                    for (int i = 0; i < count; i++)
-                    {
-                        output[i] = Math.Clamp(output[i] * gain, -1f, 1f);
-                    }
-                }
-            }
-        }
-
-        return output;
-    }
+    private static float[] PrepareAudioForParakeet(short[] pcm16k) =>
+        SttAudioHelpers.PrepareParakeetAudio(pcm16k, MinPaddedSamples, TrailingSilenceSamples, MaxSamples);
 
     private static bool CheckModelsExistOnDisk()
     {

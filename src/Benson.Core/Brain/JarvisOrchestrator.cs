@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using Benson.Core.Abstractions;
 using Benson.Core.Audio;
@@ -57,6 +58,10 @@ public sealed class JarvisOrchestrator : IDisposable
     private string? _backgroundCdpTabId;
     private (SpeculativeTarget Target, DateTimeOffset Timestamp, Task<string?> Task)? _lastSpeculativePreOpen;
     private Task _liveScrollChain = Task.CompletedTask;
+    private CancellationTokenSource? _liveScrollCts;
+    private ulong _liveScrollToken;
+    private bool _liveScrollActive;
+    private long _lastLiveScrollEndedTimestamp;
     private Task _liveDictationChain = Task.CompletedTask;
     private volatile bool _isLiveDictationActive;
     private CancellationTokenSource? _pendingDraftCts;
@@ -251,7 +256,7 @@ public sealed class JarvisOrchestrator : IDisposable
 
     public void WarmTurn1Perception(string partial)
     {
-        if (HasRunningTask || string.IsNullOrWhiteSpace(partial)) return;
+        if (HasRunningTask || string.IsNullOrWhiteSpace(partial) || IsCurrentlyOrRecentlyScrolling()) return;
         _ = Task.Run(() =>
         {
             try { _ax.CaptureFrontmostSnapshot(28, 9, _state.ExcludedAppNameSet()); } catch { }
@@ -261,7 +266,7 @@ public sealed class JarvisOrchestrator : IDisposable
     public void StartSpeculativeDraft(string partial, bool fromOpenSession)
     {
         var trimmed = (partial ?? string.Empty).Trim();
-        if (trimmed.Length == 0 || HasRunningTask) return;
+        if (trimmed.Length == 0 || HasRunningTask || IsCurrentlyOrRecentlyScrolling()) return;
         if (OrchestratorHelpers.ShouldReadSelectionContext(trimmed) ||
             OrchestratorHelpers.ShouldReadClipboardContext(trimmed) ||
             VoiceCommandParsers.ParseSystemAudioEarRequest(trimmed) is not null)
@@ -327,9 +332,11 @@ public sealed class JarvisOrchestrator : IDisposable
                 string? b64 = null;
                 if (useVision)
                 {
+                    int draftMaxW = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
+                        trimmed, front.AppName, isRetryOrRecovery: false, hasRetinaCrop: false, isWindowCrop: _state.PreferActiveWindowCrop);
                     frame = await _vision.CaptureActiveContextAsync(
                         _state.PreferActiveWindowCrop, front.Pid, cursor, _state.EnablePrivacyShield, excluded,
-                        desktop.SecureFieldRects, 1280, 65, ct: token).ConfigureAwait(false);
+                        desktop.SecureFieldRects, draftMaxW, 65, ct: token).ConfigureAwait(false);
                     b64 = Convert.ToBase64String(frame.JpegData);
                 }
                 if (token.IsCancellationRequested)
@@ -445,14 +452,16 @@ public sealed class JarvisOrchestrator : IDisposable
             return;
 
         _overlay.CloseSettingsPopover();
+        _state.StopOfflineDemo();
         _overlay.RecordCommandHistory(command);
         _state.HideUndoChip();
         _state.IsSessionAwake = true;
         _resetOpenSessionTimer();
 
+        bool shouldSettleScroll = CancelLiveScrollAndCheckRecent();
         var norm = NormalizeCmd(command);
         ActiveDraft? matchingDraft = null;
-        if (!preserveTaintSkipHostSeed)
+        if (!preserveTaintSkipHostSeed && !shouldSettleScroll)
         {
             lock (_lock)
             {
@@ -468,6 +477,8 @@ public sealed class JarvisOrchestrator : IDisposable
         var openWav = fromOpenSession ? _consumeLatestWav() : null;
         CancelActiveWork();
         _tts.Stop();
+        if (!fromOpenSession || _state.IsReplyStreaming)
+            _state.HideReply();
 
         Guid taskId = Guid.NewGuid();
         var cts = new CancellationTokenSource();
@@ -489,11 +500,15 @@ public sealed class JarvisOrchestrator : IDisposable
         {
             try
             {
-                await RunCommandPipelineAsync(taskId, command, fromOpenSession, openWav, matchingDraft, preserveTaintSkipHostSeed, taskToken).ConfigureAwait(false);
+                await RunCommandPipelineAsync(taskId, command, fromOpenSession, openWav, matchingDraft, preserveTaintSkipHostSeed, shouldSettleScroll, taskToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+                if (_state.IsReplyStreaming) _state.HideReply();
+            }
             catch (Exception ex)
             {
+                if (_state.IsReplyStreaming) _state.HideReply();
                 var safeMsg = ScrubExceptionMessage(ex.Message);
                 _state.AppendLog($"Pipeline error: {safeMsg}");
                 _state.ShowReply($"Error: {safeMsg}", 5.0);
@@ -592,8 +607,11 @@ public sealed class JarvisOrchestrator : IDisposable
     public void EmergencyStop()
     {
         _markEmergencyStop();
+        _ = CancelLiveScrollAndCheckRecent();
+        _state.StopOfflineDemo();
         CancelActiveWork();
         _tts.Stop();
+        if (_state.IsReplyStreaming) _state.HideReply();
         _safety.ResolveConfirmation(false, false, p => _state.PendingConfirmation = p, _tts.Stop);
         _guide.Stop(completed: false);
         _input.ReleaseAllModifiers();
@@ -627,6 +645,7 @@ public sealed class JarvisOrchestrator : IDisposable
         }
         _safety.ClearSessionAllowlist();
         _journal.Clear();
+        _state.StopOfflineDemo();
         _state.ClearDrawings();
         _state.HideReply();
         _state.HideUndoChip();
@@ -662,15 +681,24 @@ public sealed class JarvisOrchestrator : IDisposable
         };
         int dx = cmd.Direction == ScrollDirection.Left ? -px : (cmd.Direction == ScrollDirection.Right ? px : 0);
         int dy = cmd.Direction == ScrollDirection.Down ? -px : (cmd.Direction == ScrollDirection.Up ? px : 0);
+        _state.ClearEphemeralDrawings();
         lock (_lock)
         {
+            if (_liveScrollCts is null || _liveScrollCts.IsCancellationRequested)
+                _liveScrollCts = new CancellationTokenSource();
+            var batchCts = _liveScrollCts;
+            var scrollCt = batchCts.Token;
+            ulong myToken = ++_liveScrollToken;
+            _liveScrollActive = true;
             _liveScrollChain = _liveScrollChain.ContinueWith(async _ =>
             {
                 try
                 {
+                    if (scrollCt.IsCancellationRequested) return;
                     var excluded = _state.ExcludedAppNameSet();
                     var cursor = _input.CurrentMouseLocation();
-                    var hit = _ax.HitTestElement(cursor);
+                    var fallbackPt = _ax.ResolveScrollFallbackPoint(cursor);
+                    var hit = _ax.HitTestElement(fallbackPt ?? cursor);
                     if (hit is not null)
                     {
                         if (IsAppProtectedOrPrivacyBlocked(hit.AppName, hit.ProcessName, hit.Pid, excluded))
@@ -680,12 +708,68 @@ public sealed class JarvisOrchestrator : IDisposable
                     {
                         return;
                     }
-                    await _input.ScrollSmoothAsync(dx, dy, steps).ConfigureAwait(false);
+                    _vision.InvalidateBuffer();
+                    await _input.ScrollSmoothAsync(dx, dy, steps, fallbackPt, preserveCursor: fallbackPt.HasValue, scrollCt).ConfigureAwait(false);
                     _vision.InvalidateBuffer();
                 }
+                catch (OperationCanceledException) { }
                 catch { }
-            }).Unwrap();
+                finally
+                {
+                    CancellationTokenSource? toDispose = null;
+                    lock (_lock)
+                    {
+                        if (_liveScrollToken == myToken)
+                        {
+                            _liveScrollActive = false;
+                            _liveScrollChain = Task.CompletedTask;
+                            _lastLiveScrollEndedTimestamp = Stopwatch.GetTimestamp();
+                            if (ReferenceEquals(_liveScrollCts, batchCts))
+                            {
+                                _liveScrollCts = null;
+                                toDispose = batchCts;
+                            }
+                        }
+                    }
+                    try { toDispose?.Dispose(); } catch { }
+                }
+            }, CancellationToken.None).Unwrap();
         }
+    }
+
+    private bool IsCurrentlyOrRecentlyScrolling()
+    {
+        lock (_lock)
+        {
+            if (_liveScrollActive) return true;
+            return _lastLiveScrollEndedTimestamp != 0 &&
+                   Stopwatch.GetElapsedTime(_lastLiveScrollEndedTimestamp).TotalSeconds < 0.75;
+        }
+    }
+
+    private bool CancelLiveScrollAndCheckRecent()
+    {
+        CancellationTokenSource? cts;
+        bool wasActiveOrRecent;
+        lock (_lock)
+        {
+            cts = _liveScrollCts;
+            _liveScrollCts = null;
+            wasActiveOrRecent = _liveScrollActive ||
+                                (_lastLiveScrollEndedTimestamp != 0 &&
+                                 Stopwatch.GetElapsedTime(_lastLiveScrollEndedTimestamp).TotalSeconds < 0.75);
+            if (_liveScrollActive)
+            {
+                _liveScrollActive = false;
+                _liveScrollChain = Task.CompletedTask;
+                _lastLiveScrollEndedTimestamp = Stopwatch.GetTimestamp();
+            }
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+        return wasActiveOrRecent;
     }
 
     public void StartLiveDictation(string? targetBox)
@@ -817,8 +901,9 @@ public sealed class JarvisOrchestrator : IDisposable
                     frontmostPid: frontNow.Pid,
                     privacyShieldEnabled: _state.EnablePrivacyShield);
                 if (riskNow is not null) { _state.ShowReply($"Blocked: {riskNow.Reason}", 3.5); return; }
+                _vision.InvalidateBuffer();
                 await _input.TypeTextAsync(cleaned).ConfigureAwait(false);
-                _journal.Record(ReversibleEntry.TypedText(cleaned.Length));
+                _journal.Record(ReversibleEntry.TypedText(cleaned.Length, frontNow.ProcessName, frontNow.AppName, frontNow.MainWindowHandle));
                 var sum = _journal.FinishTask();
                 if (sum is not null) _state.ShowUndoChip(sum);
             }
@@ -842,7 +927,7 @@ public sealed class JarvisOrchestrator : IDisposable
         cts?.Dispose();
     }
 
-    private async Task RunCommandPipelineAsync(Guid taskId, string command, bool fromOpenSession, byte[]? openWav, ActiveDraft? matchingDraft, bool skipTier0, CancellationToken ct)
+    private async Task RunCommandPipelineAsync(Guid taskId, string command, bool fromOpenSession, byte[]? openWav, ActiveDraft? matchingDraft, bool skipTier0, bool shouldSettleScroll, CancellationToken ct)
     {
         if (!skipTier0 && await TryLocalFastPathAsync(command, fromOpenSession, ct).ConfigureAwait(false))
         {
@@ -879,6 +964,8 @@ public sealed class JarvisOrchestrator : IDisposable
         List<string> previousResults = [];
         List<string> recentSignatures = [];
         bool isMultiPart = !VoiceCommandParsers.IsSingleStepCommand(command);
+        string activeUserCommand = command;
+        bool pendingScrollSettle = shouldSettleScroll;
 
         for (int turn = 1; turn <= MaxTurns; turn++)
         {
@@ -889,7 +976,11 @@ public sealed class JarvisOrchestrator : IDisposable
                 liveSteering = [.. _steeringQueue];
                 _steeringQueue.Clear();
             }
-            if (liveSteering.Count > 0) forceScreenshot = true;
+            if (liveSteering.Count > 0)
+            {
+                forceScreenshot = true;
+                activeUserCommand = activeUserCommand + " " + string.Join(" ", liveSteering);
+            }
 
             LLMResponseResult? llmResult = null;
             CapturedFrame? activeFrame = null;
@@ -900,7 +991,10 @@ public sealed class JarvisOrchestrator : IDisposable
             bool streamAnyFailed = false;
             bool streamRanHover = false;
             bool streamRanNav = false;
+            bool streamRanOpenUrl = false;
             bool streamReusedTab = false;
+            bool didStreamSay = false;
+            ulong preActionHash = 0;
 
             if (turn == 1 && matchingDraft is not null && liveSteering.Count == 0)
             {
@@ -951,6 +1045,20 @@ public sealed class JarvisOrchestrator : IDisposable
                                  OrchestratorHelpers.VisualFirstApps.Contains(front.ProcessName) ||
                                  (turn == 1 && (OrchestratorHelpers.ShouldStartWithVision(command) || OrchestratorHelpers.LooksLikeCursorThisCommand(command)));
 
+                if (turn == 1 && useVision && pendingScrollSettle)
+                {
+                    pendingScrollSettle = false;
+                    await _vision.WaitForScrollSettleAsync(380, ct).ConfigureAwait(false);
+                }
+
+                bool hasRetinaCrop = requestedZoomRect is not null;
+                int shotMaxWidth = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
+                    activeUserCommand,
+                    front.AppName,
+                    isRetryOrRecovery: unchangedStreak > 0 || repetitionRecovery,
+                    hasRetinaCrop: hasRetinaCrop,
+                    isWindowCrop: _state.PreferActiveWindowCrop && !hasRetinaCrop);
+
                 Task<JevVoiceTriage?> triageTask = (turn == 1 && fromOpenSession)
                     ? RunDecisionTriageIfEnabledAsync(command, openWav, front.AppName, ct)
                     : Task.FromResult<JevVoiceTriage?>(null);
@@ -958,7 +1066,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 Task<string?> cdpTask = FetchCdpIfEnabledAsync(front.AppName, front.ProcessName, ct);
                 PointD? retryMarker = unchangedStreak >= 2 ? lastClickLogical : null;
                 Task<CapturedFrame?> frameTask = useVision
-                    ? CaptureFrameSafeAsync(front.Pid, cursor, excluded, null, requestedZoomRect, retryMarker, ct)
+                    ? CaptureFrameSafeAsync(front.Pid, cursor, excluded, null, requestedZoomRect, retryMarker, shotMaxWidth, ct)
                     : Task.FromResult<CapturedFrame?>(null);
                 requestedZoomRect = null;
 
@@ -980,7 +1088,14 @@ public sealed class JarvisOrchestrator : IDisposable
 
                 if (activeFrame is null && desktop.Nodes.Count < 4 && !desktop.IsPrivacyBlocked)
                 {
-                    activeFrame = await CaptureFrameSafeAsync(front.Pid, cursor, excluded, desktop.SecureFieldRects, null, retryMarker, ct).ConfigureAwait(false);
+                    if (turn == 1 && pendingScrollSettle)
+                    {
+                        pendingScrollSettle = false;
+                        await _vision.WaitForScrollSettleAsync(380, ct).ConfigureAwait(false);
+                    }
+                    int fallbackMaxW = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
+                        activeUserCommand, front.AppName, unchangedStreak > 0 || repetitionRecovery, false, _state.PreferActiveWindowCrop);
+                    activeFrame = await CaptureFrameSafeAsync(front.Pid, cursor, excluded, desktop.SecureFieldRects, null, retryMarker, fallbackMaxW, ct).ConfigureAwait(false);
                 }
                 else if (activeFrame is not null && desktop.SecureFieldRects.Count > 0 && _state.EnablePrivacyShield)
                 {
@@ -1067,11 +1182,16 @@ public sealed class JarvisOrchestrator : IDisposable
                 bool hasTriage = _state.HasGeminiDecisionKey || _state.HasJevKey;
                 bool allowStreamExec = !fromOpenSession || turn >= 2 || hasTriage;
 
+                preActionHash = _vision.CurrentRingHash();
+                if (preActionHash == 0 && activeFrame is not null && !activeFrame.IsWindowCrop)
+                    preActionHash = activeFrame.DHash;
+
                 if (allowStreamExec)
                 {
                     var channel = Channel.CreateUnbounded<ActionStep>();
                     var capturedFrame = activeFrame;
-                    var capturedCmd = command;
+                    var capturedCmd = activeUserCommand;
+                    var sayGate = new LiveSayStreamGate(initiallyAllowed: !OrchestratorHelpers.LooksLikeAnnotateCommand(activeUserCommand));
                     using var consumerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     var consumerToken = consumerCts.Token;
                     bool streamAborted = false;
@@ -1107,6 +1227,8 @@ public sealed class JarvisOrchestrator : IDisposable
                                 _state.Phase = JarvisPhase.Acting;
                                 _vision.SetActingHighFps(true);
                                 _state.LiveStatusText = OrchestratorHelpers.NarratingStatusLabel(step);
+                                if (IsScreenMutatingOp(step.Op) || (step.Op == "ocr_click" && streamExecutedCount > 0))
+                                    _vision.InvalidateBuffer();
                                 var res = await ExecuteSingleAsync(step, capturedFrame, capturedCmd, consumerToken).ConfigureAwait(false);
                                 lastStepAt = DateTimeOffset.UtcNow;
                                 streamExecutedCount++;
@@ -1114,6 +1236,7 @@ public sealed class JarvisOrchestrator : IDisposable
                                 if (!res.Ok) streamAnyFailed = true;
                                 if (step.Op == "hover") streamRanHover = true;
                                 if (step.Op is "open_url" or "open_app") streamRanNav = true;
+                                if (step.Op == "open_url") streamRanOpenUrl = true;
                                 if (res.ReusedTab) streamReusedTab = true;
                                 if (res.LastClickLogical is { } lc) lastClickLogical = lc;
                                 if (res.ZoomRect is { } zr) requestedZoomRect = zr;
@@ -1129,15 +1252,39 @@ public sealed class JarvisOrchestrator : IDisposable
 
                     try
                     {
-                        llmResult = await route.Value.Client.ExecutePlanStreamingAsync(payload, step => channel.Writer.TryWrite(step), ct).ConfigureAwait(false);
+                        llmResult = await route.Value.Client.ExecutePlanStreamingAsync(
+                            payload,
+                            step =>
+                            {
+                                if (step.Op is not ("annotate" or "draw"))
+                                {
+                                    bool hadPublished = sayGate.DidPublish;
+                                    sayGate.Block();
+                                    if (hadPublished && _state.IsReplyStreaming)
+                                        _state.HideReply();
+                                }
+                                channel.Writer.TryWrite(step);
+                            },
+                            delta =>
+                            {
+                                if (!IsActiveTask(taskId) || ct.IsCancellationRequested) return;
+                                var snap = sayGate.Append(delta);
+                                if (snap is not null)
+                                    _state.UpdateStreamingReply(snap);
+                            },
+                            ct).ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch
                     {
+                        sayGate.Block();
+                        if (sayGate.DidPublish && _state.IsReplyStreaming)
+                            _state.HideReply();
                         try { consumerCts.Cancel(); } catch { }
                         throw;
                     }
                     finally
                     {
+                        didStreamSay = sayGate.DidPublish;
                         channel.Writer.TryComplete();
                         try { await consumer.ConfigureAwait(false); }
                         catch (OperationCanceledException) when (consumerToken.IsCancellationRequested) { }
@@ -1145,6 +1292,8 @@ public sealed class JarvisOrchestrator : IDisposable
 
                     if (streamAborted)
                     {
+                        if (didStreamSay && _state.IsReplyStreaming)
+                            _state.HideReply();
                         _state.PendingConfirmation = null;
                         _state.Phase = JarvisPhase.Sleeping;
                         _overlay.SyncStatusPillNow();
@@ -1164,11 +1313,13 @@ public sealed class JarvisOrchestrator : IDisposable
 
             if (plan.Ignore)
             {
+                if (didStreamSay || _state.IsReplyStreaming) _state.HideReply();
                 lock (_lock) { if (_sessionMessages.Count > 0) _sessionMessages.RemoveAt(_sessionMessages.Count - 1); }
                 return;
             }
             if (plan.SleepListening)
             {
+                if (didStreamSay || _state.IsReplyStreaming) _state.HideReply();
                 lock (_lock) { if (_sessionMessages.Count > 0) _sessionMessages.RemoveAt(_sessionMessages.Count - 1); }
                 SleepListening();
                 return;
@@ -1187,18 +1338,36 @@ public sealed class JarvisOrchestrator : IDisposable
                 _state.SessionTurnCount = _sessionMessages.Count;
             }
 
-            var drawings = OrchestratorHelpers.MapDrawings(plan.Annotate, activeFrame);
-            if (drawings.Count > 0) _state.SetDrawings(drawings);
+            var drawings = SnapDrawingsWithCachedOcr(OrchestratorHelpers.MapDrawings(plan.Annotate, activeFrame), activeFrame);
+            if (drawings.Count > 0)
+            {
+                _state.ClearEphemeralDrawings();
+                _state.SetDrawings(drawings, AppState.DefaultDrawingFadeSeconds);
+            }
 
             if (plan.Actions.Count == 0 && streamExecutedCount == 0)
             {
-                if (plan.NeedScreenshot) { forceScreenshot = true; continue; }
-                if (plan.EscalateDeep) { escalateDeep = true; continue; }
+                if (plan.NeedScreenshot)
+                {
+                    if (didStreamSay || _state.IsReplyStreaming) _state.HideReply();
+                    forceScreenshot = true;
+                    continue;
+                }
+                if (plan.EscalateDeep)
+                {
+                    if (didStreamSay || _state.IsReplyStreaming) _state.HideReply();
+                    escalateDeep = true;
+                    continue;
+                }
                 emptyObserveStreak++;
                 if (!string.IsNullOrWhiteSpace(plan.Say))
                 {
                     PointD? anchor = drawings.Count > 0 ? new PointD(drawings[0].X, drawings[0].Y) : null;
                     _state.ShowReply(plan.Say, 6.0, speak: true, anchor: anchor);
+                }
+                else if (didStreamSay || _state.IsReplyStreaming)
+                {
+                    _state.HideReply();
                 }
                 if (plan.Done || emptyObserveStreak >= 2) break;
                 forceScreenshot = true;
@@ -1207,10 +1376,13 @@ public sealed class JarvisOrchestrator : IDisposable
 
             emptyObserveStreak = 0;
             var remaining = plan.Actions.Skip(streamExecutedCount).ToList();
+            if (remaining.Count > 0 && preActionHash == 0)
+                preActionHash = _vision.CurrentRingHash();
             var allResults = new List<string>(streamResults);
             bool anyFailed = streamAnyFailed;
             bool ranHover = streamRanHover;
             bool ranNav = streamRanNav;
+            bool ranOpenUrl = streamRanOpenUrl;
             bool reusedTab = streamReusedTab;
 
             foreach (var step in remaining)
@@ -1227,6 +1399,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 var (risk, targetRect) = EvaluateStepRisk(step, activeFrame);
                 if (risk is not null)
                 {
+                    if (_state.IsReplyStreaming) _state.HideReply();
                     if (risk.HardBlocked)
                     {
                         allResults.Add($"{step.Op}: HARD-BLOCKED {risk.Reason}");
@@ -1254,9 +1427,12 @@ public sealed class JarvisOrchestrator : IDisposable
                 _state.Phase = JarvisPhase.Acting;
                 _vision.SetActingHighFps(true);
                 _state.LiveStatusText = OrchestratorHelpers.NarratingStatusLabel(step);
-                var res = await ExecuteSingleAsync(step, activeFrame, command, ct, confirmedRiskKey).ConfigureAwait(false);
+                if (IsScreenMutatingOp(step.Op) || (step.Op == "ocr_click" && (streamExecutedCount > 0 || allResults.Count > 0)))
+                    _vision.InvalidateBuffer();
+                var res = await ExecuteSingleAsync(step, activeFrame, activeUserCommand, ct, confirmedRiskKey).ConfigureAwait(false);
                 if (res.AbortedPipeline)
                 {
+                    if (_state.IsReplyStreaming) _state.HideReply();
                     _state.PendingConfirmation = null;
                     _state.Phase = JarvisPhase.Sleeping;
                     _overlay.SyncStatusPillNow();
@@ -1267,6 +1443,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (!res.Ok) anyFailed = true;
                 if (step.Op == "hover") ranHover = true;
                 if (step.Op is "open_url" or "open_app") ranNav = true;
+                if (step.Op == "open_url") ranOpenUrl = true;
                 if (res.ReusedTab) reusedTab = true;
                 if (res.LastClickLogical is { } lc) lastClickLogical = lc;
                 if (res.ZoomRect is { } zr) requestedZoomRect = zr;
@@ -1289,13 +1466,28 @@ public sealed class JarvisOrchestrator : IDisposable
                     PointD? anchor = drawings.Count > 0 ? new PointD(drawings[0].X, drawings[0].Y) : null;
                     _state.ShowReply(plan.Say, 6.0, speak: true, anchor: anchor);
                 }
+                else if (didStreamSay || _state.IsReplyStreaming)
+                {
+                    _state.HideReply();
+                }
                 break;
             }
 
-            if (!hasSteeringNow)
+            if (didStreamSay || _state.IsReplyStreaming)
+                _state.HideReply();
+
+            if (!hasSteeringNow && !plan.Actions.All(a => a.Op is "annotate" or "draw"))
             {
-                int settleMs = reusedTab ? 120 : (ranHover ? 140 : (ranNav ? 1500 : 280));
-                await _vision.WaitForScreenSettleAsync(_vision.CurrentRingHash(), settleMs, ranHover, ct).ConfigureAwait(false);
+                if (reusedTab && !ranHover && allResults.Count == 1)
+                {
+                    await Task.Delay(120, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    int settleMs = reusedTab ? 120 : (ranHover ? 140 : (ranNav ? 1500 : 280));
+                    int idleSettleMs = ranOpenUrl ? 240 : 160;
+                    await _vision.WaitForScreenSettleAsync(preActionHash, settleMs, ranHover, idleSettleMs, ct).ConfigureAwait(false);
+                }
             }
             forceScreenshot = true;
             _state.Phase = JarvisPhase.Thinking;
@@ -1596,6 +1788,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         _overlay.SyncStatusPillNow();
                     }
                 }
+                _vision.InvalidateBuffer();
                 return await ClickLogicalAsync(pt.Value, false, false, bg, ct).ConfigureAwait(false);
             }
             case "click":
@@ -1607,12 +1800,6 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (!double.IsFinite(pt.X) || !double.IsFinite(pt.Y)) return new(false, "Invalid x/y");
                 bool dbl = step.Op == "double_click";
                 bool rt = step.Op == "right_click";
-                if (bg && cdpPort is { } cp && _backgroundCdpTabId is { } tabId && !IsBrowserFrontmost())
-                {
-                    bool ok = await _tools.CdpDispatchClickAsync(cp, tabId, x, y, dbl, rt, ct).ConfigureAwait(false);
-                    await RefreshBackgroundPipAsync(cp, tabId, ct).ConfigureAwait(false);
-                    return new(ok, ok ? $"CDP clicked ({(int)x},{(int)y})" : "CDP click failed", LastClickLogical: pt);
-                }
                 return await ClickLogicalAsync(pt, rt, dbl, bg, ct).ConfigureAwait(false);
             }
             case "hover":
@@ -1647,8 +1834,19 @@ public sealed class JarvisOrchestrator : IDisposable
             }
             case "scroll":
             {
+                _state.ClearEphemeralDrawings();
                 PointD? at = step.X is { } x && step.Y is { } y ? ToLogical(x, y) : null;
-                _input.Scroll(step.Dx ?? 0, step.Dy ?? -6, at, bg);
+                bool preserve = bg;
+                if (at is null)
+                {
+                    var fallback = _ax.ResolveScrollFallbackPoint(_input.CurrentMouseLocation());
+                    if (fallback is { } fb)
+                    {
+                        at = fb;
+                        preserve = true;
+                    }
+                }
+                _input.Scroll(step.Dx ?? 0, step.Dy ?? -6, at, preserve);
                 return new(true, $"Scrolled dx={step.Dx ?? 0} dy={step.Dy ?? -6}");
             }
             case "zoom":
@@ -1662,20 +1860,17 @@ public sealed class JarvisOrchestrator : IDisposable
             case "type_text":
             {
                 var txt = step.Text ?? string.Empty;
-                if (bg && cdpPort is { } cp && _backgroundCdpTabId is { } tabId && !IsBrowserFrontmost())
-                {
-                    bool ok = await _tools.CdpInsertTextAsync(cp, tabId, txt, ct).ConfigureAwait(false);
-                    return new(ok, ok ? $"CDP typed {txt.Length} chars" : "CDP insert failed");
-                }
+                var typeFront = _ax.GetFrontmostApp();
                 await _input.TypeTextAsync(txt, ct).ConfigureAwait(false);
-                _journal.Record(ReversibleEntry.TypedText(txt.Length));
+                _journal.Record(ReversibleEntry.TypedText(txt.Length, typeFront.ProcessName, typeFront.AppName, typeFront.MainWindowHandle));
                 return new(true, $"Typed {txt.Length} chars");
             }
             case "replace_selection":
             {
                 var txt = step.Text ?? string.Empty;
+                var repFront = _ax.GetFrontmostApp();
                 await _input.PasteReplacingSelectionAsync(txt, ct).ConfigureAwait(false);
-                _journal.Record(ReversibleEntry.ReplacedSelection(txt.Length));
+                _journal.Record(ReversibleEntry.ReplacedSelection(txt.Length, repFront.ProcessName, repFront.AppName, repFront.MainWindowHandle));
                 return new(true, $"Replaced selection ({txt.Length} chars)");
             }
             case "hotkey":
@@ -1688,11 +1883,6 @@ public sealed class JarvisOrchestrator : IDisposable
             case "key":
             {
                 if (string.IsNullOrEmpty(step.Key)) return new(false, "Missing key");
-                if (bg && cdpPort is { } cp && _backgroundCdpTabId is { } tabId && !IsBrowserFrontmost())
-                {
-                    bool ok = await _tools.CdpDispatchKeyAsync(cp, tabId, step.Key, ct).ConfigureAwait(false);
-                    return new(ok, ok ? $"CDP key {step.Key}" : "CDP key failed");
-                }
                 _input.PressKey(step.Key);
                 return new(true, $"Pressed {step.Key}");
             }
@@ -1731,10 +1921,20 @@ public sealed class JarvisOrchestrator : IDisposable
                     _overlay.SyncStatusPillNow();
                 }
                 var r = await _tools.OpenAppAsync(target, excluded, ct).ConfigureAwait(false);
-                if (r.Ok && !OrchestratorHelpers.CompactUtilityApps.Contains(target))
+                if (r.Ok)
                 {
-                    await Task.Delay(250, ct).ConfigureAwait(false);
-                    _ax.FillFrontmostWindowIfCompact(_ax.GetFrontmostApp().Pid);
+                    var normTarget = PrivacyAppPolicy.NormalizeProcessName(target);
+                    if (!OrchestratorHelpers.BrowserAppNames.Contains(target) &&
+                        !OrchestratorHelpers.BrowserAppNames.Contains(normTarget))
+                    {
+                        lock (_lock) _backgroundCdpTabId = null;
+                        _state.ClearBackgroundPip();
+                    }
+                    if (!OrchestratorHelpers.CompactUtilityApps.Contains(target))
+                    {
+                        await Task.Delay(250, ct).ConfigureAwait(false);
+                        _ax.FillFrontmostWindowIfCompact(_ax.GetFrontmostApp().Pid);
+                    }
                 }
                 return new(r.Ok, r.Output);
             }
@@ -1787,6 +1987,27 @@ public sealed class JarvisOrchestrator : IDisposable
                 finally { lock (_lock) if (ReferenceEquals(_activeWaitCts, wCts)) _activeWaitCts = null; wCts.Dispose(); }
                 return new(true, $"Waited {ms}ms");
             }
+            case "annotate":
+            case "draw":
+            {
+                if (step.X is not { } ax || step.Y is not { } ay || !double.IsFinite(ax) || !double.IsFinite(ay))
+                    return new(false, "Missing or invalid x/y; prefer top-level 'annotate' array");
+                var ann = new PlanAnnotation(
+                    string.IsNullOrWhiteSpace(step.Kind) ? "circle" : step.Kind!,
+                    ax,
+                    ay,
+                    step.EndX,
+                    step.EndY,
+                    step.Width,
+                    step.Height,
+                    step.Label ?? step.Text,
+                    step.Color,
+                    step.Persist);
+                var mapped = SnapDrawingsWithCachedOcr(OrchestratorHelpers.MapDrawings([ann], frame), frame);
+                if (mapped.Count == 0) return new(false, "Invalid annotation coordinates");
+                _state.AddDrawings(mapped, AppState.DefaultDrawingFadeSeconds);
+                return new(true, $"Drew {mapped[0].Kind.ToString().ToLowerInvariant()}");
+            }
             case "clear_drawings":
                 _state.ClearDrawings();
                 return new(true, "Cleared drawings");
@@ -1819,15 +2040,32 @@ public sealed class JarvisOrchestrator : IDisposable
                 return new(true, $"Watcher armed: {cond}");
             }
             default:
-                return new(false, $"Unknown op: {step.Op}");
+                return new(false, $"Unknown op: {step.Op} (use top-level 'annotate' array for drawings)");
         }
     }
+
+    private List<HUDDrawing> SnapDrawingsWithCachedOcr(List<HUDDrawing> drawings, CapturedFrame? frame)
+    {
+        if (drawings.Count == 0 || frame is null || frame.DHash == 0 || frame.LogicalBounds.IsEmpty)
+            return drawings;
+        var ocrLines = _vision.CachedOcrLinesForFrame(frame.DHash, frame.LogicalBounds);
+        return ocrLines is { Count: > 0 }
+            ? OrchestratorHelpers.SnapDrawingsToOcr(drawings, frame, ocrLines, _state.EnablePrivacyShield)
+            : drawings;
+    }
+
+    private static bool IsScreenMutatingOp(string op) => op is
+        "click" or "double_click" or "right_click" or "hover" or "drag" or "scroll" or
+        "type_text" or "replace_selection" or "hotkey" or "key" or
+        "ax_press" or "ax_set_value" or "ax_menu" or
+        "open_app" or "open_url" or "shell" or "applescript" or "cdp_eval";
 
     private async Task<SingleExecResult> ClickLogicalAsync(PointD pt, bool rightClick, bool doubleClick, bool bg, CancellationToken ct)
     {
         var tok = _input.BeginAgentActing();
         try
         {
+            _vision.InvalidateBuffer();
             return await _overlay.WithStatusPillDodgeAsync(pt, async () =>
             {
                 if (bg && !rightClick && !doubleClick)
@@ -2066,6 +2304,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     frontmostPid: typeFront.Pid,
                     privacyShieldEnabled: _state.EnablePrivacyShield) is null)
                 {
+                    _vision.InvalidateBuffer();
                     await _input.TypeTextAsync(toType, ct).ConfigureAwait(false);
                     return true;
                 }
@@ -2433,27 +2672,16 @@ public sealed class JarvisOrchestrator : IDisposable
         catch { return null; }
     }
 
-    private async Task<CapturedFrame?> CaptureFrameSafeAsync(int pid, PointD cursor, IReadOnlySet<string> excluded, IReadOnlyList<RectD>? secureRects, RectD? zoomRect, PointD? retryMarker, CancellationToken ct)
+    private async Task<CapturedFrame?> CaptureFrameSafeAsync(int pid, PointD cursor, IReadOnlySet<string> excluded, IReadOnlyList<RectD>? secureRects, RectD? zoomRect, PointD? retryMarker, int maxWidth = 1280, CancellationToken ct = default)
     {
         try
         {
             return await _vision.CaptureActiveContextAsync(
                 _state.PreferActiveWindowCrop && zoomRect is null,
-                pid, cursor, _state.EnablePrivacyShield, excluded, secureRects, 1280, 65,
+                pid, cursor, _state.EnablePrivacyShield, excluded, secureRects, maxWidth, 65,
                 zoomRect?.Center, zoomRect is { } zr ? new SizeD(zr.Width, zr.Height) : null, retryMarker, ct).ConfigureAwait(false);
         }
         catch { return null; }
-    }
-
-    private async Task RefreshBackgroundPipAsync(int port, string tabId, CancellationToken ct)
-    {
-        var shot = await _tools.CdpCaptureScreenshotAsync(port, tabId, ct).ConfigureAwait(false);
-        if (shot is not null)
-        {
-            _state.BackgroundPipTabId = tabId;
-            _state.BackgroundPipThumbnail = shot;
-            _overlay.SyncStatusPillNow();
-        }
     }
 
     private bool IsBrowserFrontmost()
@@ -2520,7 +2748,7 @@ public sealed class JarvisOrchestrator : IDisposable
     {
         if (string.IsNullOrEmpty(message)) return string.Empty;
         var cleaned = message;
-        SecretAccount[] accounts = [SecretAccount.Anthropic, SecretAccount.OpenAI, SecretAccount.Custom, SecretAccount.Jev, SecretAccount.GeminiDecision];
+        SecretAccount[] accounts = [SecretAccount.Anthropic, SecretAccount.OpenAI, SecretAccount.Custom, SecretAccount.Jev, SecretAccount.GeminiDecision, SecretAccount.Groq];
         foreach (var acct in accounts)
         {
             try
@@ -2570,12 +2798,13 @@ public sealed class JarvisOrchestrator : IDisposable
         var antKey = _secrets.Load(SecretAccount.Anthropic);
         var oaiKey = _secrets.Load(SecretAccount.OpenAI);
         var cusKey = _secrets.Load(SecretAccount.Custom);
-        bool isLocalCustom = Uri.TryCreate(_state.CustomBaseUrl, UriKind.Absolute, out var cu) &&
-                             cu.Host is "localhost" or "127.0.0.1" or "::1" or "[::1]";
+        bool isLocalCustom = CustomOpenAIClient.ResolvedEndpointUrl(_state.CustomBaseUrl) is { } cu &&
+                             CustomOpenAIClient.IsLocalEndpoint(cu);
+        bool hasCustomModel = !string.IsNullOrWhiteSpace(_state.CustomModelId);
 
         (IJarvisLLMClient, string, string, string, string?, bool)? Ant() => !string.IsNullOrEmpty(antKey) ? (AnthropicClient.Shared, antKey!, _state.AnthropicFastModel, "Anthropic", null, false) : null;
         (IJarvisLLMClient, string, string, string, string?, bool)? Oai() => !string.IsNullOrEmpty(oaiKey) ? (OpenAIClient.Shared, oaiKey!, _state.OpenAIFastModel, "OpenAI", null, false) : null;
-        (IJarvisLLMClient, string, string, string, string?, bool)? Cus() => (isLocalCustom || !string.IsNullOrEmpty(cusKey)) ? (CustomOpenAIClient.Shared, cusKey ?? string.Empty, _state.CustomModelId, "Custom", _state.CustomBaseUrl, isLocalCustom) : null;
+        (IJarvisLLMClient, string, string, string, string?, bool)? Cus() => hasCustomModel && (isLocalCustom || !string.IsNullOrEmpty(cusKey)) ? (CustomOpenAIClient.Shared, cusKey ?? string.Empty, _state.CustomModelId, "Custom", _state.CustomBaseUrl, isLocalCustom) : null;
 
         return _state.ProviderChoice switch
         {
@@ -2585,5 +2814,9 @@ public sealed class JarvisOrchestrator : IDisposable
         };
     }
 
-    public void Dispose() => CancelActiveWork();
+    public void Dispose()
+    {
+        _ = CancelLiveScrollAndCheckRecent();
+        CancelActiveWork();
+    }
 }

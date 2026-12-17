@@ -26,8 +26,10 @@ public sealed record ReversibleEntry(
     public static ReversibleEntry SwitchedFromApp(string processOrBundle, string appName, IntPtr hwnd = default) =>
         new(ReversibleEntryKind.SwitchedFromApp, ProcessOrBundle: processOrBundle, AppName: appName, WindowHandle: hwnd);
     public static ReversibleEntry OpenedUrl(string url) => new(ReversibleEntryKind.OpenedUrl, Url: url);
-    public static ReversibleEntry TypedText(int charCount) => new(ReversibleEntryKind.TypedText, CharCount: charCount);
-    public static ReversibleEntry ReplacedSelection(int charCount) => new(ReversibleEntryKind.ReplacedSelection, CharCount: charCount);
+    public static ReversibleEntry TypedText(int charCount, string? processOrBundle = null, string? appName = null, IntPtr hwnd = default) =>
+        new(ReversibleEntryKind.TypedText, ProcessOrBundle: processOrBundle, AppName: appName, WindowHandle: hwnd, CharCount: charCount);
+    public static ReversibleEntry ReplacedSelection(int charCount, string? processOrBundle = null, string? appName = null, IntPtr hwnd = default) =>
+        new(ReversibleEntryKind.ReplacedSelection, ProcessOrBundle: processOrBundle, AppName: appName, WindowHandle: hwnd, CharCount: charCount);
     public static ReversibleEntry ModifiedClipboard(string? previous) => new(ReversibleEntryKind.ModifiedClipboard, PreviousClipboard: previous);
 }
 
@@ -172,6 +174,27 @@ public sealed class ActionJournal
                 case ReversibleEntryKind.TypedText:
                 case ReversibleEntryKind.ReplacedSelection:
                 {
+                    if (!string.IsNullOrEmpty(e.ProcessOrBundle) || e.WindowHandle != IntPtr.Zero)
+                    {
+                        if (!string.IsNullOrEmpty(e.ProcessOrBundle) &&
+                            PrivacyAppPolicy.IsSystemSecurityOrSelf(e.ProcessOrBundle))
+                        {
+                            break;
+                        }
+                        var front = accessibility.GetFrontmostApp();
+                        bool sameWindow = e.WindowHandle != IntPtr.Zero && front.MainWindowHandle == e.WindowHandle;
+                        bool sameProc = e.WindowHandle == IntPtr.Zero &&
+                                        !string.IsNullOrEmpty(e.ProcessOrBundle) &&
+                                        string.Equals(
+                                            PrivacyAppPolicy.NormalizeProcessName(front.ProcessName),
+                                            PrivacyAppPolicy.NormalizeProcessName(e.ProcessOrBundle),
+                                            StringComparison.OrdinalIgnoreCase);
+                        if (!sameWindow && !sameProc)
+                        {
+                            accessibility.ActivateWindow(e.WindowHandle, e.ProcessOrBundle);
+                            await Task.Delay(80).ConfigureAwait(false);
+                        }
+                    }
                     await Task.Run(() => input.PressHotkey(["ctrl", "z"])).ConfigureAwait(false);
                     await Task.Delay(60).ConfigureAwait(false);
                     undone.Add("reverted typing");

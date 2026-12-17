@@ -85,9 +85,17 @@ public sealed class AnthropicClient : IJarvisLLMClient
     }
 
     /// <inheritdoc />
+    public Task<LLMResponseResult> ExecutePlanStreamingAsync(
+        LLMRequestPayload payload,
+        Action<ActionStep> onActionReady,
+        CancellationToken ct = default) =>
+        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta: null, ct);
+
+    /// <inheritdoc />
     public async Task<LLMResponseResult> ExecutePlanStreamingAsync(
         LLMRequestPayload payload,
         Action<ActionStep> onActionReady,
+        Action<string>? onSayDelta,
         CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(payload.ApiKey))
@@ -98,11 +106,11 @@ public sealed class AnthropicClient : IJarvisLLMClient
 
         try
         {
-            return await StreamMessagesRequestAsync(payload, effort, start, onActionReady, ct).ConfigureAwait(false);
+            return await StreamMessagesRequestAsync(payload, effort, start, onActionReady, onSayDelta, ct).ConfigureAwait(false);
         }
         catch (LLMClientException ex) when (ex.Kind == LLMClientErrorKind.HttpError && ex.StatusCode == 400 && effort == "max")
         {
-            return await StreamMessagesRequestAsync(payload, "high", start, onActionReady, ct).ConfigureAwait(false);
+            return await StreamMessagesRequestAsync(payload, "high", start, onActionReady, onSayDelta, ct).ConfigureAwait(false);
         }
     }
 
@@ -112,7 +120,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
     public static string BuildRequestJson(LLMRequestPayload payload, string? effortOverride = null, bool stream = false)
     {
         var normalized = NormalizeAlternatingMessages(payload.Messages);
-        int cacheIdx = normalized.Count >= 2 ? normalized.Count - 2 : -1;
+        int cacheIdx = normalized.Count >= 1 ? normalized.Count - 1 : -1;
 
         var apiMessages = new JsonArray();
         for (int idx = 0; idx < normalized.Count; idx++)
@@ -168,7 +176,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
                 {
                     ["type"] = "text",
                     ["text"] = payload.SystemPrompt,
-                    ["cache_control"] = new JsonObject { ["type"] = "ephemeral" }
+                    ["cache_control"] = new JsonObject { ["type"] = "ephemeral", ["ttl"] = "1h" }
                 }
             },
             ["tools"] = new JsonArray
@@ -192,7 +200,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
         if (stream)
             root["stream"] = true;
 
-        return root.ToJsonString(LlmNetworking.JsonOptions);
+        return LlmNetworking.SerializeSortedJson(root);
     }
 
     /// <summary>
@@ -304,6 +312,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
         string effortOverride,
         long startTimestamp,
         Action<ActionStep> onActionReady,
+        Action<string>? onSayDelta,
         CancellationToken ct)
     {
         string json = BuildRequestJson(payload, effortOverride, stream: true);
@@ -318,6 +327,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
 
         var sseDecoder = new SseLineDecoder();
         var scanner = new StreamingActionScanner();
+        var sayScanner = onSayDelta is not null ? new StreamingSayScanner() : null;
         var toolJsonBuffer = new StringBuilder(512);
         var textBuffer = new StringBuilder(256);
         int? activeToolBlockIndex = null;
@@ -387,6 +397,12 @@ public sealed class AnthropicClient : IJarvisLLMClient
                                         throw LLMClientException.InvalidResponse("Anthropic streaming response exceeded 2 MB limit.");
                                     toolJsonBuffer.Append(partial);
                                     scanner.Feed(partial, onActionReady);
+                                    if (sayScanner is not null)
+                                    {
+                                        string sayDelta = sayScanner.Feed(partial);
+                                        if (sayDelta.Length > 0)
+                                            onSayDelta!(sayDelta);
+                                    }
                                 }
                             }
                             else if (deltaType == "text_delta" && TryGetString(deltaEl, "text") is { } txt)

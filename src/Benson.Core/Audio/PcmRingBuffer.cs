@@ -38,6 +38,7 @@ public sealed class PowerOfTwoPcmRingBuffer
     private readonly short[] _storage;
     private readonly int _mask;
     private long _totalWritten;
+    private long _lastCommittedCursor;
 
     public int Capacity { get; }
 
@@ -46,6 +47,64 @@ public sealed class PowerOfTwoPcmRingBuffer
         get
         {
             lock (_lock) return _totalWritten;
+        }
+    }
+
+    public long LastCommittedCursor
+    {
+        get
+        {
+            lock (_lock) return _lastCommittedCursor;
+        }
+    }
+
+    /// <summary>
+    /// Stamps the current write cursor after a command finishes or cancels so the next
+    /// command's pre-roll never reaches back into prior-command audio.
+    /// </summary>
+    public long MarkCommandCommitted()
+    {
+        lock (_lock)
+        {
+            _lastCommittedCursor = Math.Max(_lastCommittedCursor, _totalWritten);
+            return _lastCommittedCursor;
+        }
+    }
+
+    /// <summary>
+    /// Anchors a fresh push-to-talk or manual trigger near the current cursor, keeping a brief
+    /// margin (default 0.20 s) so words started just before pressing the key are not clipped.
+    /// </summary>
+    public long MarkFreshManualStart(double marginSeconds = 0.20, long muteEndCursor = 0, int sampleRate = 16_000)
+    {
+        lock (_lock)
+        {
+            int sr = Math.Max(1, sampleRate);
+            long margin = (long)(Math.Max(0.0, marginSeconds) * sr);
+            long anchor = Math.Max(muteEndCursor, Math.Max(0L, _totalWritten - margin));
+            _lastCommittedCursor = Math.Max(_lastCommittedCursor, anchor);
+            return _lastCommittedCursor;
+        }
+    }
+
+    /// <summary>
+    /// Computes the clamped start cursor for a newly activated command capture, preferring a recent
+    /// acoustic speech onset (&lt;= 10 s) when earlier than the pre-roll window while strictly clamping
+    /// to <c>max(muteEndCursor, LastCommittedCursor)</c> so prior commands cannot bleed in.
+    /// </summary>
+    public long ComputeCommandStartCursor(double preRollSeconds, long lastSpeechOnsetCursor, long muteEndCursor = 0, int sampleRate = 16_000)
+    {
+        lock (_lock)
+        {
+            int sr = Math.Max(1, sampleRate);
+            long totalWritten = _totalWritten;
+            long floorCursor = Math.Max(muteEndCursor, _lastCommittedCursor);
+            long preSamples = (long)(Math.Max(1.2, preRollSeconds) * sr);
+            long fallbackStart = Math.Max(0L, totalWritten - preSamples);
+            long candidate = (lastSpeechOnsetCursor > floorCursor && (totalWritten - lastSpeechOnsetCursor) <= (long)sr * 10L)
+                ? Math.Min(fallbackStart, lastSpeechOnsetCursor)
+                : fallbackStart;
+            return Math.Max(floorCursor, candidate);
         }
     }
 
@@ -149,6 +208,7 @@ public sealed class PowerOfTwoPcmRingBuffer
         {
             Array.Clear(_storage);
             _totalWritten = 0;
+            _lastCommittedCursor = 0;
         }
     }
 

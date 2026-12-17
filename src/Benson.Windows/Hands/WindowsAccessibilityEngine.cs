@@ -988,6 +988,108 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
         }
     }
 
+    public PointD? ResolveScrollFallbackPoint(PointD cursor)
+    {
+        if (!double.IsFinite(cursor.X) || !double.IsFinite(cursor.Y)) return null;
+        try
+        {
+            IntPtr fg = Win32.GetForegroundWindow();
+            if (fg == IntPtr.Zero || Win32.IsIconic(fg)) return null;
+
+            string fgClass = Win32.ReadWindowClassName(fg);
+            if (IsShellNonScrollableClass(fgClass)) return null;
+
+            var (fgPid, fgProc, fgApp) = ResolveEffectiveWindowProcess(fg);
+            var excluded = GetLiveExcludedApps();
+            string fgTitle = Win32.ReadWindowText(fg);
+            if (PrivacyAppPolicy.IsSystemSecurityOrSelf(fgProc, fgPid) ||
+                PrivacyAppPolicy.IsPrivacyBlocked(fgApp, fgProc, excluded) ||
+                (!string.IsNullOrEmpty(fgTitle) && PrivacyAppPolicy.IsPrivacyBlocked(fgTitle, fgProc, excluded)))
+            {
+                return null;
+            }
+
+            if (!Win32.TryGetVisibleWindowBounds(fg, out var fgRect) || fgRect.Width < 40 || fgRect.Height < 40)
+                return null;
+
+            var pt = new Win32.POINT((int)Math.Round(cursor.X), (int)Math.Round(cursor.Y));
+            var work = Forms.Screen.FromPoint(new Drawing.Point(pt.X, pt.Y)).WorkingArea;
+            bool needsFallback = !work.IsEmpty && !work.Contains(pt.X, pt.Y);
+
+            if (!needsFallback)
+            {
+                IntPtr hitHwnd = Win32.WindowFromPoint(pt);
+                if (hitHwnd == IntPtr.Zero)
+                {
+                    needsFallback = true;
+                }
+                else
+                {
+                    IntPtr rootHwnd = Win32.GetAncestor(hitHwnd, Win32.GA_ROOT);
+                    if (rootHwnd == IntPtr.Zero) rootHwnd = hitHwnd;
+
+                    string hitClass = Win32.ReadWindowClassName(hitHwnd);
+                    string rootClass = rootHwnd == hitHwnd ? hitClass : Win32.ReadWindowClassName(rootHwnd);
+                    if (IsShellNonScrollableClass(hitClass) || IsShellNonScrollableClass(rootClass))
+                    {
+                        needsFallback = true;
+                    }
+                    else
+                    {
+                        _ = Win32.GetWindowThreadProcessId(rootHwnd, out uint rootPid);
+                        if (rootPid == (uint)Environment.ProcessId)
+                        {
+                            needsFallback = true;
+                        }
+                        else
+                        {
+                            IntPtr lParam = unchecked((IntPtr)(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF)));
+                            IntPtr sent = Win32.SendMessageTimeoutW(
+                                rootHwnd,
+                                Win32.WM_NCHITTEST,
+                                UIntPtr.Zero,
+                                lParam,
+                                Win32.SMTO_ABORTIFHUNG,
+                                35,
+                                out UIntPtr htResult);
+                            if (sent != IntPtr.Zero)
+                            {
+                                int ht = unchecked((int)htResult.ToUInt64());
+                                if (ht is Win32.HTCAPTION or Win32.HTSYSMENU or Win32.HTMINBUTTON or Win32.HTMAXBUTTON or Win32.HTCLOSE)
+                                {
+                                    needsFallback = true;
+                                }
+                            }
+                            if (!needsFallback && rootHwnd == fg && pt.Y >= fgRect.Top && pt.Y < fgRect.Top + 42)
+                            {
+                                needsFallback = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!needsFallback) return null;
+
+            double centerX = fgRect.Left + fgRect.Width * 0.5;
+            double centerY = fgRect.Height > 120
+                ? Math.Max(fgRect.Top + 64.0, fgRect.Top + fgRect.Height * 0.5)
+                : fgRect.Top + fgRect.Height * 0.5;
+            return new PointD(centerX, centerY);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsShellNonScrollableClass(string className) =>
+        className.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+        className.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+        className.Equals("Progman", StringComparison.OrdinalIgnoreCase) ||
+        className.Equals("WorkerW", StringComparison.OrdinalIgnoreCase) ||
+        className.Equals("SHELLDLL_DefView", StringComparison.OrdinalIgnoreCase);
+
     private List<CachedMenuItem> GetOrLoadMenuItems(int pid)
     {
         long now = Environment.TickCount64;

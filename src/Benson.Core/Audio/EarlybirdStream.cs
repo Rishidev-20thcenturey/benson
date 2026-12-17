@@ -361,6 +361,15 @@ public sealed class EarlybirdStream
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Clear() => Count = 0;
 
+        public void ClearAndShrink(int maxCapacity)
+        {
+            Count = 0;
+            if (_data.Length > maxCapacity)
+            {
+                _data = Array.Empty<float>();
+            }
+        }
+
         public void Append(ReadOnlySpan<float> src)
         {
             if (src.IsEmpty)
@@ -439,6 +448,17 @@ public sealed class EarlybirdStream
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Reset() => Len = 0;
+
+        public void ResetAndShrink(int maxFrames, int headDim)
+        {
+            Len = 0;
+            int maxElems = maxFrames * headDim;
+            for (int h = 0; h < K.Length; h++)
+            {
+                if (K[h].Length > maxElems) K[h] = Array.Empty<float>();
+                if (V[h].Length > maxElems) V[h] = Array.Empty<float>();
+            }
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Trim(int newLen)
@@ -593,19 +613,21 @@ public sealed class EarlybirdStream
         _c1Len = 0;
         _c1Seen = 0;
 
+        const int MaxRetainedFrames = 256;
+        const int MaxRetainedHidden = MaxRetainedFrames * EarlybirdModel.HiddenSize;
         for (int i = 0; i < 7; i++)
         {
-            _fin[i].Clear();
+            _fin[i].ClearAndShrink(MaxRetainedHidden);
             _finLen[i] = 0;
         }
 
         for (int i = 0; i < EarlybirdModel.NumLayers; i++)
         {
-            _encFinK[i].Clear();
-            _encFinV[i].Clear();
+            _encFinK[i].ClearAndShrink(MaxRetainedHidden);
+            _encFinV[i].ClearAndShrink(MaxRetainedHidden);
             _encFinKVLen[i] = 0;
-            _cross[i].Reset();
-            _decCache[i].Reset();
+            _cross[i].ResetAndShrink(MaxRetainedFrames, EarlybirdModel.HeadDim);
+            _decCache[i].ResetAndShrink(MaxRetainedFrames, EarlybirdModel.HeadDim);
         }
 
         _hyp.Clear();

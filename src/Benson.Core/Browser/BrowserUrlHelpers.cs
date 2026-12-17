@@ -72,12 +72,25 @@ public static class BrowserUrlHelpers
 
     private static int ClampedPort(int port) => Math.Clamp(port, 1024, 65535);
 
-    private static string StripWww(string host) =>
-        host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host;
+    private static string NormalizeHost(string host)
+    {
+        var low = host.Trim().ToLowerInvariant();
+        if (low.StartsWith("www.", StringComparison.Ordinal))
+        {
+            var rest = low[4..];
+            if (rest.Contains('.')) return rest;
+        }
+        else if (low.StartsWith("m.", StringComparison.Ordinal))
+        {
+            var rest = low[2..];
+            if (rest.Contains('.')) return rest;
+        }
+        return low;
+    }
 
     /// <summary>
-    /// Exact hostname boundary match (strips leading <c>www.</c>, matches exact host or subdomain).
-    /// Prevents <c>x.com</c> from matching <c>netflix.com</c>.
+    /// Exact normalized hostname match (strips optional leading <c>www.</c> or <c>m.</c> when another dot remains).
+    /// Prevents <c>google.com</c> from matching <c>mail.google.com</c>/<c>docs.google.com</c> and <c>x.com</c> from matching <c>netflix.com</c>.
     /// </summary>
     public static bool TabUrlMatchesHost(string tabUrl, string targetUrlOrHost)
     {
@@ -93,7 +106,7 @@ public static class BrowserUrlHelpers
         {
             return false;
         }
-        var normTarget = StripWww(targetUri.Host.ToLowerInvariant());
+        var normTarget = NormalizeHost(targetUri.Host);
         if (normTarget.Length == 0) return false;
 
         if (!Uri.TryCreate(tabUrl.Trim(), UriKind.Absolute, out var tabUri) ||
@@ -101,8 +114,8 @@ public static class BrowserUrlHelpers
         {
             return false;
         }
-        var normHost = StripWww(tabUri.Host.ToLowerInvariant());
-        return normHost == normTarget || normHost.EndsWith("." + normTarget, StringComparison.Ordinal);
+        var normHost = NormalizeHost(tabUri.Host);
+        return normHost == normTarget;
     }
 
     /// <summary>
@@ -312,7 +325,7 @@ public static class BrowserUrlHelpers
         return null;
     }
 
-    public static (bool Matched, bool Ok, string ValueOrError) ExtractCdpResponse(string json, int expectedId)
+    public static (bool Matched, bool Ok, string ValueOrError) ExtractCdpResponse(string json, int expectedId, int maxOutputChars = 3000)
     {
         if (string.IsNullOrWhiteSpace(json)) return (false, false, string.Empty);
         try
@@ -347,7 +360,7 @@ public static class BrowserUrlHelpers
                 return (true, false, $"JS exception: {excText}");
             }
 
-            return (true, true, Truncate(json, 3000));
+            return (true, true, Truncate(json, Math.Max(256, maxOutputChars)));
         }
         catch (JsonException)
         {

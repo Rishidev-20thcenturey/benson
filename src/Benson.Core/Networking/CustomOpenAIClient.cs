@@ -169,9 +169,17 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
     }
 
     /// <inheritdoc />
+    public Task<LLMResponseResult> ExecutePlanStreamingAsync(
+        LLMRequestPayload payload,
+        Action<ActionStep> onActionReady,
+        CancellationToken ct = default) =>
+        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta: null, ct);
+
+    /// <inheritdoc />
     public async Task<LLMResponseResult> ExecutePlanStreamingAsync(
         LLMRequestPayload payload,
         Action<ActionStep> onActionReady,
+        Action<string>? onSayDelta,
         CancellationToken ct = default)
     {
         var endpointUri = ResolvedEndpointUrl(payload.CustomBaseUrl)
@@ -184,143 +192,178 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
             return await ExecutePlanAsync(payload, ct).ConfigureAwait(false);
 
         long start = Stopwatch.GetTimestamp();
-        string json = BuildRequestJson(
-            payload, caps.ForceToolChoice, caps.IncludeReasoningEffort, isLocal, stream: true);
 
-        using var req = CreateRequest(endpointUri, payload.ApiKey, json, acceptSse: true);
-        using var resp = await _streamClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        int status = (int)resp.StatusCode;
-
-        if (status is 400 or 422)
+        async Task<HttpResponseMessage> SendStreamAsync(EndpointCapabilities c)
         {
-            _capabilities[key] = new EndpointCapabilities(
-                ForceToolChoice: false,
-                IncludeReasoningEffort: false,
-                SupportsStreaming: false);
-            return await ExecutePlanAsync(payload, ct).ConfigureAwait(false);
+            string bodyJson = BuildRequestJson(
+                payload, c.ForceToolChoice, c.IncludeReasoningEffort, isLocal, stream: true);
+            using var request = CreateRequest(endpointUri, payload.ApiKey, bodyJson, acceptSse: true);
+            return await _streamClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         }
 
-        if (status is < 200 or >= 300)
+        var activeCaps = caps;
+        var resp = await SendStreamAsync(activeCaps).ConfigureAwait(false);
+        try
         {
-            string errRaw = await LlmNetworking.ReadLimitedErrorBodyAsync(resp.Content, 4096, ct).ConfigureAwait(false);
-            throw LLMClientException.HttpError(status, LlmNetworking.ScrubErrorBody(errRaw, payload.ApiKey));
-        }
+            int status = (int)resp.StatusCode;
 
-        var sseDecoder = new SseLineDecoder();
-        var scanner = new StreamingActionScanner();
-        var argBuffer = new StringBuilder(512);
-        var textBuffer = new StringBuilder(256);
-        LLMTokenUsage? usage = null;
-
-        void HandleSsePayload(string data)
-        {
-            JsonDocument doc;
-            try
+            if ((status is 400 or 422) && (activeCaps.ForceToolChoice || activeCaps.IncludeReasoningEffort))
             {
-                doc = JsonDocument.Parse(data);
-            }
-            catch (JsonException)
-            {
-                return;
+                _ = await LlmNetworking.ReadLimitedErrorBodyAsync(resp.Content, 4096, ct).ConfigureAwait(false);
+                resp.Dispose();
+                var relaxed = new EndpointCapabilities(
+                    ForceToolChoice: false,
+                    IncludeReasoningEffort: false,
+                    SupportsStreaming: true);
+                _capabilities[key] = relaxed;
+                activeCaps = relaxed;
+                resp = await SendStreamAsync(activeCaps).ConfigureAwait(false);
+                status = (int)resp.StatusCode;
             }
 
-            using (doc)
+            if (status is 400 or 422)
             {
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object)
-                    return;
+                _ = await LlmNetworking.ReadLimitedErrorBodyAsync(resp.Content, 4096, ct).ConfigureAwait(false);
+                _capabilities[key] = new EndpointCapabilities(
+                    ForceToolChoice: false,
+                    IncludeReasoningEffort: false,
+                    SupportsStreaming: false);
+                return await ExecutePlanAsync(payload, ct).ConfigureAwait(false);
+            }
 
-                if (root.TryGetProperty("error", out var errObj) && errObj.ValueKind == JsonValueKind.Object)
+            if (status is < 200 or >= 300)
+            {
+                string errRaw = await LlmNetworking.ReadLimitedErrorBodyAsync(resp.Content, 4096, ct).ConfigureAwait(false);
+                throw LLMClientException.HttpError(status, LlmNetworking.ScrubErrorBody(errRaw, payload.ApiKey));
+            }
+
+            var sseDecoder = new SseLineDecoder();
+            var scanner = new StreamingActionScanner();
+            var sayScanner = onSayDelta is not null ? new StreamingSayScanner() : null;
+            var argBuffer = new StringBuilder(512);
+            var textBuffer = new StringBuilder(256);
+            LLMTokenUsage? usage = null;
+
+            void HandleSsePayload(string data)
+            {
+                JsonDocument doc;
+                try
                 {
-                    string msg = TryGetString(errObj, "message") ?? "Custom provider stream error";
-                    throw LLMClientException.InvalidResponse(LlmNetworking.ScrubErrorBody(msg, payload.ApiKey));
+                    doc = JsonDocument.Parse(data);
+                }
+                catch (JsonException)
+                {
+                    return;
                 }
 
-                if (ParseUsage(root, payload.ModelId, isLocal) is { } parsedUsage)
-                    usage = parsedUsage;
-
-                if (root.TryGetProperty("choices", out var choices) &&
-                    choices.ValueKind == JsonValueKind.Array &&
-                    choices.GetArrayLength() > 0 &&
-                    choices[0].ValueKind == JsonValueKind.Object &&
-                    choices[0].TryGetProperty("delta", out var delta) &&
-                    delta.ValueKind == JsonValueKind.Object)
+                using (doc)
                 {
-                    if (delta.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind == JsonValueKind.Array)
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object)
+                        return;
+
+                    if (root.TryGetProperty("error", out var errObj) && errObj.ValueKind == JsonValueKind.Object)
                     {
-                        foreach (var tc in toolCalls.EnumerateArray())
+                        string msg = TryGetString(errObj, "message") ?? "Custom provider stream error";
+                        throw LLMClientException.InvalidResponse(LlmNetworking.ScrubErrorBody(msg, payload.ApiKey));
+                    }
+
+                    if (ParseUsage(root, payload.ModelId, isLocal) is { } parsedUsage)
+                        usage = parsedUsage;
+
+                    if (root.TryGetProperty("choices", out var choices) &&
+                        choices.ValueKind == JsonValueKind.Array &&
+                        choices.GetArrayLength() > 0 &&
+                        choices[0].ValueKind == JsonValueKind.Object &&
+                        choices[0].TryGetProperty("delta", out var delta) &&
+                        delta.ValueKind == JsonValueKind.Object)
+                    {
+                        if (delta.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind == JsonValueKind.Array)
                         {
-                            if (tc.ValueKind != JsonValueKind.Object)
-                                continue;
-                            int tcIdx = TryGetInt(tc, "index") ?? 0;
-                            if (tcIdx != 0)
-                                continue;
-                            if (tc.TryGetProperty("function", out var fn) &&
-                                fn.ValueKind == JsonValueKind.Object &&
-                                TryGetString(fn, "arguments") is { } argChunk)
+                            foreach (var tc in toolCalls.EnumerateArray())
                             {
-                                if (argChunk.Length > MaxResponseBytes - argBuffer.Length)
-                                    throw LLMClientException.InvalidResponse("Custom provider streaming response exceeded 2 MB limit.");
-                                argBuffer.Append(argChunk);
-                                scanner.Feed(argChunk, onActionReady);
+                                if (tc.ValueKind != JsonValueKind.Object)
+                                    continue;
+                                int tcIdx = TryGetInt(tc, "index") ?? 0;
+                                if (tcIdx != 0)
+                                    continue;
+                                if (tc.TryGetProperty("function", out var fn) &&
+                                    fn.ValueKind == JsonValueKind.Object &&
+                                    TryGetString(fn, "arguments") is { } argChunk)
+                                {
+                                    if (argChunk.Length > MaxResponseBytes - argBuffer.Length)
+                                        throw LLMClientException.InvalidResponse("Custom provider streaming response exceeded 2 MB limit.");
+                                    argBuffer.Append(argChunk);
+                                    scanner.Feed(argChunk, onActionReady);
+                                    if (sayScanner is not null)
+                                    {
+                                        string sayDelta = sayScanner.Feed(argChunk);
+                                        if (sayDelta.Length > 0)
+                                            onSayDelta!(sayDelta);
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    if (TryGetString(delta, "content") is { } contentChunk)
-                    {
-                        if (contentChunk.Length > MaxResponseBytes - textBuffer.Length)
-                            throw LLMClientException.InvalidResponse("Custom provider streaming text response exceeded 2 MB limit.");
-                        textBuffer.Append(contentChunk);
+                        if (TryGetString(delta, "content") is { } contentChunk)
+                        {
+                            if (contentChunk.Length > MaxResponseBytes - textBuffer.Length)
+                                throw LLMClientException.InvalidResponse("Custom provider streaming text response exceeded 2 MB limit.");
+                            textBuffer.Append(contentChunk);
+                        }
                     }
                 }
             }
-        }
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        var buffer = new byte[8192];
-        while (true)
-        {
-            ct.ThrowIfCancellationRequested();
-            int read = await stream.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
-            if (read <= 0)
-                break;
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var buffer = new byte[8192];
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                int read = await stream.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+                if (read <= 0)
+                    break;
 
-            List<string> lines;
-            try
-            {
-                lines = sseDecoder.Feed(buffer.AsSpan(0, read));
+                List<string> lines;
+                try
+                {
+                    lines = sseDecoder.Feed(buffer.AsSpan(0, read));
+                }
+                catch (InvalidOperationException ex)
+                {
+                    throw LLMClientException.InvalidResponse(ex.Message);
+                }
+                foreach (string line in lines)
+                    HandleSsePayload(line);
             }
-            catch (InvalidOperationException ex)
-            {
-                throw LLMClientException.InvalidResponse(ex.Message);
-            }
-            foreach (string line in lines)
+
+            foreach (string line in sseDecoder.Flush())
                 HandleSsePayload(line);
-        }
 
-        foreach (string line in sseDecoder.Flush())
-            HandleSsePayload(line);
+            ModelPlanResponse plan;
+            if (argBuffer.Length > 0)
+            {
+                plan = JarvisPrompts.ParsePlanJson(argBuffer.ToString());
+            }
+            else if (textBuffer.Length > 0)
+            {
+                plan = JarvisPrompts.ParsePlanFromTextFallback(textBuffer.ToString());
+            }
+            else
+            {
+                _capabilities.AddOrUpdate(
+                    key,
+                    new EndpointCapabilities(SupportsStreaming: false),
+                    (_, existing) => existing with { SupportsStreaming = false });
+                return await ExecutePlanAsync(payload, ct).ConfigureAwait(false);
+            }
 
-        ModelPlanResponse plan;
-        if (argBuffer.Length > 0)
-        {
-            plan = JarvisPrompts.ParsePlanJson(argBuffer.ToString());
+            return new LLMResponseResult(plan, LlmNetworking.ElapsedMs(start), payload.ModelId, usage ?? new LLMTokenUsage());
         }
-        else if (textBuffer.Length > 0)
+        finally
         {
-            plan = JarvisPrompts.ParsePlanFromTextFallback(textBuffer.ToString());
+            resp.Dispose();
         }
-        else
-        {
-            _capabilities.AddOrUpdate(
-                key,
-                new EndpointCapabilities(SupportsStreaming: false),
-                (_, existing) => existing with { SupportsStreaming = false });
-            return await ExecutePlanAsync(payload, ct).ConfigureAwait(false);
-        }
-
-        return new LLMResponseResult(plan, LlmNetworking.ElapsedMs(start), payload.ModelId, usage ?? new LLMTokenUsage());
     }
 
     /// <summary>
@@ -418,7 +461,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         if (stream)
             root["stream"] = true;
 
-        return root.ToJsonString(LlmNetworking.JsonOptions);
+        return LlmNetworking.SerializeSortedJson(root);
     }
 
     /// <summary>

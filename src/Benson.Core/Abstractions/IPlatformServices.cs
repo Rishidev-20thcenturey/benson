@@ -23,6 +23,7 @@ public interface IAccessibilityEngine
     ToolExecResult ArrangeFrontmostWindow(WindowTileLayout layout);
     bool FillFrontmostWindowIfCompact(int pid);
     void ActivateWindow(IntPtr hwnd, string? processName = null);
+    PointD? ResolveScrollFallbackPoint(PointD cursor) => null;
 }
 
 public interface IInputInjector : IDisposable
@@ -51,6 +52,8 @@ public interface IInputInjector : IDisposable
     Task DragAsync(PointD start, PointD end, bool preserveCursor = false, CancellationToken ct = default);
     void Scroll(int dx, int dy, PointD? at = null, bool preserveCursor = false);
     Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default);
+    Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at, bool preserveCursor, CancellationToken ct = default) =>
+        ScrollSmoothAsync(dxPixels, dyPixels, steps, at, ct);
     Task TypeTextAsync(string text, CancellationToken ct = default);
     Task PasteReplacingSelectionAsync(string text, CancellationToken ct = default);
     void PressKey(string key);
@@ -103,6 +106,11 @@ public interface IScreenVisionEngine : IDisposable
         int jpegQuality = 65,
         CancellationToken ct = default);
     Task WaitForScreenSettleAsync(ulong baselineHash, int maxWaitMs = 1500, bool isHover = false, CancellationToken ct = default);
+    Task WaitForScreenSettleAsync(ulong baselineHash, int maxWaitMs, bool isHover, int idleSettleMs, CancellationToken ct = default) =>
+        WaitForScreenSettleAsync(baselineHash, maxWaitMs, isHover, ct);
+    Task WaitForScrollSettleAsync(int maxWaitMs = 380, CancellationToken ct = default) =>
+        Task.Delay(Math.Clamp(maxWaitMs, 0, 140), ct);
+    IReadOnlyList<OcrLine>? CachedOcrLinesForFrame(ulong dHash, RectD logicalBounds) => null;
     Task<OcrHit?> FindTextOnScreenAsync(string query, bool privacyShieldEnabled = true, PointD? nearPoint = null, bool accurate = false, CancellationToken ct = default);
     short[] SnapshotSystemAudio16k(int? lastSeconds = null);
     void PurgeSystemAudio();

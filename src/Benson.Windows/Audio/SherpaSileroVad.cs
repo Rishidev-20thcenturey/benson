@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Threading.Channels;
 using Benson.Core.Abstractions;
+using Benson.Core.Audio;
 using Benson.Core.Models;
 using SherpaOnnx;
 
@@ -382,8 +383,11 @@ public sealed class SherpaSileroVad : ISileroVad
             {
                 var cfg = new VadModelConfig();
                 cfg.SileroVad.Model = modelPath;
-                cfg.SileroVad.Threshold = 0.55f;
-                cfg.SileroVad.MinSilenceDuration = 0.35f;
+                // Lowered from 0.55 to 0.40 so quiet speech and trailing syllables stay active.
+                // sherpa-onnx derives exit hysteresis internally (threshold - 0.15 = 0.25) and does not
+                // expose separate negativeThresholdOffset or silenceThresholdForSplit config fields.
+                cfg.SileroVad.Threshold = SttAudioHelpers.SileroDefaultThreshold;
+                cfg.SileroVad.MinSilenceDuration = 0.0f;
                 cfg.SileroVad.MinSpeechDuration = 0.12f;
                 cfg.SileroVad.MaxSpeechDuration = 30.0f;
                 cfg.SileroVad.WindowSize = ChunkSize;
@@ -453,7 +457,7 @@ public sealed class SherpaSileroVad : ISileroVad
 
                 try
                 {
-                    vad.AcceptWaveform(chunk);
+                    vad.AcceptWaveform(SttAudioHelpers.NormalizeChunkForVad(chunk));
                     bool detected = vad.IsSpeechDetected();
                     while (!vad.IsEmpty())
                     {

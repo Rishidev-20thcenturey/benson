@@ -33,9 +33,9 @@ public sealed class AppSettings
     public bool EnableTtsBargeIn { get; set; } = false;
     public bool AutoEffortBump { get; set; } = true;
 
-    public string OpenAIFastModel { get; set; } = "gpt-6.1-luna";
-    public string OpenAIVisionModel { get; set; } = "gpt-6.1-luna";
-    public string OpenAIDeepModel { get; set; } = "gpt-6.1-luna";
+    public string OpenAIFastModel { get; set; } = "gpt-6-luna";
+    public string OpenAIVisionModel { get; set; } = "gpt-6-luna";
+    public string OpenAIDeepModel { get; set; } = "gpt-6-luna";
     public string AnthropicFastModel { get; set; } = "claude-haiku-5-5";
     public string AnthropicDeepModel { get; set; } = "claude-haiku-5-5";
     public string CustomBaseUrl { get; set; } = "https://openrouter.ai/api/v1";
@@ -161,15 +161,16 @@ public static class SettingsStore
     private static void Normalize(AppSettings s)
     {
         if (s.ProviderChoice == LLMProviderChoice.Auto) s.ProviderChoice = LLMProviderChoice.Anthropic;
+        if (!Enum.IsDefined(s.SttMode)) s.SttMode = STTProviderMode.Earlybird;
         s.ScreenshotHistoryTurns = Math.Clamp(s.ScreenshotHistoryTurns, 1, 10);
         if (s.CdpPort is < 1024 or > 65535) s.CdpPort = 9222;
         if (s.SystemAudioBufferSeconds is not (30 or 60 or 90 or 120 or 180)) s.SystemAudioBufferSeconds = 90;
         if (string.IsNullOrWhiteSpace(s.WakeWord)) s.WakeWord = "benson";
         if (string.IsNullOrWhiteSpace(s.CustomBaseUrl)) s.CustomBaseUrl = "https://openrouter.ai/api/v1";
         if (string.IsNullOrWhiteSpace(s.CustomModelId)) s.CustomModelId = "anthropic/claude-haiku-5-5";
-        if (string.IsNullOrWhiteSpace(s.OpenAIFastModel)) s.OpenAIFastModel = "gpt-6.1-luna";
-        if (string.IsNullOrWhiteSpace(s.OpenAIVisionModel)) s.OpenAIVisionModel = "gpt-6.1-luna";
-        if (string.IsNullOrWhiteSpace(s.OpenAIDeepModel)) s.OpenAIDeepModel = "gpt-6.1-luna";
+        if (string.IsNullOrWhiteSpace(s.OpenAIFastModel) || s.OpenAIFastModel.Equals("gpt-6.1-luna", StringComparison.OrdinalIgnoreCase)) s.OpenAIFastModel = "gpt-6-luna";
+        if (string.IsNullOrWhiteSpace(s.OpenAIVisionModel) || s.OpenAIVisionModel.Equals("gpt-6.1-luna", StringComparison.OrdinalIgnoreCase)) s.OpenAIVisionModel = "gpt-6-luna";
+        if (string.IsNullOrWhiteSpace(s.OpenAIDeepModel) || s.OpenAIDeepModel.Equals("gpt-6.1-luna", StringComparison.OrdinalIgnoreCase)) s.OpenAIDeepModel = "gpt-6-luna";
         if (string.IsNullOrWhiteSpace(s.AnthropicFastModel)) s.AnthropicFastModel = "claude-haiku-5-5";
         if (string.IsNullOrWhiteSpace(s.AnthropicDeepModel)) s.AnthropicDeepModel = "claude-haiku-5-5";
         s.MonthlyUsageBuckets = RollingUsageLedger.Pruned(s.MonthlyUsageBuckets ?? []);

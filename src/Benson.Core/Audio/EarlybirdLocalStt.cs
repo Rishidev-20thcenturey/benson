@@ -35,6 +35,32 @@ public sealed class EarlybirdLocalStt : IDisposable
     public static bool ShouldAutoResetContext(double durationSeconds, bool isCommandActive) =>
         !isCommandActive && durationSeconds >= 20.0;
 
+    /// <summary>
+    /// Handoff rule for hybrid Earlybird + Parakeet refinement:
+    /// when <paramref name="alwaysRefineNonTrivial"/> is <see langword="true"/> (default), refines every
+    /// non-trivial command via Parakeet so confident 4-bit mishearings are still corrected; skips trivial
+    /// single-step commands only when Earlybird is near-certain (<c>&gt;= 0.98</c>).
+    /// </summary>
+    public static bool ShouldRefineWithParakeet(
+        EarlybirdUpdate? update,
+        string commandText,
+        string wakeWord,
+        bool capturedViaWakeWord,
+        float threshold = HighConfidenceThreshold,
+        bool alwaysRefineNonTrivial = true)
+    {
+        float minConf = update is { Words.Count: > 0 }
+            ? update.MinCommandWordConfidence(wakeWord, capturedViaWakeWord)
+            : 0.0f;
+        if (VoiceCommandParsers.ShouldSkipCloudRefine(commandText))
+            return minConf < 0.98f;
+        if (alwaysRefineNonTrivial)
+            return true;
+        if (update is null || update.Words.Count == 0)
+            return true;
+        return minConf < threshold;
+    }
+
     public bool IsLoadedInRam => Volatile.Read(ref _isLoadedInRam);
 
     public event Action<EarlybirdUpdate>? UpdateReceived;

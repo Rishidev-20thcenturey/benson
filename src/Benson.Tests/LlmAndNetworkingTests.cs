@@ -63,9 +63,15 @@ public sealed class LlmAndNetworkingTests
         Assert.That(root["max_tokens"]!.GetValue<int>(), Is.EqualTo(2048));
         Assert.That(root["output_config"]!["effort"]!.GetValue<string>(), Is.EqualTo("low"));
         Assert.That(root["system"]![0]!["cache_control"]!["type"]!.GetValue<string>(), Is.EqualTo("ephemeral"));
+        Assert.That(root["system"]![0]!["cache_control"]!["ttl"]!.GetValue<string>(), Is.EqualTo("1h"));
         Assert.That(root["messages"]![0]!["content"]![0]!["type"]!.GetValue<string>(), Is.EqualTo("text"));
         Assert.That(root["messages"]![0]!["content"]![1]!["type"]!.GetValue<string>(), Is.EqualTo("image"));
-        Assert.That(root["messages"]![1]!["content"]!.AsArray().Last()!["cache_control"]!["type"]!.GetValue<string>(), Is.EqualTo("ephemeral"));
+        Assert.That(root["messages"]![1]!["content"]!.AsArray().Last()!["cache_control"], Is.Null);
+        Assert.That(root["messages"]![2]!["content"]!.AsArray().Last()!["cache_control"]!["type"]!.GetValue<string>(), Is.EqualTo("ephemeral"));
+
+        var turn1Payload = new LLMRequestPayload("SYS", [new(ConversationRole.User, "hello")], "claude-haiku-5-5", "sk-ant-test", ModelTier.Fast, ReasoningEffortLevel.Lowest);
+        var turn1Root = JsonNode.Parse(AnthropicClient.BuildRequestJson(turn1Payload, "low", stream: false))!;
+        Assert.That(turn1Root["messages"]![0]!["content"]!.AsArray().Last()!["cache_control"]!["type"]!.GetValue<string>(), Is.EqualTo("ephemeral"));
     }
 
     [Test]
@@ -118,9 +124,11 @@ public sealed class LlmAndNetworkingTests
         Assert.That(ReasoningEffortLevel.Lowest.AnthropicValue("claude-haiku-5-5", ModelTier.Fast), Is.EqualTo("low"));
         Assert.That(ReasoningEffortLevel.Lowest.AnthropicValue("claude-sonnet-5-5", ModelTier.Deep), Is.EqualTo("medium"));
         Assert.That(ReasoningEffortLevel.Lowest.OpenAIValue("gpt-6.1-terra", ModelTier.Vision), Is.EqualTo("none"));
-        Assert.That(ReasoningEffortLevel.Max.OpenAIValue("gpt-6.1-luna", ModelTier.Fast), Is.EqualTo("high"));
+        Assert.That(ReasoningEffortLevel.Lowest.OpenAIValue("gpt-6-luna", ModelTier.Fast), Is.EqualTo("none"));
+        Assert.That(ReasoningEffortLevel.Max.OpenAIValue("gpt-6-luna", ModelTier.Fast), Is.EqualTo("high"));
         Assert.That(ReasoningEffortLevel.Max.OpenAIValue("gpt-6.1-sol", ModelTier.Deep), Is.EqualTo("xhigh"));
         Assert.That(ReasoningEffortLevel.Lowest.CustomOpenAIValue(isLocal: true), Is.Null);
+        Assert.That(ReasoningEffortLevel.Lowest.CustomOpenAIValue(isLocal: false), Is.Null);
     }
 
     [Test]
@@ -151,7 +159,7 @@ public sealed class LlmAndNetworkingTests
     public void OpenAI_And_Jev_ResponseParsing()
     {
         var oaiJson = """{"output":[{"type":"function_call","name":"execute_batch","arguments":"{\"done\":true,\"need_screenshot\":false,\"escalate_deep\":false,\"actions\":[],\"say\":\"Hello\"}"}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":20}}""";
-        var (plan, usage) = OpenAIClient.ParseResponsesApiResponse(oaiJson, "gpt-6.1-luna");
+        var (plan, usage) = OpenAIClient.ParseResponsesApiResponse(oaiJson, "gpt-6-luna");
         Assert.That(plan.Done, Is.True);
         Assert.That(plan.Say, Is.EqualTo("Hello"));
         Assert.That(usage.CachedReadTokens, Is.EqualTo(40));

@@ -73,7 +73,8 @@ public enum STTProviderMode
     WindowsLocal,
     Earlybird,
     Parakeet,
-    OpenAI
+    OpenAI,
+    Groq
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -124,7 +125,8 @@ public enum SecretAccount
     Anthropic,
     Custom,
     Jev,
-    GeminiDecision
+    GeminiDecision,
+    Groq
 }
 
 public enum ScrollDirection
@@ -193,8 +195,15 @@ public static class CoreEnumExtensions
         STTProviderMode.Earlybird => "Earlybird",
         STTProviderMode.Parakeet => "Parakeet",
         STTProviderMode.OpenAI => "OpenAI",
+        STTProviderMode.Groq => "Groq",
         _ => mode.ToString()
     };
+
+    public static bool IsCloud(this STTProviderMode mode) =>
+        mode is STTProviderMode.OpenAI or STTProviderMode.Groq;
+
+    public static bool UsesEarlybirdTriggerWhenAvailable(this STTProviderMode mode) =>
+        mode != STTProviderMode.WindowsLocal;
 
     public static string DisplayName(this DarianVoiceChoice voice) => voice switch
     {
@@ -269,7 +278,8 @@ public static class CoreEnumExtensions
         {
             return level switch
             {
-                ReasoningEffortLevel.Lowest or ReasoningEffortLevel.Low => "low",
+                ReasoningEffortLevel.Lowest => "none",
+                ReasoningEffortLevel.Low => "low",
                 ReasoningEffortLevel.Medium => "medium",
                 ReasoningEffortLevel.High or ReasoningEffortLevel.Max => "high",
                 _ => "low"
@@ -288,10 +298,10 @@ public static class CoreEnumExtensions
 
     public static string? CustomOpenAIValue(this ReasoningEffortLevel level, bool isLocal)
     {
-        if (isLocal && level == ReasoningEffortLevel.Lowest) return null;
+        _ = isLocal;
         return level switch
         {
-            ReasoningEffortLevel.Lowest => "low",
+            ReasoningEffortLevel.Lowest => null,
             ReasoningEffortLevel.Low => "low",
             ReasoningEffortLevel.Medium => "medium",
             ReasoningEffortLevel.High => "high",
@@ -307,12 +317,21 @@ public static class CoreEnumExtensions
         SecretAccount.Custom => "custom_api_key",
         SecretAccount.Jev => "jev_api_key",
         SecretAccount.GeminiDecision => "gemini_decision_api_key",
+        SecretAccount.Groq => "groq_api_key",
         _ => account.ToString().ToLowerInvariant()
     };
 
-    public static string? CloudModelId(this STTProviderMode mode) => mode == STTProviderMode.OpenAI ? "gpt-4o-mini-transcribe" : null;
+    public static string? CloudModelId(this STTProviderMode mode) => mode switch
+    {
+        STTProviderMode.OpenAI => "gpt-4o-mini-transcribe",
+        STTProviderMode.Groq => "whisper-large-v3-turbo",
+        _ => null
+    };
 
-    public static Uri? CloudEndpointUri(this STTProviderMode mode) => mode == STTProviderMode.OpenAI
-        ? new Uri("https://api.openai.com/v1/audio/transcriptions")
-        : null;
+    public static Uri? CloudEndpointUri(this STTProviderMode mode) => mode switch
+    {
+        STTProviderMode.OpenAI => new Uri("https://api.openai.com/v1/audio/transcriptions"),
+        STTProviderMode.Groq => new Uri("https://api.groq.com/openai/v1/audio/transcriptions"),
+        _ => null
+    };
 }

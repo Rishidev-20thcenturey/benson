@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
+using Benson.Core.Networking;
 using Benson.Core.Security;
 
 namespace Benson.Core.State;
@@ -137,6 +138,8 @@ public sealed class CursorOverlayState : INotifyPropertyChanged
 
 public sealed class AppState : INotifyPropertyChanged
 {
+    public const double DefaultDrawingFadeSeconds = 8.0;
+
     private readonly ISecretStore _secrets;
     private readonly string? _settingsPath;
     private readonly string _eventsLogPath;
@@ -148,6 +151,10 @@ public sealed class AppState : INotifyPropertyChanged
     private CancellationTokenSource? _cursorHideCts;
     private CancellationTokenSource? _undoHideCts;
     private CancellationTokenSource? _drawingsHideCts;
+    private CancellationTokenSource? _demoCts;
+    private DateTimeOffset _drawingsFadeAt = DateTimeOffset.MinValue;
+    private bool _isReplyHoverPaused;
+    private double _lastReplyAutoHideSeconds = 6.0;
 
     private AppSettings _settings;
 
@@ -168,8 +175,8 @@ public sealed class AppState : INotifyPropertyChanged
         _eventsLogPath = eventsLogPath ?? BensonPaths.EventsLogPath;
         _settings = SettingsStore.Load(settingsPath);
         _isEarlybirdAvailable = earlybirdAvailable;
-        if (earlybirdAvailable) _settings.SttMode = STTProviderMode.Earlybird;
-        else if (_settings.SttMode == STTProviderMode.Earlybird) _settings.SttMode = STTProviderMode.WindowsLocal;
+        if (!earlybirdAvailable && _settings.SttMode == STTProviderMode.Earlybird)
+            _settings.SttMode = STTProviderMode.WindowsLocal;
         _monthlyUsageStats = RollingUsageLedger.Aggregate(_settings.MonthlyUsageBuckets);
         RefreshSecretStatus();
     }
@@ -194,6 +201,9 @@ public sealed class AppState : INotifyPropertyChanged
 
     private bool _replyUseLightSurface;
     public bool ReplyUseLightSurface { get => _replyUseLightSurface; set => SetField(ref _replyUseLightSurface, value); }
+
+    private bool _isReplyStreaming;
+    public bool IsReplyStreaming { get => _isReplyStreaming; set => SetField(ref _isReplyStreaming, value); }
 
     private IReadOnlyList<HUDDrawing> _drawings = [];
     public IReadOnlyList<HUDDrawing> Drawings
@@ -294,8 +304,16 @@ public sealed class AppState : INotifyPropertyChanged
     private bool _hasCustomKey; public bool HasCustomKey { get => _hasCustomKey; private set => SetField(ref _hasCustomKey, value); }
     private bool _hasJevKey; public bool HasJevKey { get => _hasJevKey; private set => SetField(ref _hasJevKey, value); }
     private bool _hasGeminiDecisionKey; public bool HasGeminiDecisionKey { get => _hasGeminiDecisionKey; private set => SetField(ref _hasGeminiDecisionKey, value); }
+    private bool _hasGroqKey; public bool HasGroqKey { get => _hasGroqKey; private set => SetField(ref _hasGroqKey, value); }
 
     public bool HasAnyPrimaryKey => HasAnthropicKey || HasOpenAIKey || HasCustomKey;
+
+    public bool HasKeylessLocalCustomEndpoint =>
+        !string.IsNullOrWhiteSpace(CustomModelId) &&
+        CustomOpenAIClient.ResolvedEndpointUrl(CustomBaseUrl) is { } uri &&
+        CustomOpenAIClient.IsLocalEndpoint(uri);
+
+    public bool HasUsablePrimaryProvider => HasAnyPrimaryKey || HasKeylessLocalCustomEndpoint;
 
     public void RefreshSecretStatus()
     {
@@ -304,6 +322,7 @@ public sealed class AppState : INotifyPropertyChanged
         HasCustomKey = _secrets.Exists(SecretAccount.Custom);
         HasJevKey = _secrets.Exists(SecretAccount.Jev);
         HasGeminiDecisionKey = _secrets.Exists(SecretAccount.GeminiDecision);
+        HasGroqKey = _secrets.Exists(SecretAccount.Groq);
     }
 
     // Persisted preferences
@@ -377,38 +396,97 @@ public sealed class AppState : INotifyPropertyChanged
         Persist();
     }
 
-    public void ShowReply(string text, double autoHideAfter = 6.0, bool speak = true, PointD? anchor = null)
+    public void UpdateStreamingReply(string text, PointD? anchor = null)
     {
-        var clean = PrivacyRedactor.RedactText(text).Trim();
+        var clean = PrivacyRedactor.RedactText(text).TrimStart();
         if (clean.Length == 0) return;
 
-        bool useLight = false;
-        if (RegionLuminanceSampler is not null)
+        if (ReplyText is null && RegionLuminanceSampler is not null)
         {
             var sampleRect = anchor is { } a
                 ? new RectD(a.X - 160, a.Y - 40, 320, 80)
                 : new RectD(600, 110, 320, 80);
             var luma = RegionLuminanceSampler(sampleRect);
-            if (luma.HasValue) useLight = luma.Value < 0.44;
+            if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
         }
-        ReplyUseLightSurface = useLight;
+        _replyHideCts?.Cancel();
+        IsReplyStreaming = true;
+        ReplyAnchorPoint = anchor;
+        ReplyText = clean;
+    }
+
+    public void RefreshReplySurfaceLuminance(RectD globalRect)
+    {
+        if (RegionLuminanceSampler is null || globalRect.IsEmpty) return;
+        var luma = RegionLuminanceSampler(globalRect);
+        if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
+    }
+
+    public void ShowReply(string text, double autoHideAfter = 6.0, bool speak = true, PointD? anchor = null)
+    {
+        var clean = PrivacyRedactor.RedactText(text).Trim();
+        if (clean.Length == 0) return;
+
+        bool wasStreaming = IsReplyStreaming;
+        if (!wasStreaming && RegionLuminanceSampler is not null)
+        {
+            var sampleRect = anchor is { } a
+                ? new RectD(a.X - 160, a.Y - 40, 320, 80)
+                : new RectD(600, 110, 320, 80);
+            var luma = RegionLuminanceSampler(sampleRect);
+            if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
+        }
+        IsReplyStreaming = false;
         ReplyAnchorPoint = anchor;
         ReplyText = clean;
 
         if (speak && VoiceReplyChoice != DarianVoiceChoice.Off)
             ReplySpeakRequested?.Invoke(clean, EnableTtsBargeIn);
 
+        double effective = Math.Max(autoHideAfter, Math.Min(14.0, clean.Length * 0.045 + 2.5));
+        _lastReplyAutoHideSeconds = effective;
+
+        if (Drawings.Any(d => !d.Persist))
+            ExtendEphemeralDrawings(effective + 1.0);
+
+        if (_isReplyHoverPaused)
+        {
+            _replyHideCts?.Cancel();
+            return;
+        }
+        ScheduleReplyAutoHide(clean, effective);
+    }
+
+    public void SetReplyHoverPaused(bool paused)
+    {
+        if (_isReplyHoverPaused == paused) return;
+        _isReplyHoverPaused = paused;
+        if (paused)
+        {
+            _replyHideCts?.Cancel();
+        }
+        else if (!IsReplyStreaming && ReplyText is { Length: > 0 } current)
+        {
+            double resume = Math.Clamp(_lastReplyAutoHideSeconds * 0.6, 2.5, 6.0);
+            ScheduleReplyAutoHide(current, resume);
+        }
+    }
+
+    private void ScheduleReplyAutoHide(string expectedText, double delaySeconds)
+    {
         _replyHideCts?.Cancel();
         var cts = new CancellationTokenSource();
         _replyHideCts = cts;
-        double effective = Math.Max(autoHideAfter, Math.Min(14.0, clean.Length * 0.045 + 2.5));
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(effective), cts.Token).ConfigureAwait(false);
-                if (!cts.IsCancellationRequested && ReplyText == clean)
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested && !IsReplyStreaming && !_isReplyHoverPaused && ReplyText == expectedText)
+                {
                     ReplyText = null;
+                    ReplyAnchorPoint = null;
+                }
             }
             catch (OperationCanceledException) { }
         });
@@ -417,38 +495,151 @@ public sealed class AppState : INotifyPropertyChanged
     public void HideReply()
     {
         _replyHideCts?.Cancel();
+        _isReplyHoverPaused = false;
+        IsReplyStreaming = false;
         ReplyText = null;
         ReplyAnchorPoint = null;
     }
 
-    public void SetDrawings(IReadOnlyList<HUDDrawing> items, double ephemeralFadeSeconds = 3.5)
+    public void DismissReply() => HideReply();
+
+    public void SetDrawings(IReadOnlyList<HUDDrawing> items, double ephemeralFadeSeconds = DefaultDrawingFadeSeconds)
     {
         Drawings = items;
         _drawingsHideCts?.Cancel();
+        _drawingsFadeAt = DateTimeOffset.MinValue;
         if (items.Any(d => !d.Persist))
+            ScheduleEphemeralDrawingsFade(ephemeralFadeSeconds);
+    }
+
+    public void AddDrawings(IReadOnlyList<HUDDrawing> items, double ephemeralFadeSeconds = DefaultDrawingFadeSeconds)
+    {
+        if (items.Count == 0) return;
+        var combined = new List<HUDDrawing>(Drawings.Count + items.Count);
+        combined.AddRange(Drawings);
+        combined.AddRange(items);
+        if (combined.Count > 24)
+            combined.RemoveRange(0, combined.Count - 24);
+        SetDrawings(combined, ephemeralFadeSeconds);
+    }
+
+    public void ExtendEphemeralDrawings(double fadeSeconds)
+    {
+        if (!Drawings.Any(d => !d.Persist)) return;
+        var desired = DateTimeOffset.UtcNow.AddSeconds(Math.Max(0.5, fadeSeconds));
+        if (desired <= _drawingsFadeAt) return;
+        ScheduleEphemeralDrawingsFade(Math.Max(0.5, fadeSeconds));
+    }
+
+    private void ScheduleEphemeralDrawingsFade(double fadeSeconds)
+    {
+        _drawingsHideCts?.Cancel();
+        var clamped = Math.Max(0.5, fadeSeconds);
+        _drawingsFadeAt = DateTimeOffset.UtcNow.AddSeconds(clamped);
+        var cts = new CancellationTokenSource();
+        _drawingsHideCts = cts;
+        _ = Task.Run(async () =>
         {
-            var cts = new CancellationTokenSource();
-            _drawingsHideCts = cts;
-            _ = Task.Run(async () =>
+            try
             {
-                try
+                await Task.Delay(TimeSpan.FromSeconds(clamped), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(ephemeralFadeSeconds), cts.Token).ConfigureAwait(false);
-                    if (!cts.IsCancellationRequested)
-                    {
-                        var remaining = Drawings.Where(d => d.Persist).ToList();
-                        Drawings = remaining;
-                    }
+                    _drawingsFadeAt = DateTimeOffset.MinValue;
+                    Drawings = Drawings.Where(d => d.Persist).ToList();
                 }
-                catch (OperationCanceledException) { }
-            });
-        }
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    public void ClearEphemeralDrawings()
+    {
+        _drawingsHideCts?.Cancel();
+        _drawingsFadeAt = DateTimeOffset.MinValue;
+        if (Drawings.Count == 0) return;
+        var remaining = Drawings.Where(d => d.Persist).ToList();
+        if (remaining.Count != Drawings.Count)
+            Drawings = remaining;
     }
 
     public void ClearDrawings()
     {
         _drawingsHideCts?.Cancel();
-        Drawings = [];
+        _drawingsFadeAt = DateTimeOffset.MinValue;
+        if (Drawings.Count > 0)
+            Drawings = [];
+    }
+
+    public bool IsDemoRunning { get; private set; }
+
+    public void StartOfflineDemo(RectD screenBounds)
+    {
+        StopOfflineDemo();
+        IsDemoRunning = true;
+        var cts = new CancellationTokenSource();
+        _demoCts = cts;
+
+        double w = Math.Max(640, screenBounds.Width);
+        double h = Math.Max(400, screenBounds.Height);
+        double boxW = Math.Clamp(w * 0.24, 240, 380);
+        double boxH = Math.Clamp(h * 0.16, 110, 170);
+        double boxX = screenBounds.Left + w * 0.5 - boxW * 0.5;
+        double boxY = screenBounds.Top + h * 0.44 - boxH * 0.5;
+
+        LiveStatusText = "Demo preview";
+        Phase = JarvisPhase.Acting;
+        SetDrawings(
+            [
+                new HUDDrawing(
+                    Guid.NewGuid(),
+                    HUDDrawingKind.Box,
+                    boxX,
+                    boxY,
+                    boxX + boxW,
+                    boxY + boxH,
+                    boxW,
+                    boxH,
+                    "Sample highlight",
+                    "#63B3FF",
+                    Persist: false)
+            ],
+            ephemeralFadeSeconds: 7.5);
+        ShowReply(
+            "Offline Demo\nThis is how Benson highlights regions on screen and displays live answers. Add an API key in Settings whenever you are ready.",
+            autoHideAfter: 6.5,
+            speak: false,
+            anchor: new PointD(boxX, boxY));
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(6.8), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested)
+                    StopOfflineDemo();
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    public void StopOfflineDemo()
+    {
+        var cts = Interlocked.Exchange(ref _demoCts, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
+        if (!IsDemoRunning) return;
+        IsDemoRunning = false;
+        if (Phase == JarvisPhase.Acting && LiveStatusText == "Demo preview")
+        {
+            LiveStatusText = string.Empty;
+            Phase = JarvisPhase.Sleeping;
+        }
+        ClearEphemeralDrawings();
+        HideReply();
     }
 
     public void ShowAgentCursor(PointD pt, double autoHideAfter = 0.75)

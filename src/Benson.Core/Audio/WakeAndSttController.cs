@@ -9,7 +9,7 @@ namespace Benson.Core.Audio;
 
 /// <summary>
 /// Full wake-word, open-session, VAD-gated Earlybird streaming, endpointing, live-scroll,
-/// live-dictation, push-to-talk smart dictation, and hybrid Parakeet/OpenAI refinement controller.
+/// live-dictation, push-to-talk smart dictation, and hybrid Parakeet/OpenAI/Groq refinement controller.
 /// </summary>
 public sealed class WakeAndSttController : IDisposable
 {
@@ -106,10 +106,12 @@ public sealed class WakeAndSttController : IDisposable
     private CancellationTokenSource? _idleSleepTimerCts;
     private bool _hasActiveCloudRefine;
 
-    // Optional hooks for host TTS coordination and live dictation acceptance
+    // Optional hooks for host TTS coordination, live dictation acceptance, and STT context
     public Func<bool>? IsTtsSpeaking { get; set; }
     public Action? StopTtsRequested { get; set; }
     public Func<string?, bool>? LiveDictationAcceptCheck { get; set; }
+    public Func<RunningAppInfo>? GetFrontmostApp { get; set; }
+    public Func<string?>? GetMemorySnippet { get; set; }
 
     public event Action<string, bool>? CommandCommitted;
     public event Action<string, bool>? SteeringNoteReceived;
@@ -179,18 +181,17 @@ public sealed class WakeAndSttController : IDisposable
         lock (_audioLock)
         {
             _usingEarlybirdGate = enabled;
-            if (!enabled)
+            _earlybirdGateOpen = false;
+            _earlybirdTrailingLeft = 0;
+            _emittedIdleResetForSilence = false;
+            if (enabled)
             {
-                _earlybirdGateOpen = false;
-                _earlybirdTrailingLeft = 0;
-                _emittedIdleResetForSilence = false;
-            }
-            else
-            {
-                _earlybirdGateOpen = false;
-                _earlybirdTrailingLeft = 0;
                 _lastEarlybirdFedCursor = _ring.WriteCursor;
-                _emittedIdleResetForSilence = false;
+            }
+            long committed = _ring.MarkCommandCommitted();
+            if (_lastSpeechOnsetCursor < committed)
+            {
+                _lastSpeechOnsetCursor = committed;
             }
         }
     }
@@ -203,7 +204,7 @@ public sealed class WakeAndSttController : IDisposable
         {
             if (_disposed || _isRunning) return;
             _isRunning = true;
-            startEarlybird = _appState.SttMode == STTProviderMode.Earlybird &&
+            startEarlybird = _appState.SttMode.UsesEarlybirdTriggerWhenAvailable() &&
                              (_earlybird.IsLoadedInRam || EarlybirdLocalStt.IsAvailableOnDisk());
             SetUsingEarlybirdLocked(startEarlybird);
             if (startEarlybird)
@@ -219,6 +220,8 @@ public sealed class WakeAndSttController : IDisposable
             _lastMeterUpdateAt = double.NegativeInfinity;
             _lastResumeNotifyAt = double.NegativeInfinity;
             _lastEarlybirdFedCursor = _ring.WriteCursor;
+            long committed = _ring.MarkCommandCommitted();
+            _lastSpeechOnsetCursor = Math.Max(_muteEndCursor, committed);
             _emittedIdleResetForSilence = false;
             _earlybirdGateOpen = false;
             _earlybirdTrailingLeft = 0;
@@ -232,27 +235,37 @@ public sealed class WakeAndSttController : IDisposable
         _windowsSpeech.TranscriptReceived -= OnWindowsTranscriptReceived;
         _windowsSpeech.TranscriptReceived += OnWindowsTranscriptReceived;
 
-        if (startEarlybird)
+        try
         {
-            if (_earlybird.StartStream(ebGen, update => OnEarlybirdUpdate(update, ebGen)))
+            if (startEarlybird)
             {
-                var hybridNote = _parakeet.IsModelDownloaded ? " + Parakeet parallel refine (<96% conf)" : string.Empty;
-                _appState.AppendLog($"Speech engine: Earlybird-29M (-90ms stream{hybridNote})");
+                if (_earlybird.StartStream(ebGen, update => OnEarlybirdUpdate(update, ebGen)))
+                {
+                    var hybridNote = _appState.SttMode.IsCloud()
+                        ? $" + {_appState.SttMode.ShortLabel()} cloud refine"
+                        : (_parakeet.IsModelDownloaded ? " + Parakeet parallel refine" : string.Empty);
+                    _appState.AppendLog($"Speech engine: Earlybird-29M (-90ms stream{hybridNote})");
+                }
+                else
+                {
+                    lock (_stateLock) SetUsingEarlybirdLocked(false);
+                    _appState.AppendLog("Earlybird unavailable — falling back to Windows Speech");
+                    _windowsSpeech.Start();
+                }
             }
             else
             {
-                lock (_stateLock) SetUsingEarlybirdLocked(false);
-                _appState.AppendLog("Earlybird unavailable — falling back to Windows Speech");
                 _windowsSpeech.Start();
+                _appState.AppendLog($"Wake listener active (\"{_appState.WakeWord}\", Windows Speech + local VAD)");
             }
-        }
-        else
-        {
-            _windowsSpeech.Start();
-            _appState.AppendLog($"Wake listener active (\"{_appState.WakeWord}\", Windows Speech + local VAD)");
-        }
 
-        _capture.Start();
+            _capture.Start();
+        }
+        catch
+        {
+            Stop();
+            throw;
+        }
     }
 
     public void Stop()
@@ -288,6 +301,7 @@ public sealed class WakeAndSttController : IDisposable
         {
             _vad.ResetAll();
             _hpf.Reset();
+            _lastSpeechOnsetCursor = Math.Max(_muteEndCursor, _ring.LastCommittedCursor);
             _isMutedForTts = false;
             _earlybirdGateOpen = false;
             _earlybirdTrailingLeft = 0;
@@ -326,7 +340,7 @@ public sealed class WakeAndSttController : IDisposable
         lock (_stateLock)
         {
             if (!_isRunning) return;
-            bool wantsEarlybird = _appState.SttMode == STTProviderMode.Earlybird &&
+            bool wantsEarlybird = _appState.SttMode.UsesEarlybirdTriggerWhenAvailable() &&
                                   (_earlybird.IsLoadedInRam || EarlybirdLocalStt.IsAvailableOnDisk());
             if (wantsEarlybird && !_usingEarlybird)
             {
@@ -370,6 +384,7 @@ public sealed class WakeAndSttController : IDisposable
         if (!running) Start();
         else BeginRecognitionSession();
 
+        MarkFreshManualStart(0.20);
         List<Action> events;
         lock (_stateLock)
         {
@@ -404,6 +419,7 @@ public sealed class WakeAndSttController : IDisposable
         if (!running) Start();
         else BeginRecognitionSession();
 
+        MarkFreshManualStart(0.20);
         List<Action> events;
         lock (_stateLock)
         {
@@ -424,7 +440,6 @@ public sealed class WakeAndSttController : IDisposable
 
     public void EndPushToTalkCapture()
     {
-        bool commitNow = false;
         lock (_stateLock)
         {
             if (!_capturedViaPushToTalk) return;
@@ -433,19 +448,8 @@ public sealed class WakeAndSttController : IDisposable
                 _capturedViaPushToTalk = false;
                 return;
             }
-            if (_latestCommandText.Length > 0 || _usingEarlybird)
-            {
-                commitNow = true;
-            }
-            else
-            {
-                ResetSilenceCommitTimerLocked(160, allowWhilePtt: true);
-            }
-        }
-
-        if (commitNow)
-        {
-            CommitCommand();
+            int graceMs = (_latestCommandText.Length > 0 || _usingEarlybird) ? 140 : 180;
+            ResetSilenceCommitTimerLocked(graceMs, allowWhilePtt: true);
         }
     }
 
@@ -461,11 +465,15 @@ public sealed class WakeAndSttController : IDisposable
             if (!muted)
             {
                 _hpf.Reset();
-                long cursor = _ring.WriteCursor;
+                long cursor = _ring.MarkCommandCommitted();
                 _muteEndCursor = cursor;
                 _lastSpeechOnsetCursor = cursor;
                 _lastEarlybirdFedCursor = cursor;
                 _emittedIdleResetForSilence = false;
+            }
+            else
+            {
+                _lastSpeechOnsetCursor = Math.Max(_muteEndCursor, _ring.LastCommittedCursor);
             }
         }
 
@@ -640,6 +648,7 @@ public sealed class WakeAndSttController : IDisposable
                 resetSession = _isRunning;
             }
         }
+        MarkCommandCommitted();
         if (resetSession) BeginRecognitionSession();
     }
 
@@ -684,6 +693,8 @@ public sealed class WakeAndSttController : IDisposable
             lock (_audioLock)
             {
                 _vad.Reset();
+                long committed = _ring.MarkCommandCommitted();
+                _lastSpeechOnsetCursor = Math.Max(_muteEndCursor, committed);
                 _lastResumeNotifyAt = double.NegativeInfinity;
             }
         }
@@ -761,6 +772,7 @@ public sealed class WakeAndSttController : IDisposable
             running = _isRunning;
         }
 
+        MarkCommandCommitted();
         _appState.IsSessionAwake = false;
         if (!_hasRunningTask() || _appState.Phase is JarvisPhase.Listening or JarvisPhase.Error)
         {
@@ -918,7 +930,8 @@ public sealed class WakeAndSttController : IDisposable
             {
                 if (vadRes.SpeechOnset)
                 {
-                    _lastSpeechOnsetCursor = Math.Max(_muteEndCursor, totalWritten - PreRollSamplesOnset);
+                    long floorCursor = Math.Max(_muteEndCursor, _ring.LastCommittedCursor);
+                    _lastSpeechOnsetCursor = Math.Max(floorCursor, totalWritten - PreRollSamplesOnset);
                 }
                 if (_isCommandActiveGate && wasSpeechActive && _vad.LastSilentGapSeconds >= 0.16 && (now - _lastResumeNotifyAt) >= 0.15)
                 {
@@ -957,7 +970,18 @@ public sealed class WakeAndSttController : IDisposable
 
                 if (_usingEarlybirdGate)
                 {
-                    if (_earlybirdGateOpen)
+                    if (_isCommandActiveGate)
+                    {
+                        long chunkStart = Math.Max(_lastEarlybirdFedCursor, totalWritten - count);
+                        if (totalWritten > chunkStart)
+                        {
+                            emitEarlybirdChunk = _ring.ReadRange(chunkStart, totalWritten, _muteEndCursor);
+                            _lastEarlybirdFedCursor = totalWritten;
+                        }
+                        _earlybirdGateOpen = true;
+                        _earlybirdTrailingLeft = EarlybirdTrailingSamples;
+                    }
+                    else if (_earlybirdGateOpen)
                     {
                         if (_earlybirdTrailingLeft > 0)
                         {
@@ -1180,7 +1204,7 @@ public sealed class WakeAndSttController : IDisposable
             else if (wordCount == 3)
                 targetSilenceMs = _usingEarlybird ? 540 : 680;
             else
-                targetSilenceMs = _usingEarlybird ? 320 : 380;
+                targetSilenceMs = _usingEarlybird ? 460 : 480;
 
             int minSinceTextMs = (_isLiveScrollingPure && _liveScrolledStepCount > 0) ? 80 : (_usingEarlybird ? 120 : 160);
             if (silenceMs >= targetSilenceMs && sinceTextMs >= minSinceTextMs && !_hasSentEndAudioFlush)
@@ -1653,7 +1677,7 @@ public sealed class WakeAndSttController : IDisposable
         if (_latestEarlybirdUpdate is { Words.Count: > 0 } ebUpdate)
         {
             var lastW = ebUpdate.Words[^1];
-            earlybirdFinalConfident = lastW.Confidence >= 0.92f && lastW.Text.Length >= 3;
+            earlybirdFinalConfident = lastW.Confidence >= 0.96f && lastW.Text.Length >= 3;
         }
 
         int commitLimit = (isFinal || earlybirdFinalConfident) ? words.Length : Math.Max(0, words.Length - 1);
@@ -1717,6 +1741,7 @@ public sealed class WakeAndSttController : IDisposable
                                (_appState.SttMode != STTProviderMode.WindowsLocal || needsGeminiAudio))
             ? SnapshotCommandAudio()
             : [];
+        MarkCommandCommitted();
         byte[]? wavForDecision = null;
         if (needsGeminiAudio && pcmSnapshot.Length >= MinSpeechClipSamples)
         {
@@ -1795,7 +1820,7 @@ public sealed class WakeAndSttController : IDisposable
 
             bool wantsParakeetRefine = pcmSnapshot.Length >= MinSpeechClipSamples &&
                                        _parakeet.IsModelDownloaded &&
-                                       ((usedEarlybird && ShouldRefineWithParakeet(cachedEarlybirdUpdate, cmd, wakeWord, wasWakeCaptured)) ||
+                                       ((usedEarlybird && EarlybirdLocalStt.ShouldRefineWithParakeet(cachedEarlybirdUpdate, cmd, wakeWord, wasWakeCaptured)) ||
                                         _appState.SttMode == STTProviderMode.Parakeet);
             if (wantsParakeetRefine)
             {
@@ -1858,28 +1883,43 @@ public sealed class WakeAndSttController : IDisposable
             if (fireWarmup) PerceptionWarmupRequested?.Invoke(cmd);
             if (!fromOpenSession) _appState.Phase = JarvisPhase.Thinking;
 
-            bool cachedWantsParakeet = _parakeet.IsModelDownloaded &&
+            string? cloudPrompt = _appState.SttMode.IsCloud()
+                ? CurrentSttContext(wakeWord).CloudPrompt
+                : null;
+            float cachedMinConf = cachedEarlybirdUpdate is { Words.Count: > 0 }
+                ? cachedEarlybirdUpdate.MinCommandWordConfidence(wakeWord, wasWakeCaptured)
+                : 0.0f;
+            var cloudChoice = pcmSnapshot.Length >= MinSpeechClipSamples
+                ? ResolveActiveCloudBackend(cmd, cachedMinConf)
+                : null;
+            bool cachedWantsParakeet = cloudChoice is null &&
+                                       _parakeet.IsModelDownloaded &&
                                        pcmSnapshot.Length >= MinSpeechClipSamples &&
-                                       ShouldRefineWithParakeet(cachedEarlybirdUpdate, cmd, wakeWord, wasWakeCaptured);
+                                       EarlybirdLocalStt.ShouldRefineWithParakeet(cachedEarlybirdUpdate, cmd, wakeWord, wasWakeCaptured);
             var ct = refineCts.Token;
 
             _ = Task.Run(async () =>
             {
+                using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var localCt = localCts.Token;
+                Task<(string Text, int LatencyMs, string Label)?>? speculativeCloud = cloudChoice is { } choice
+                    ? TranscribeWithCloudAsync(pcmSnapshot, choice.Mode, choice.ApiKey, wakeWord, wasWakeCaptured, cloudPrompt, localCt)
+                    : null;
                 Task<(string Text, int LatencyMs)?>? speculativeParakeet = cachedWantsParakeet
-                    ? TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, ct)
+                    ? TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, localCt)
                     : null;
                 try
                 {
                     EarlybirdUpdate? flushed = null;
                     try
                     {
-                        flushed = await _earlybird.FinishCurrentUtteranceAsync(ct).ConfigureAwait(false);
+                        flushed = await _earlybird.FinishCurrentUtteranceAsync(localCt).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { return; }
                     catch { }
 
                     var finalUpdate = flushed ?? cachedEarlybirdUpdate;
-                    if (ct.IsCancellationRequested || !IsActiveRefine(refineId)) return;
+                    if (localCt.IsCancellationRequested || !IsActiveRefine(refineId)) return;
 
                     bool restartEb;
                     lock (_stateLock) restartEb = !_isCommandActive && _usingEarlybird && _isRunning;
@@ -1892,41 +1932,64 @@ public sealed class WakeAndSttController : IDisposable
                         if (extracted.Length > 0) resolvedCmd = extracted;
                     }
 
-                    if (VoiceCommandParsers.IsDirectSleepCommand(resolvedCmd, wakeWord))
+                    float minConf = finalUpdate is { Words.Count: > 0 }
+                        ? finalUpdate.MinCommandWordConfidence(wakeWord, wasWakeCaptured)
+                        : 0.0f;
+                    int confPct = (int)MathF.Round(minConf * 100.0f);
+
+                    if (minConf >= 0.98f && VoiceCommandParsers.IsDirectSleepCommand(resolvedCmd, wakeWord))
                     {
                         ClearCommittingIfCurrent(refineId);
                         SleepRequested?.Invoke();
                         return;
                     }
 
-                    float minConf = finalUpdate?.MinCommandWordConfidence(wakeWord, wasWakeCaptured) ?? 1.0f;
-                    int confPct = (int)MathF.Round(minConf * 100.0f);
-
-                    bool shouldRefine = _parakeet.IsModelDownloaded &&
-                                        pcmSnapshot.Length >= MinSpeechClipSamples &&
-                                        ShouldRefineWithParakeet(finalUpdate, resolvedCmd, wakeWord, wasWakeCaptured);
-
-                    (string Text, int LatencyMs)? refinedResult = null;
-                    if (shouldRefine)
+                    (string Text, int LatencyMs, string Label)? refinedResult = null;
+                    if (speculativeCloud is not null)
                     {
-                        refinedResult = speculativeParakeet is not null
-                            ? await speculativeParakeet.ConfigureAwait(false)
-                            : await TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, ct).ConfigureAwait(false);
+                        refinedResult = await speculativeCloud.ConfigureAwait(false);
+                    }
+                    else if (pcmSnapshot.Length >= MinSpeechClipSamples &&
+                             ResolveActiveCloudBackend(resolvedCmd, minConf) is { } lateCloud)
+                    {
+                        cloudPrompt ??= CurrentSttContext(wakeWord).CloudPrompt;
+                        refinedResult = await TranscribeWithCloudAsync(
+                            pcmSnapshot, lateCloud.Mode, lateCloud.ApiKey, wakeWord, wasWakeCaptured, cloudPrompt, localCt).ConfigureAwait(false);
                     }
 
-                    if (ct.IsCancellationRequested || !IsActiveRefine(refineId)) return;
+                    if (refinedResult is null)
+                    {
+                        // Do not cancel a prestarted speculative Parakeet task after finalizing Earlybird.
+                        if (speculativeParakeet is not null)
+                        {
+                            var pk = await speculativeParakeet.ConfigureAwait(false);
+                            if (pk is { } p) refinedResult = (p.Text, p.LatencyMs, "Parakeet");
+                        }
+                        else if (_parakeet.IsModelDownloaded &&
+                                 pcmSnapshot.Length >= MinSpeechClipSamples &&
+                                 EarlybirdLocalStt.ShouldRefineWithParakeet(finalUpdate, resolvedCmd, wakeWord, wasWakeCaptured))
+                        {
+                            var pk = await TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, localCt).ConfigureAwait(false);
+                            if (pk is { } p) refinedResult = (p.Text, p.LatencyMs, "Parakeet");
+                        }
+                    }
+
+                    if (localCt.IsCancellationRequested || !IsActiveRefine(refineId)) return;
 
                     if (refinedResult is { Text.Length: > 0 } r)
                     {
-                        IReadOnlyList<EarlybirdWord> ebCmdWords = finalUpdate?.CommandWords(wakeWord, wasWakeCaptured) ?? Array.Empty<EarlybirdWord>();
-                        var mergedCandidate = ebCmdWords.Count == 0
-                            ? r.Text
-                            : EarlybirdLocalStt.MergeParakeetSpan(ebCmdWords, r.Text, EarlybirdLocalStt.HighConfidenceThreshold);
-                        var (chosenText, usedRefined) = VoiceCommandParsers.SelectBestRefinedTranscriptDetailed(resolvedCmd, mergedCandidate);
+                        // Prefer the full Parakeet/Cloud transcript (keeping only the >35% clipping guard)
+                        // instead of span-splicing over confident-but-wrong Earlybird 4-bit words.
+                        var (chosenText, usedRefined) = VoiceCommandParsers.SelectBestRefinedTranscriptDetailed(resolvedCmd, r.Text);
                         _appState.AppendLog(usedRefined
-                            ? $"STT (Earlybird {confPct}% + Parakeet span {r.LatencyMs}ms): {chosenText}"
-                            : $"STT (kept Earlybird {confPct}% — Parakeet clipped '{r.Text}'): {chosenText}");
+                            ? $"STT (Earlybird {confPct}% -> {r.Label} {r.LatencyMs}ms): {chosenText}"
+                            : $"STT (kept Earlybird {confPct}% - {r.Label} clipped '{r.Text}'): {chosenText}");
                         ClearCommittingIfCurrent(refineId);
+                        if (VoiceCommandParsers.IsDirectSleepCommand(chosenText, wakeWord))
+                        {
+                            SleepRequested?.Invoke();
+                            return;
+                        }
                         lock (_stateLock) _lastCommittedWavData = wavForDecision;
                         if (chosenText.Length > 0)
                         {
@@ -1941,6 +2004,11 @@ public sealed class WakeAndSttController : IDisposable
                     else
                     {
                         ClearCommittingIfCurrent(refineId);
+                        if (VoiceCommandParsers.IsDirectSleepCommand(resolvedCmd, wakeWord))
+                        {
+                            SleepRequested?.Invoke();
+                            return;
+                        }
                         if (resolvedCmd.Length == 0)
                         {
                             if (!_hasRunningTask())
@@ -1950,13 +2018,14 @@ public sealed class WakeAndSttController : IDisposable
                             }
                             return;
                         }
-                        _appState.AppendLog($"STT (Earlybird {confPct}% · 0ms): {resolvedCmd}");
+                        _appState.AppendLog($"STT (Earlybird {confPct}% \u00B7 0ms): {resolvedCmd}");
                         lock (_stateLock) _lastCommittedWavData = wavForDecision;
                         DispatchFinalText(resolvedCmd, fromOpenSession, activePttMode);
                     }
                 }
                 finally
                 {
+                    try { localCts.Cancel(); } catch { }
                     lock (_stateLock)
                     {
                         if (_activeRefineId == refineId)
@@ -1998,29 +2067,24 @@ public sealed class WakeAndSttController : IDisposable
 
             var ct = refineCts.Token;
             var chosenBackend = backend.Value;
+            string? cloudPrompt = !chosenBackend.IsParakeet
+                ? CurrentSttContext(wakeWord).CloudPrompt
+                : null;
             _ = Task.Run(async () =>
             {
                 try
                 {
                     (string Text, int LatencyMs)? refined = null;
-                    string label = chosenBackend.IsParakeet ? "Parakeet" : "OpenAI";
+                    string label = chosenBackend.Mode.ShortLabel();
                     if (chosenBackend.IsParakeet)
                     {
                         refined = await TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, ct).ConfigureAwait(false);
                     }
                     else if (!string.IsNullOrEmpty(chosenBackend.ApiKey))
                     {
-                        var raw = await CloudSttClient.Shared.TranscribeAsync(
-                            pcmSnapshot,
-                            STTProviderMode.OpenAI,
-                            chosenBackend.ApiKey,
-                            wakeWord,
-                            ct).ConfigureAwait(false);
-                        if (raw is { } cloud)
-                        {
-                            var cleaned = CleanRefinedTranscript(cloud.Text, wakeWord, wasWakeCaptured);
-                            if (cleaned.Length > 0) refined = (cleaned, cloud.LatencyMs);
-                        }
+                        var cloud = await TranscribeWithCloudAsync(
+                            pcmSnapshot, chosenBackend.Mode, chosenBackend.ApiKey, wakeWord, wasWakeCaptured, cloudPrompt, ct).ConfigureAwait(false);
+                        if (cloud is { } c) refined = (c.Text, c.LatencyMs);
                     }
 
                     if (ct.IsCancellationRequested || !IsActiveRefine(refineId)) return;
@@ -2087,7 +2151,65 @@ public sealed class WakeAndSttController : IDisposable
         }
     }
 
-    private readonly record struct RefinementBackend(bool IsParakeet, string? ApiKey);
+    private readonly record struct RefinementBackend(STTProviderMode Mode, string? ApiKey)
+    {
+        public bool IsParakeet => Mode == STTProviderMode.Parakeet;
+    }
+
+    /// <summary>
+    /// Returns the trimmed frontmost application name only when it is not a system security/self process
+    /// and (when Privacy Shield is enabled) not in the blocked app list.
+    /// </summary>
+    public static string? ResolveSafeFrontmostApp(
+        string? appName,
+        string? processName,
+        int pid,
+        bool privacyShieldEnabled,
+        IReadOnlySet<string> excludedApps)
+    {
+        var name = (appName ?? string.Empty).Trim();
+        var proc = (processName ?? string.Empty).Trim();
+        if (name.Length == 0) return null;
+        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(proc, pid) ||
+            PrivacyAppPolicy.IsSystemSecurityOrSelf(name, pid))
+            return null;
+        if (privacyShieldEnabled &&
+            PrivacyAppPolicy.IsPrivacyBlocked(name, proc, excludedApps))
+            return null;
+        return name;
+    }
+
+    private (string? MemorySnippet, string? FrontmostApp, string CloudPrompt) CurrentSttContext(string wakeWord)
+    {
+        string? memory = null;
+        try { memory = GetMemorySnippet?.Invoke(); } catch { }
+        string? app = null;
+        try
+        {
+            if (GetFrontmostApp?.Invoke() is { } front)
+            {
+                app = ResolveSafeFrontmostApp(
+                    front.AppName,
+                    front.ProcessName,
+                    front.Pid,
+                    _appState.EnablePrivacyShield,
+                    _appState.ExcludedAppNameSet());
+            }
+        }
+        catch { }
+        var prompt = CloudSttClient.BuildContextPrompt(wakeWord, memory, app);
+        return (memory, app, prompt);
+    }
+
+    private (STTProviderMode Mode, string ApiKey)? ResolveActiveCloudBackend(string localCmd, float minConfidence)
+    {
+        var mode = _appState.SttMode;
+        if (!mode.IsCloud()) return null;
+        if (minConfidence >= 0.98f && VoiceCommandParsers.ShouldSkipCloudRefine(localCmd)) return null;
+        var account = mode == STTProviderMode.Groq ? SecretAccount.Groq : SecretAccount.OpenAI;
+        var key = _secrets.Load(account);
+        return !string.IsNullOrEmpty(key) ? (mode, key) : null;
+    }
 
     private RefinementBackend? ResolveRefinementBackend(string localCmd)
     {
@@ -2096,12 +2218,13 @@ public sealed class WakeAndSttController : IDisposable
         if (VoiceCommandParsers.ShouldSkipCloudRefine(localCmd)) return null;
         if (mode == STTProviderMode.Parakeet)
         {
-            return _parakeet.IsModelDownloaded ? new RefinementBackend(true, null) : null;
+            return _parakeet.IsModelDownloaded ? new RefinementBackend(STTProviderMode.Parakeet, null) : null;
         }
-        if (mode == STTProviderMode.OpenAI)
+        if (mode.IsCloud())
         {
-            var key = _secrets.Load(SecretAccount.OpenAI);
-            return !string.IsNullOrEmpty(key) ? new RefinementBackend(false, key) : null;
+            var account = mode == STTProviderMode.Groq ? SecretAccount.Groq : SecretAccount.OpenAI;
+            var key = _secrets.Load(account);
+            return !string.IsNullOrEmpty(key) ? new RefinementBackend(mode, key) : null;
         }
         return null;
     }
@@ -2109,23 +2232,31 @@ public sealed class WakeAndSttController : IDisposable
     private bool ShouldUseSpeculativeDraftForModeLocked() => _appState.SttMode switch
     {
         STTProviderMode.WindowsLocal => true,
-        STTProviderMode.Earlybird => !_appState.IsParakeetInstalled ||
-            (_latestEarlybirdUpdate is { Words.Count: > 0 } u &&
-             u.MinCommandWordConfidence(_appState.WakeWord, _capturedViaWakeWord) >= EarlybirdLocalStt.HighConfidenceThreshold),
-        STTProviderMode.Parakeet => !_appState.IsParakeetInstalled,
+        STTProviderMode.Earlybird or STTProviderMode.Parakeet => !_appState.IsParakeetInstalled,
         STTProviderMode.OpenAI => !_appState.HasOpenAIKey,
+        STTProviderMode.Groq => !_appState.HasGroqKey,
         _ => true
     };
 
-    private static bool ShouldRefineWithParakeet(
-        EarlybirdUpdate? update,
-        string commandText,
+    private static async Task<(string Text, int LatencyMs, string Label)?> TranscribeWithCloudAsync(
+        short[] pcm16k,
+        STTProviderMode mode,
+        string apiKey,
         string wakeWord,
-        bool capturedViaWakeWord)
+        bool capturedViaWakeWord,
+        string? contextPrompt,
+        CancellationToken ct)
     {
-        if (VoiceCommandParsers.ShouldSkipCloudRefine(commandText)) return false;
-        if (update is null || update.Words.Count == 0) return true;
-        return update.MinCommandWordConfidence(wakeWord, capturedViaWakeWord) < EarlybirdLocalStt.HighConfidenceThreshold;
+        var raw = await CloudSttClient.Shared.TranscribeAsync(
+            pcm16k,
+            mode,
+            apiKey,
+            wakeWord,
+            contextPrompt,
+            ct).ConfigureAwait(false);
+        if (raw is not { } cloud) return null;
+        var cleaned = CleanRefinedTranscript(cloud.Text, wakeWord, capturedViaWakeWord);
+        return cleaned.Length > 0 ? (cleaned, cloud.LatencyMs, mode.ShortLabel()) : null;
     }
 
     private async Task<(string Text, int LatencyMs)?> TranscribeWithParakeetAsync(
@@ -2226,6 +2357,7 @@ public sealed class WakeAndSttController : IDisposable
         lock (_audioLock)
         {
             _vad.Reset();
+            _lastSpeechOnsetCursor = Math.Max(_muteEndCursor, _ring.LastCommittedCursor);
             _lastResumeNotifyAt = double.NegativeInfinity;
             if (usingEb)
             {
@@ -2310,17 +2442,32 @@ public sealed class WakeAndSttController : IDisposable
         }
     }
 
+    private void MarkCommandCommitted()
+    {
+        lock (_audioLock)
+        {
+            long committed = _ring.MarkCommandCommitted();
+            if (_lastSpeechOnsetCursor < committed)
+            {
+                _lastSpeechOnsetCursor = committed;
+            }
+        }
+    }
+
+    private void MarkFreshManualStart(double marginSeconds = 0.20)
+    {
+        lock (_audioLock)
+        {
+            long committed = _ring.MarkFreshManualStart(marginSeconds, _muteEndCursor);
+            _lastSpeechOnsetCursor = committed;
+        }
+    }
+
     private void MarkCommandStart(double preRollSeconds)
     {
         lock (_audioLock)
         {
-            long totalWritten = _ring.WriteCursor;
-            long preSamples = (long)(Math.Max(1.2, preRollSeconds) * 16_000.0);
-            long fallbackStart = Math.Max(0L, totalWritten - preSamples);
-            long candidate = (_lastSpeechOnsetCursor > _muteEndCursor && (totalWritten - _lastSpeechOnsetCursor) <= 16_000L * 10L)
-                ? Math.Min(fallbackStart, _lastSpeechOnsetCursor)
-                : fallbackStart;
-            _commandStartCursor = Math.Max(_muteEndCursor, candidate);
+            _commandStartCursor = _ring.ComputeCommandStartCursor(preRollSeconds, _lastSpeechOnsetCursor, _muteEndCursor);
         }
     }
 
@@ -2328,7 +2475,8 @@ public sealed class WakeAndSttController : IDisposable
     {
         lock (_audioLock)
         {
-            return _ring.ReadRange(_commandStartCursor, _ring.WriteCursor, _muteEndCursor);
+            long floorCursor = Math.Max(_muteEndCursor, _ring.LastCommittedCursor);
+            return _ring.ReadRange(_commandStartCursor, _ring.WriteCursor, floorCursor);
         }
     }
 

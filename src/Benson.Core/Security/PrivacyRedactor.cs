@@ -33,6 +33,8 @@ public static class PrivacyRedactor
             @"npm_[A-Za-z0-9]{20,}",
             @"pypi-[A-Za-z0-9_\-]{20,}",
             @"AIza[0-9A-Za-z\-_]{25,}",
+            @"vck_[A-Za-z0-9_\-]{20,}",
+            @"AWS_SECRET_ACCESS_KEY\s*[:=]\s*['""]?[A-Za-z0-9/+=]{32,}['""]?",
             @"(?:AKIA|ASIA)[0-9A-Z]{16}",
             @"xox[baprs]-[0-9A-Za-z\-]{12,}",
             @"gsk_[A-Za-z0-9]{20,}",
@@ -138,8 +140,12 @@ public static class PrivacyRedactor
                         if (MatchesAscii(s, i, "pypi-")) mayHavePattern = true;
                         break;
                     case 'A':
-                        if (MatchesAscii(s, i, "AIza") || MatchesAscii(s, i, "AKIA") || MatchesAscii(s, i, "ASIA"))
+                        if (MatchesAscii(s, i, "AIza") || MatchesAscii(s, i, "AKIA") || MatchesAscii(s, i, "ASIA") ||
+                            MatchesAscii(s, i, "AWS_SECRET_ACCESS_KEY"))
                             mayHavePattern = true;
+                        break;
+                    case 'v':
+                        if (MatchesAscii(s, i, "vck_")) mayHavePattern = true;
                         break;
                     case 'x':
                         if (MatchesAscii(s, i, "xai-"))
@@ -372,59 +378,124 @@ public static class PrivacyRedactor
         if (lines is null || lines.Count == 0 || imageWidth <= 0 || imageHeight <= 0)
             return boxes;
 
+        const double padX = 6;
+        const double padY = 4;
+
+        RectD LineRect(RectD bb)
+        {
+            double x = Math.Clamp(bb.X * imageWidth - padX, 0, imageWidth);
+            double y = Math.Clamp(bb.Y * imageHeight - padY, 0, imageHeight);
+            double w = Math.Max(0, bb.Width * imageWidth);
+            double h = Math.Max(0, bb.Height * imageHeight);
+            double maxW = Math.Max(0, imageWidth - x);
+            double maxH = Math.Max(0, imageHeight - y);
+            return new RectD(x, y, Math.Min(maxW, w + padX * 2), Math.Min(maxH, h + padY * 2));
+        }
+
+        var maskedIndices = new HashSet<int>();
         for (int i = 0; i < lines.Count; i++)
         {
             var line = lines[i];
-            if (!ContainsSecret(line.Text)) continue;
+            var text = line.Text ?? string.Empty;
             var bb = line.NormalizedBounds;
-            const double padX = 6;
-            const double padY = 4;
-            bool isPem = line.Text.Contains("BEGIN", StringComparison.OrdinalIgnoreCase) &&
-                         line.Text.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase);
-            double x = Math.Clamp(bb.X * imageWidth - padX, 0, imageWidth);
-            double y = Math.Clamp(bb.Y * imageHeight - padY, 0, imageHeight);
-            double h = Math.Max(0, bb.Height * imageHeight);
-            double w = Math.Max(0, bb.Width * imageWidth);
-            double maxW = Math.Max(0, imageWidth - x);
-            double maxH = Math.Max(0, imageHeight - y);
-            if (isPem)
-            {
-                double dropHeight = Math.Max(220, h * 48);
-                double targetBottom = y + h + dropHeight + padY * 2;
-                double headerTopPx = bb.Y * imageHeight;
-                double nearestEndTop = double.MaxValue;
-                double nearestEndBottom = 0;
-                for (int j = 0; j < lines.Count; j++)
-                {
-                    if (j == i) continue;
-                    var other = lines[j];
-                    var ot = other.Text ?? string.Empty;
-                    if (!ot.Contains("END", StringComparison.OrdinalIgnoreCase) ||
-                        !ot.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    double otherTopPx = other.NormalizedBounds.Y * imageHeight;
-                    if (otherTopPx >= headerTopPx && otherTopPx < nearestEndTop)
-                    {
-                        nearestEndTop = otherTopPx;
-                        nearestEndBottom = other.NormalizedBounds.Bottom * imageHeight + padY;
-                    }
-                }
-                if (nearestEndBottom > targetBottom)
-                    targetBottom = nearestEndBottom;
+            bool isPemFooter = text.Contains("-----END", StringComparison.OrdinalIgnoreCase) &&
+                               text.Contains("PRIVATE KEY-----", StringComparison.OrdinalIgnoreCase);
 
-                boxes.Add(new RectD(
-                    x,
-                    y,
-                    Math.Max(0, Math.Min(maxW, Math.Max(w * 2.0, 640) + padX * 2)),
-                    Math.Max(0, Math.Min(maxH, Math.Max(0, targetBottom - y)))));
-            }
-            else
+            if (ContainsSecret(text))
             {
+                bool isPem = text.Contains("BEGIN", StringComparison.OrdinalIgnoreCase) &&
+                             text.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase);
+                double x = Math.Clamp(bb.X * imageWidth - padX, 0, imageWidth);
+                double y = Math.Clamp(bb.Y * imageHeight - padY, 0, imageHeight);
+                double h = Math.Max(0, bb.Height * imageHeight);
+                double w = Math.Max(0, bb.Width * imageWidth);
+                double maxW = Math.Max(0, imageWidth - x);
+                double maxH = Math.Max(0, imageHeight - y);
+                if (isPem)
+                {
+                    double dropHeight = Math.Max(220, h * 48);
+                    double targetBottom = y + h + dropHeight + padY * 2;
+                    double headerTopPx = bb.Y * imageHeight;
+                    double nearestEndTop = double.MaxValue;
+                    double nearestEndBottom = 0;
+                    for (int j = 0; j < lines.Count; j++)
+                    {
+                        if (j == i) continue;
+                        var other = lines[j];
+                        var ot = other.Text ?? string.Empty;
+                        if (!ot.Contains("END", StringComparison.OrdinalIgnoreCase) ||
+                            !ot.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        double otherTopPx = other.NormalizedBounds.Y * imageHeight;
+                        if (otherTopPx >= headerTopPx && otherTopPx < nearestEndTop)
+                        {
+                            nearestEndTop = otherTopPx;
+                            nearestEndBottom = other.NormalizedBounds.Bottom * imageHeight + padY;
+                        }
+                    }
+                    if (nearestEndBottom > targetBottom)
+                        targetBottom = nearestEndBottom;
+
+                    boxes.Add(new RectD(
+                        x,
+                        y,
+                        Math.Max(0, Math.Min(maxW, Math.Max(w * 2.0, 640) + padX * 2)),
+                        Math.Max(0, Math.Min(maxH, Math.Max(0, targetBottom - y)))));
+                }
+                else
+                {
+                    boxes.Add(LineRect(bb));
+                }
+                maskedIndices.Add(i);
+            }
+            else if (isPemFooter)
+            {
+                // PEM footer visible after BEGIN header scrolled above the top edge: mask upward.
+                double x = Math.Clamp(bb.X * imageWidth - padX, 0, imageWidth);
+                double topPx = bb.Y * imageHeight;
+                double bottomPx = Math.Clamp(bb.Bottom * imageHeight + padY, 0, imageHeight);
+                double w = Math.Max(0, bb.Width * imageWidth);
+                double h = Math.Max(0, bb.Height * imageHeight);
+                double riseHeight = Math.Min(Math.Max(0, topPx), Math.Max(220, h * 48));
+                double rectY = Math.Max(0, topPx - riseHeight - padY);
+                double maxW = Math.Max(0, imageWidth - x);
                 boxes.Add(new RectD(
                     x,
-                    y,
-                    Math.Max(0, Math.Min(maxW, w + padX * 2)),
-                    Math.Max(0, Math.Min(maxH, h + padY * 2))));
+                    rectY,
+                    Math.Max(0, Math.Min(maxW, Math.Max(w * 2.0, 640) + padX * 2)),
+                    Math.Max(0, bottomPx - rectY)));
+                maskedIndices.Add(i);
+            }
+        }
+
+        // Scan adjacent vertically-consecutive OCR lines (top-to-bottom) so soft-wrapped secrets mask both lines.
+        if (lines.Count >= 2)
+        {
+            var sorted = new int[lines.Count];
+            for (int k = 0; k < lines.Count; k++) sorted[k] = k;
+            Array.Sort(sorted, (a, b) =>
+            {
+                var ba = lines[a].NormalizedBounds;
+                var bb = lines[b].NormalizedBounds;
+                if (Math.Abs(ba.MidY - bb.MidY) > 0.002) return ba.MidY.CompareTo(bb.MidY);
+                return ba.Left.CompareTo(bb.Left);
+            });
+            for (int pos = 0; pos < sorted.Length - 1; pos++)
+            {
+                int i = sorted[pos];
+                int j = sorted[pos + 1];
+                if (maskedIndices.Contains(i) && maskedIndices.Contains(j)) continue;
+                var bi = lines[i].NormalizedBounds;
+                var bj = lines[j].NormalizedBounds;
+                double avgH = Math.Max(0.004, (bi.Height + bj.Height) * 0.5);
+                double verticalGap = bj.MidY - bi.MidY;
+                if (verticalGap < 0 || verticalGap > avgH * 2.2) continue;
+                string joined = (lines[i].Text ?? string.Empty) + (lines[j].Text ?? string.Empty);
+                if (ContainsSecret(joined))
+                {
+                    if (maskedIndices.Add(i)) boxes.Add(LineRect(bi));
+                    if (maskedIndices.Add(j)) boxes.Add(LineRect(bj));
+                }
             }
         }
         return boxes;

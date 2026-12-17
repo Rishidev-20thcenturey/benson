@@ -244,7 +244,7 @@ public sealed class WindowsInputInjector : IInputInjector
             PointD saved = CurrentMouseLocation();
             EmitGlideFrame(point);
             MoveMouseImmediate(point);
-            await Task.Delay(20, ct).ConfigureAwait(false);
+            await Task.Delay(140, ct).ConfigureAwait(false);
             MoveMouseImmediate(saved);
             return;
         }
@@ -348,12 +348,30 @@ public sealed class WindowsInputInjector : IInputInjector
         }
     }
 
-    public async Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default)
+    public Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at = null, CancellationToken ct = default) =>
+        ScrollSmoothAsync(dxPixels, dyPixels, steps, at, preserveCursor: false, ct);
+
+    public async Task ScrollSmoothAsync(int dxPixels, int dyPixels, int steps, PointD? at, bool preserveCursor, CancellationToken ct = default)
     {
+        PointD saved = PointD.Zero;
+        bool moved = false;
         if (at is { } pt)
         {
+            if (preserveCursor)
+            {
+                saved = CurrentMouseLocation();
+                moved = true;
+            }
             MoveMouseImmediate(pt);
-            await Task.Delay(6, ct).ConfigureAwait(false);
+            try
+            {
+                await Task.Delay(6, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (moved && preserveCursor) MoveMouseImmediate(saved);
+                throw;
+            }
         }
 
         int count = Math.Max(1, steps);
@@ -365,18 +383,32 @@ public sealed class WindowsInputInjector : IInputInjector
         int remX = totalWheelX;
         int remY = totalWheelY;
 
-        for (int i = 0; i < count; i++)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            double weight = (count - i) / denom;
-            int chunkX = i == count - 1 ? remX : (int)Math.Round(totalWheelX * weight);
-            int chunkY = i == count - 1 ? remY : (int)Math.Round(totalWheelY * weight);
-            remX -= chunkX;
-            remY -= chunkY;
+            for (int i = 0; i < count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                double weight = (count - i) / denom;
+                int chunkX = i == count - 1 ? remX : (int)Math.Round(totalWheelX * weight);
+                int chunkY = i == count - 1 ? remY : (int)Math.Round(totalWheelY * weight);
+                remX -= chunkX;
+                remY -= chunkY;
 
-            if (chunkY != 0) SendWheel(Win32.MOUSEEVENTF_WHEEL, chunkY);
-            if (chunkX != 0) SendWheel(Win32.MOUSEEVENTF_HWHEEL, chunkX);
-            if (i < count - 1) await Task.Delay(11, ct).ConfigureAwait(false);
+                if (chunkY != 0) SendWheel(Win32.MOUSEEVENTF_WHEEL, chunkY);
+                if (chunkX != 0) SendWheel(Win32.MOUSEEVENTF_HWHEEL, chunkX);
+                if (i < count - 1) await Task.Delay(11, ct).ConfigureAwait(false);
+            }
+            if (moved && preserveCursor)
+            {
+                await Task.Delay(15, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (moved && preserveCursor)
+            {
+                MoveMouseImmediate(saved);
+            }
         }
     }
 
@@ -607,10 +639,10 @@ public sealed class WindowsInputInjector : IInputInjector
                         if (info.dwExtraInfo != SyntheticExtraInfo)
                         {
                             long now = Environment.TickCount64;
-                            if (now - synthAt > 140 && synthPt is { } sp)
+                            if (now - synthAt > 35 && synthPt is { } sp)
                             {
                                 double dist = double.Hypot(info.pt.X - sp.X, info.pt.Y - sp.Y);
-                                if (dist > 75.0)
+                                if (dist > 65.0)
                                 {
                                     lock (_stateLock) _isAgentActing = false;
                                     DispatchEvent(HumanMouseOverride);
@@ -1035,7 +1067,7 @@ public sealed class WindowsInputInjector : IInputInjector
             await Task.Delay(12, ct).ConfigureAwait(false);
             if (IsSecureInputActive()) return false;
             PressHotkey(["ctrl", "v"]);
-            await Task.Delay(95, ct).ConfigureAwait(false);
+            await Task.Delay(180, ct).ConfigureAwait(false);
             return true;
         }
         finally

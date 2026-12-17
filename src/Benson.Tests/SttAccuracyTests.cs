@@ -1,0 +1,330 @@
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using Benson.Core.Audio;
+using Benson.Core.Models;
+using Benson.Core.Networking;
+using Benson.Core.Security;
+using Benson.Core.State;
+using NUnit.Framework;
+
+namespace Benson.Tests;
+
+[TestFixture]
+public sealed class SttAccuracyTests
+{
+    [Test]
+    public void SttAudioHelpers_SoftClip_LinearBelowKneeAndBoundedAbove()
+    {
+        Assert.That(SttAudioHelpers.SoftClip(0.0f), Is.EqualTo(0.0f));
+        Assert.That(SttAudioHelpers.SoftClip(0.5f), Is.EqualTo(0.5f));
+        Assert.That(SttAudioHelpers.SoftClip(0.85f), Is.EqualTo(0.85f));
+        Assert.That(SttAudioHelpers.SoftClip(-0.85f), Is.EqualTo(-0.85f));
+
+        float pos = SttAudioHelpers.SoftClip(1.0f);
+        float neg = SttAudioHelpers.SoftClip(-1.0f);
+        float huge = SttAudioHelpers.SoftClip(100.0f);
+
+        Assert.That(pos, Is.GreaterThan(0.85f).And.LessThan(1.0f));
+        Assert.That(neg, Is.EqualTo(-pos).Within(1e-5f));
+        Assert.That(huge, Is.GreaterThanOrEqualTo(pos).And.LessThanOrEqualTo(1.0f));
+    }
+
+    [Test]
+    public void SttAudioHelpers_RobustAgc_IgnoresSingleSampleClickAndSkipsSilence()
+    {
+        var silence = new short[4_000];
+        var silenceOut = SttAudioHelpers.NormalizePcm16k(silence);
+        Assert.That(silenceOut, Is.SameAs(silence));
+
+        var pcm = new short[4_000];
+        for (int i = 0; i < pcm.Length; i++)
+            pcm[i] = (short)((i & 1) == 0 ? 600 : -600);
+        pcm[100] = short.MaxValue; // single-sample click spike
+
+        var boosted = SttAudioHelpers.NormalizePcm16k(pcm);
+        Assert.That(Math.Abs((int)boosted[500]), Is.GreaterThan(3_000));
+        Assert.That(boosted[100], Is.InRange((short)27_800, short.MaxValue));
+
+        var cloudBoosted = CloudSttClient.NormalizePcm16kForStt(pcm);
+        Assert.That(Math.Abs((int)cloudBoosted[500]), Is.GreaterThan(3_000));
+
+        var parakeet = SttAudioHelpers.PrepareParakeetAudio(pcm);
+        Assert.That(parakeet.Length, Is.EqualTo(18_400));
+        Assert.That(MathF.Abs(parakeet[500]), Is.GreaterThan(0.09f));
+        Assert.That(MathF.Abs(parakeet[100]), Is.LessThanOrEqualTo(1.0f));
+        Assert.That(parakeet[^1], Is.EqualTo(0.0f));
+
+        var longPcm = new short[260_000];
+        Array.Fill(longPcm, (short)1_000);
+        var capped = SttAudioHelpers.PrepareParakeetAudio(longPcm, minSampleCount: 18_400, trailingSilenceSamples: 1_600, maxSampleCount: 240_000);
+        Assert.That(capped.Length, Is.EqualTo(240_000));
+        Assert.That(capped[^1], Is.EqualTo(0.0f));
+        Assert.That(capped[^1_600], Is.EqualTo(0.0f));
+    }
+
+    [Test]
+    public void SttAudioHelpers_SileroVad_ThresholdsAndChunkNormalization()
+    {
+        Assert.That(SttAudioHelpers.SileroDefaultThreshold, Is.EqualTo(0.40f).Within(1e-6f));
+        Assert.That(SttAudioHelpers.SileroNegativeThresholdOffset, Is.EqualTo(0.15f).Within(1e-6f));
+        Assert.That(SttAudioHelpers.SileroExitThreshold, Is.EqualTo(0.25f).Within(1e-6f));
+        Assert.That(SttAudioHelpers.SileroSplitSilenceThreshold, Is.EqualTo(0.25f).Within(1e-6f));
+
+        var quiet = new float[512];
+        for (int i = 0; i < quiet.Length; i++)
+            quiet[i] = (i & 1) == 0 ? 0.01f : -0.01f;
+        var normQuiet = SttAudioHelpers.NormalizeChunkForVad(quiet);
+        Assert.That(MathF.Abs(normQuiet[0]), Is.EqualTo(0.06f).Within(1e-5f));
+
+        var silence = new float[512];
+        Array.Fill(silence, 0.0005f);
+        Assert.That(SttAudioHelpers.NormalizeChunkForVad(silence), Is.SameAs(silence));
+
+        var loud = new float[512];
+        Array.Fill(loud, 0.25f);
+        Assert.That(SttAudioHelpers.NormalizeChunkForVad(loud), Is.SameAs(loud));
+    }
+
+    [Test]
+    public void CloudSttClient_VocabularyExtraction_And_PrivacySafeContextPrompt()
+    {
+        const string memory =
+            "IBM NASA API CPU Monday Redacted User sk-ant-api03-1234567890abcdef1234 " +
+            "Kenvero Zephyr Quantum Solaris Meridian Cobalt Aurora Nimbus Horizon Vertex Overflow ExtraWord.";
+
+        var terms = CloudSttClient.ExtractVocabularyStrings("benson", memory, "PowerPoint", maxTerms: 36);
+        Assert.That(terms.Count, Is.LessThanOrEqualTo(36));
+        Assert.That(terms, Does.Contain("Benson"));
+        Assert.That(terms, Does.Contain("bensen"));
+        Assert.That(terms, Does.Contain("PowerPoint"));
+        Assert.That(terms, Does.Contain("Kenvero"));
+        Assert.That(terms, Does.Contain("Vertex"));
+        Assert.That(terms, Does.Contain("GitHub"));
+        Assert.That(terms, Does.Not.Contain("Overflow"));
+        Assert.That(terms, Does.Not.Contain("IBM"));
+        Assert.That(terms, Does.Not.Contain("NASA"));
+        Assert.That(terms, Does.Not.Contain("API"));
+        Assert.That(terms, Does.Not.Contain("CPU"));
+        Assert.That(terms, Does.Not.Contain("Monday"));
+        Assert.That(terms, Does.Not.Contain("Redacted"));
+        Assert.That(terms.Any(t => t.Contains("sk-ant", StringComparison.OrdinalIgnoreCase)), Is.False);
+
+        var excluded = PrivacyAppPolicy.ParseExcludedAppNames(AppSettings.DefaultExcludedApps);
+        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("1Password", "1Password.exe", 99_999, true, excluded), Is.Null);
+        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Bitwarden", "Bitwarden.exe", 99_999, true, excluded), Is.Null);
+        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Windows Security", "SecHealthUI.exe", 99_999, true, excluded), Is.Null);
+        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Benson", "Benson.exe", 99_999, true, excluded), Is.Null);
+        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("Host", "host.exe", Environment.ProcessId, true, excluded), Is.Null);
+        Assert.That(WakeAndSttController.ResolveSafeFrontmostApp("PowerPoint", "POWERPNT.EXE", 99_999, true, excluded), Is.EqualTo("PowerPoint"));
+
+        string safePrompt = CloudSttClient.BuildContextPrompt("benson", memory, "PowerPoint");
+        Assert.That(safePrompt.Length, Is.LessThanOrEqualTo(460));
+        Assert.That(safePrompt, Does.Contain("Windows assistant"));
+        Assert.That(safePrompt, Does.Contain("Active app: PowerPoint."));
+        Assert.That(safePrompt, Does.Not.Contain("sk-ant"));
+
+        string? blockedApp = WakeAndSttController.ResolveSafeFrontmostApp("1Password", "1Password.exe", 99_999, true, excluded);
+        string blockedPrompt = CloudSttClient.BuildContextPrompt("benson", memory, blockedApp);
+        Assert.That(blockedPrompt.Length, Is.LessThanOrEqualTo(460));
+        Assert.That(blockedPrompt, Does.Not.Contain("Active app:"));
+        Assert.That(blockedPrompt, Does.Not.Contain("1Password"));
+    }
+
+    [Test]
+    public async Task CloudSttClient_TranscribeAsync_RoutesGroqAndIncludesContextPrompt()
+    {
+        var handler = new CaptureHttpHandler("""{"text":"open notes"}""");
+        using var http = new HttpClient(handler);
+        var client = new CloudSttClient(http);
+        var pcm = new short[3_200];
+        Array.Fill(pcm, (short)2_000);
+
+        var result = await client.TranscribeAsync(
+            pcm,
+            STTProviderMode.Groq,
+            "gsk_test_key",
+            wakeWord: "benson",
+            contextPrompt: "Voice command for benson. Active app: Obsidian.");
+
+        Assert.That(result, Is.Not.Null);
+        Assert.That(result!.Value.Text, Is.EqualTo("open notes"));
+        Assert.That(handler.LastUri?.AbsoluteUri, Is.EqualTo("https://api.groq.com/openai/v1/audio/transcriptions"));
+        Assert.That(handler.LastAuthHeader, Is.EqualTo("Bearer gsk_test_key"));
+        Assert.That(handler.LastBodyAscii, Does.Contain("whisper-large-v3-turbo"));
+        Assert.That(handler.LastBodyAscii, Does.Contain("Active app: Obsidian."));
+    }
+
+    [Test]
+    public void SttMode_GroqMetadata_And_AppStatePersistence()
+    {
+        Assert.That(STTProviderMode.Groq.ShortLabel(), Is.EqualTo("Groq"));
+        Assert.That(STTProviderMode.Groq.IsCloud(), Is.True);
+        Assert.That(STTProviderMode.OpenAI.IsCloud(), Is.True);
+        Assert.That(STTProviderMode.Earlybird.IsCloud(), Is.False);
+        Assert.That(STTProviderMode.Parakeet.IsCloud(), Is.False);
+        Assert.That(STTProviderMode.WindowsLocal.IsCloud(), Is.False);
+        Assert.That(STTProviderMode.Groq.CloudModelId(), Is.EqualTo("whisper-large-v3-turbo"));
+        Assert.That(STTProviderMode.Groq.CloudEndpointUri()?.AbsoluteUri, Is.EqualTo("https://api.groq.com/openai/v1/audio/transcriptions"));
+        Assert.That(STTProviderMode.OpenAI.CloudModelId(), Is.EqualTo("gpt-4o-mini-transcribe"));
+        Assert.That(STTProviderMode.WindowsLocal.UsesEarlybirdTriggerWhenAvailable(), Is.False);
+        Assert.That(STTProviderMode.Earlybird.UsesEarlybirdTriggerWhenAvailable(), Is.True);
+        Assert.That(STTProviderMode.Parakeet.UsesEarlybirdTriggerWhenAvailable(), Is.True);
+        Assert.That(STTProviderMode.OpenAI.UsesEarlybirdTriggerWhenAvailable(), Is.True);
+        Assert.That(STTProviderMode.Groq.UsesEarlybirdTriggerWhenAvailable(), Is.True);
+        Assert.That(SecretAccount.Groq.KeyName(), Is.EqualTo("groq_api_key"));
+
+        string dir = Path.Combine(Path.GetTempPath(), $"benson-stt-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string settingsPath = Path.Combine(dir, "settings.json");
+            string freshPath = Path.Combine(dir, "fresh.json");
+            string logPath = Path.Combine(dir, "events.log");
+            var secrets = new InMemorySecretStore();
+
+            var s1 = new AppState(secrets, earlybirdAvailable: true, settingsPath: settingsPath, eventsLogPath: logPath);
+            Assert.That(s1.SttMode, Is.EqualTo(STTProviderMode.Earlybird));
+            Assert.That(s1.HasGroqKey, Is.False);
+
+            s1.SttMode = STTProviderMode.Groq;
+            secrets.Save("gsk_dummy", SecretAccount.Groq);
+            s1.RefreshSecretStatus();
+            Assert.That(s1.HasGroqKey, Is.True);
+
+            var s2 = new AppState(secrets, earlybirdAvailable: true, settingsPath: settingsPath, eventsLogPath: logPath);
+            Assert.That(s2.SttMode, Is.EqualTo(STTProviderMode.Groq));
+            Assert.That(s2.HasGroqKey, Is.True);
+
+            s2.SttMode = STTProviderMode.WindowsLocal;
+            var s3 = new AppState(secrets, earlybirdAvailable: true, settingsPath: settingsPath, eventsLogPath: logPath);
+            Assert.That(s3.SttMode, Is.EqualTo(STTProviderMode.WindowsLocal));
+
+            var freshNoEb = new AppState(secrets, earlybirdAvailable: false, settingsPath: freshPath, eventsLogPath: logPath);
+            Assert.That(freshNoEb.SttMode, Is.EqualTo(STTProviderMode.WindowsLocal));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Test]
+    public void WakeWordMatcher_BensonVariantsAndPostWakeNearMisses()
+    {
+        string[] expectedVariants = ["benson's", "benson", "bensen", "bensin", "bentsen", "bentson"];
+        string[] expectedNearMisses = ["penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson"];
+
+        Assert.That(WakeWordMatcher.WakeWordVariantsFor("benson"), Is.EqualTo(expectedVariants));
+        Assert.That(WakeWordMatcher.PhoneticWakeNearMissesFor("benson"), Is.EqualTo(expectedNearMisses));
+
+        foreach (string v in expectedVariants)
+            Assert.That(WakeWordMatcher.MatchesWakeToken(v, "benson", includeNearMisses: false), Is.True, $"Variant missed: {v}");
+
+        foreach (string nm in new[] { "penson", "vincent", "jensen", "hanson" })
+        {
+            Assert.That(WakeWordMatcher.MatchesWakeToken(nm, "benson", includeNearMisses: false), Is.False, $"Should not open-air match: {nm}");
+            Assert.That(WakeWordMatcher.MatchesWakeToken(nm, "benson", includeNearMisses: true), Is.True, $"Near-miss missed: {nm}");
+        }
+
+        Assert.That(CloudSttClient.CleanCloudTranscript("Bensin, open Chrome", "benson"), Is.EqualTo("open Chrome"));
+    }
+
+    [Test]
+    public void Earlybird_ShouldRefineWithParakeet_AlwaysRefinesNonTrivialAndSkipsTrivialAt098()
+    {
+        const string nonTrivial = "draft an email to design about release";
+        var highNonTrivial = new EarlybirdUpdate(1.0, nonTrivial,
+        [
+            new EarlybirdWord("draft", 0.99f),
+            new EarlybirdWord("an", 0.99f),
+            new EarlybirdWord("email", 0.99f),
+            new EarlybirdWord("to", 0.99f),
+            new EarlybirdWord("design", 0.99f),
+            new EarlybirdWord("about", 0.99f),
+            new EarlybirdWord("release", 0.99f)
+        ], []);
+        Assert.That(EarlybirdLocalStt.ShouldRefineWithParakeet(highNonTrivial, nonTrivial, "benson", capturedViaWakeWord: false), Is.True);
+        Assert.That(EarlybirdLocalStt.ShouldRefineWithParakeet(highNonTrivial, nonTrivial, "benson", capturedViaWakeWord: false, alwaysRefineNonTrivial: false), Is.False);
+
+        var lowNonTrivial = new EarlybirdUpdate(1.0, nonTrivial, [new EarlybirdWord("draft", 0.85f)], []);
+        Assert.That(EarlybirdLocalStt.ShouldRefineWithParakeet(lowNonTrivial, nonTrivial, "benson", capturedViaWakeWord: false, alwaysRefineNonTrivial: false), Is.True);
+
+        const string trivial = "go to sleep";
+        Assert.That(VoiceCommandParsers.ShouldSkipCloudRefine(trivial), Is.True);
+        var trivial97 = new EarlybirdUpdate(1.0, trivial,
+        [
+            new EarlybirdWord("go", 0.99f),
+            new EarlybirdWord("to", 0.97f),
+            new EarlybirdWord("sleep", 0.99f)
+        ], []);
+        var trivial98 = new EarlybirdUpdate(1.0, trivial,
+        [
+            new EarlybirdWord("go", 0.99f),
+            new EarlybirdWord("to", 0.98f),
+            new EarlybirdWord("sleep", 0.99f)
+        ], []);
+        Assert.That(EarlybirdLocalStt.ShouldRefineWithParakeet(trivial97, trivial, "benson", capturedViaWakeWord: false), Is.True);
+        Assert.That(EarlybirdLocalStt.ShouldRefineWithParakeet(trivial98, trivial, "benson", capturedViaWakeWord: false), Is.False);
+        Assert.That(EarlybirdLocalStt.ShouldRefineWithParakeet(null, trivial, "benson", capturedViaWakeWord: false), Is.True);
+        Assert.That(EarlybirdLocalStt.ShouldRefineWithParakeet(new EarlybirdUpdate(0.5, trivial, [], []), trivial, "benson", capturedViaWakeWord: false), Is.True);
+    }
+
+    [Test]
+    public void PowerOfTwoPcmRingBuffer_LastCommittedCursorClampsPriorCommandAudio()
+    {
+        var ring = new PowerOfTwoPcmRingBuffer(65_536);
+        var cmd1 = new short[16_000];
+        Array.Fill(cmd1, (short)111);
+        ring.Append(cmd1);
+
+        long committed = ring.MarkCommandCommitted();
+        Assert.That(committed, Is.EqualTo(16_000));
+        Assert.That(ring.LastCommittedCursor, Is.EqualTo(16_000));
+
+        var cmd2 = new short[8_000];
+        Array.Fill(cmd2, (short)222);
+        ring.Append(cmd2);
+
+        long start = ring.ComputeCommandStartCursor(preRollSeconds: 3.0, lastSpeechOnsetCursor: 4_000);
+        Assert.That(start, Is.EqualTo(16_000));
+
+        var slice = ring.ReadRange(start, ring.WriteCursor, ring.LastCommittedCursor);
+        Assert.That(slice.Length, Is.EqualTo(8_000));
+        Assert.That(slice[0], Is.EqualTo((short)222));
+        Assert.That(slice[^1], Is.EqualTo((short)222));
+
+        var cmd3 = new short[16_000];
+        Array.Fill(cmd3, (short)333);
+        ring.Append(cmd3);
+
+        long manualAnchor = ring.MarkFreshManualStart(marginSeconds: 0.20);
+        Assert.That(manualAnchor, Is.EqualTo(36_800));
+        Assert.That(ring.MarkFreshManualStart(marginSeconds: 1.0), Is.EqualTo(36_800));
+
+        ring.Clear();
+        Assert.That(ring.LastCommittedCursor, Is.EqualTo(0));
+    }
+
+    private sealed class CaptureHttpHandler(string responseJson) : HttpMessageHandler
+    {
+        public Uri? LastUri { get; private set; }
+        public string? LastAuthHeader { get; private set; }
+        public string LastBodyAscii { get; private set; } = string.Empty;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            LastUri = request.RequestUri;
+            LastAuthHeader = request.Headers.Authorization?.ToString();
+            if (request.Content is not null)
+            {
+                byte[] bytes = await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                LastBodyAscii = Encoding.Latin1.GetString(bytes);
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(responseJson, Encoding.UTF8, "application/json")
+            };
+        }
+    }
+}

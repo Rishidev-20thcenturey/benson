@@ -40,6 +40,20 @@ public static class OrchestratorHelpers
         "messages", "ms-teams", "teams", "preview", "notion"
     };
 
+    public static readonly HashSet<string> BrowserAppNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "brave", "brave browser", "chrome", "google chrome", "safari", "arc", "firefox", "mozilla firefox",
+        "msedge", "edge", "microsoft edge", "orion", "vivaldi", "opera", "opera gx"
+    };
+
+    public static readonly HashSet<string> HighDetailApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "visual studio code", "code", "vs code", "cursor", "devenv", "visual studio", "rider", "xcode",
+        "figma", "photoshop", "adobe photoshop", "numbers", "excel", "microsoft excel",
+        "terminal", "windowsterminal", "windows terminal", "wt", "powershell", "pwsh", "cmd", "command prompt",
+        "iterm", "iterm2", "warp", "ghostty", "wezterm", "linear", "notion", "obsidian"
+    };
+
     public static readonly HashSet<string> ExplicitOnlySingleWordTier0 = new(StringComparer.OrdinalIgnoreCase)
     {
         "copy", "paste", "undo", "redo", "save", "enter", "return", "escape",
@@ -95,13 +109,250 @@ public static class OrchestratorHelpers
     public static bool CommandExplicitlyRequestedWatcher(string command)
     {
         var low = (command ?? string.Empty).ToLowerInvariant();
-        return low.Contains("when ", StringComparison.Ordinal) ||
-               low.Contains("watch ", StringComparison.Ordinal) ||
-               low.Contains("until ", StringComparison.Ordinal) ||
-               low.Contains("notify me", StringComparison.Ordinal) ||
-               low.Contains("alert me", StringComparison.Ordinal) ||
-               low.Contains("tell me when", StringComparison.Ordinal) ||
-               low.Contains("let me know when", StringComparison.Ordinal);
+        string[] cues =
+        [
+            "watch the screen", "watch my screen", "watch this screen",
+            "watch for ", "watch this for", "watch it ", "watch over",
+            "watch until", "tell me when", "let me know when", "notify me",
+            "alert me", "ping me", "wait until", "when it finishes", "when it's done",
+            "when this finishes", "when the build", "when the download", "when the export"
+        ];
+        return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
+    }
+
+    public static bool LooksLikeAnnotateCommand(string command)
+    {
+        var low = (command ?? string.Empty).ToLowerInvariant();
+        string[] cues =
+        [
+            "annotate", "draw", "circle", "highlight", "box", "arrow",
+            "underline", "point to", "point out", "mark ", "label "
+        ];
+        return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Selects adaptive screenshot <c>maxWidth</c>: <c>1024</c> for routine turns,
+    /// keeping <c>1280</c> for annotations, tiny-text cues, retries/recovery, Retina/window crops,
+    /// and dense IDE/terminal/design apps.
+    /// </summary>
+    public static int RecommendedScreenshotMaxWidth(
+        string command,
+        string frontmostAppName,
+        bool isRetryOrRecovery,
+        bool hasRetinaCrop,
+        bool isWindowCrop)
+    {
+        if (isRetryOrRecovery || hasRetinaCrop || isWindowCrop)
+            return 1280;
+        if (LooksLikeAnnotateCommand(command))
+            return 1280;
+        var low = (command ?? string.Empty).ToLowerInvariant();
+        string[] detailCues = ["tiny", "small text", "fine print", "exact pixel", "read every", "zoom"];
+        if (detailCues.Any(c => low.Contains(c, StringComparison.Ordinal)))
+            return 1280;
+        if (!string.IsNullOrWhiteSpace(frontmostAppName))
+        {
+            var normApp = PrivacyAppPolicy.NormalizeProcessName(frontmostAppName);
+            if (HighDetailApps.Contains(frontmostAppName.Trim()) || HighDetailApps.Contains(normApp))
+                return 1280;
+        }
+        return 1024;
+    }
+
+    /// <summary>
+    /// Strict anti-flicker gate for live streamed <c>say</c> deltas: waits for &gt;= 28 chars
+    /// (or &gt;= 12 chars containing <c>?</c>) and suppresses short action acknowledgement prefixes.
+    /// </summary>
+    public static bool ShouldPublishStreamingSay(string accumulated)
+    {
+        var trimmed = (accumulated ?? string.Empty).Trim();
+        if (trimmed.Length < 28)
+            return trimmed.Length >= 12 && trimmed.Contains('?');
+        if (trimmed.Length >= 60 || trimmed.Contains('?'))
+            return true;
+        var low = trimmed.ToLowerInvariant();
+        string[] trivialPrefixes =
+        [
+            "done", "ok", "okay", "sure", "got it", "here you go",
+            "opening ", "opened ", "clicking ", "clicked ", "scrolling ", "scrolled ",
+            "typing ", "typed ", "closing ", "closed ", "switching ", "switched ",
+            "navigating ", "navigated ", "searching ", "i've ", "i have ", "i just ",
+            "i'll ", "i will ", "let me "
+        ];
+        return !trivialPrefixes.Any(p => low.StartsWith(p, StringComparison.Ordinal));
+    }
+
+    private sealed class OcrColumnCluster
+    {
+        public double MinX;
+        public double MaxX;
+        public readonly List<RectD> Rects = [];
+        public double OverlapArea;
+    }
+
+    /// <summary>
+    /// Geometry-first OCR box snapper for <see cref="HUDDrawingKind.Box"/> and <see cref="HUDDrawingKind.Highlight"/>:
+    /// splits columns across gutters &gt; 90, requires &gt;= 22% line-area coverage, and applies strict resize/shift guards.
+    /// </summary>
+    public static RectD SnapAnnotationRect(RectD proposed, IReadOnlyList<OcrHit> ocrLines, HUDDrawingKind kind)
+    {
+        if (kind is not (HUDDrawingKind.Box or HUDDrawingKind.Highlight))
+            return proposed;
+        if (proposed.Width < 20 || proposed.Height < 12 || ocrLines is null || ocrLines.Count == 0)
+            return proposed;
+
+        double yMin = proposed.Top - 12;
+        double yMax = proposed.Bottom + 12;
+        var candidates = new List<OcrHit>();
+        foreach (var hit in ocrLines)
+        {
+            var r = hit.Frame;
+            if (r.Width < 6 || r.Height < 6) continue;
+            if (r.MidY < yMin || r.MidY > yMax) continue;
+            double overlapX = Math.Min(r.Right, proposed.Right) - Math.Max(r.Left, proposed.Left);
+            if (overlapX <= 0) continue;
+            if (overlapX >= r.Width * 0.35 || overlapX >= proposed.Width * 0.35)
+                candidates.Add(hit);
+        }
+        if (candidates.Count == 0)
+            return proposed;
+
+        candidates.Sort(static (a, b) => a.Frame.Left.CompareTo(b.Frame.Left));
+        var clusters = new List<OcrColumnCluster>();
+        foreach (var hit in candidates)
+        {
+            var r = hit.Frame;
+            var inter = r.Intersect(proposed);
+            double area = inter.IsEmpty ? 0 : inter.Area;
+            if (clusters.Count > 0 && r.Left <= clusters[^1].MaxX + 90.0)
+            {
+                var last = clusters[^1];
+                last.MaxX = Math.Max(last.MaxX, r.Right);
+                last.Rects.Add(r);
+                last.OverlapArea += area;
+            }
+            else
+            {
+                var c = new OcrColumnCluster { MinX = r.Left, MaxX = r.Right, OverlapArea = area };
+                c.Rects.Add(r);
+                clusters.Add(c);
+            }
+        }
+
+        OcrColumnCluster? best = null;
+        foreach (var c in clusters)
+        {
+            if (best is null || c.OverlapArea > best.OverlapArea)
+                best = c;
+        }
+        if (best is null || best.Rects.Count == 0)
+            return proposed;
+
+        double uMinX = best.Rects[0].Left;
+        double uMinY = best.Rects[0].Top;
+        double uMaxX = best.Rects[0].Right;
+        double uMaxY = best.Rects[0].Bottom;
+        double lineAreaSum = 0;
+        foreach (var r in best.Rects)
+        {
+            uMinX = Math.Min(uMinX, r.Left);
+            uMinY = Math.Min(uMinY, r.Top);
+            uMaxX = Math.Max(uMaxX, r.Right);
+            uMaxY = Math.Max(uMaxY, r.Bottom);
+            lineAreaSum += r.Area;
+        }
+        var union = new RectD(uMinX, uMinY, uMaxX - uMinX, uMaxY - uMinY);
+
+        double proposedArea = proposed.Area;
+        if (proposedArea <= 0 || (lineAreaSum / proposedArea) < 0.22)
+            return proposed;
+        if (kind == HUDDrawingKind.Box && (union.Height / proposed.Height) < 0.35)
+            return proposed;
+
+        double padX = kind == HUDDrawingKind.Box ? -10 : -5;
+        double padY = kind == HUDDrawingKind.Box ? -6 : -3;
+        var snapped = union.InsetBy(padX, padY);
+        if (snapped.Width < 16 || snapped.Height < 12)
+            return proposed;
+
+        double wRatio = snapped.Width / proposed.Width;
+        double hRatio = snapped.Height / proposed.Height;
+        double areaRatio = snapped.Area / proposedArea;
+        if (wRatio is < 0.50 or > 1.40 || hRatio is < 0.45 or > 1.45 || areaRatio is < 0.38 or > 1.60)
+            return proposed;
+
+        double maxShiftX = Math.Max(80.0, proposed.Width * 0.22);
+        double maxShiftY = Math.Max(40.0, proposed.Height * 0.25);
+        if (Math.Abs(snapped.MidX - proposed.MidX) > maxShiftX || Math.Abs(snapped.MidY - proposed.MidY) > maxShiftY)
+            return proposed;
+
+        return snapped;
+    }
+
+    public static List<HUDDrawing> SnapDrawingsToOcr(
+        IReadOnlyList<HUDDrawing> drawings,
+        CapturedFrame? frame,
+        IReadOnlyList<OcrLine>? ocrLines,
+        bool privacyEnabled)
+    {
+        if (drawings.Count == 0 || frame is null || frame.LogicalBounds.IsEmpty || ocrLines is null || ocrLines.Count == 0)
+            return [.. drawings];
+        if (!drawings.Any(d => d.Kind is HUDDrawingKind.Box or HUDDrawingKind.Highlight))
+            return [.. drawings];
+
+        var bounds = frame.LogicalBounds;
+        var hits = new List<OcrHit>(ocrLines.Count);
+        foreach (var line in ocrLines)
+        {
+            var text = (line.Text ?? string.Empty).Trim();
+            if (text.Length == 0) continue;
+            if (privacyEnabled && PrivacyRedactor.ContainsSecret(text)) continue;
+            var bb = line.NormalizedBounds;
+            var rect = new RectD(
+                bounds.X + bb.X * bounds.Width,
+                bounds.Y + bb.Y * bounds.Height,
+                bb.Width * bounds.Width,
+                bb.Height * bounds.Height);
+            if (rect.Width < 6 || rect.Height < 6) continue;
+            hits.Add(new OcrHit(text, rect.Center, rect, line.Confidence));
+        }
+        if (hits.Count == 0)
+            return [.. drawings];
+
+        var clipBounds = bounds.Width > 24 && bounds.Height > 24 ? bounds.InsetBy(8, 8) : bounds;
+        var result = new List<HUDDrawing>(drawings.Count);
+        foreach (var item in drawings)
+        {
+            if (item.Kind is not (HUDDrawingKind.Box or HUDDrawingKind.Highlight))
+            {
+                result.Add(item);
+                continue;
+            }
+            var proposed = new RectD(item.X, item.Y, item.Width, item.Height);
+            var snappedRaw = SnapAnnotationRect(proposed, hits, item.Kind);
+            if (snappedRaw == proposed)
+            {
+                result.Add(item);
+                continue;
+            }
+            var snapped = clipBounds.IsEmpty ? snappedRaw : snappedRaw.Intersect(clipBounds);
+            if (snapped.IsEmpty || snapped.Width < 16 || snapped.Height < 12)
+            {
+                result.Add(item);
+                continue;
+            }
+            result.Add(item with
+            {
+                X = snapped.X,
+                Y = snapped.Y,
+                EndX = item.EndX.HasValue ? snapped.Right : null,
+                EndY = item.EndY.HasValue ? snapped.Bottom : null,
+                Width = snapped.Width,
+                Height = snapped.Height
+            });
+        }
+        return result;
     }
 
     public static bool CommandExplicitlyRequestedGuide(string command)
@@ -497,9 +748,15 @@ public static class OrchestratorHelpers
     {
         if (annotations is null || annotations.Count == 0) return [];
         var list = new List<HUDDrawing>(Math.Min(16, annotations.Count));
+        bool hasBounds = frame is not null && !frame.LogicalBounds.IsEmpty;
+        var bounds = hasBounds ? frame!.LogicalBounds : RectD.Empty;
+        double sx = frame is not null && frame.EncodedSize.Width > 0 ? frame.LogicalBounds.Width / frame.EncodedSize.Width : 1.0;
+        double sy = frame is not null && frame.EncodedSize.Height > 0 ? frame.LogicalBounds.Height / frame.EncodedSize.Height : 1.0;
+
         foreach (var a in annotations.Take(16))
         {
-            var kind = a.Kind.ToLowerInvariant() switch
+            if (!double.IsFinite(a.X) || !double.IsFinite(a.Y)) continue;
+            var kind = (a.Kind ?? string.Empty).Trim().ToLowerInvariant() switch
             {
                 "circle" => HUDDrawingKind.Circle,
                 "box" => HUDDrawingKind.Box,
@@ -510,22 +767,79 @@ public static class OrchestratorHelpers
                 "ripple" => HUDDrawingKind.Ripple,
                 _ => HUDDrawingKind.Circle
             };
-            double x = a.X, y = a.Y;
-            double? ex = a.EndX, ey = a.EndY;
-            double w = a.Width ?? 48, h = a.Height ?? 48;
-            if (frame is not null && frame.EncodedSize is { Width: > 0, Height: > 0 })
+
+            PointD pt = frame is not null && frame.EncodedSize is { Width: > 0, Height: > 0 }
+                ? frame.ToLogicalPoint(a.X, a.Y)
+                : new PointD(a.X, a.Y);
+            if (!double.IsFinite(pt.X) || !double.IsFinite(pt.Y)) continue;
+
+            PointD? endPt = null;
+            if (a.EndX is { } rawEx && a.EndY is { } rawEy && double.IsFinite(rawEx) && double.IsFinite(rawEy))
             {
-                var p = frame.ToLogicalPoint(x, y);
-                x = p.X; y = p.Y;
-                if (ex.HasValue && ey.HasValue)
-                {
-                    var ep = frame.ToLogicalPoint(ex.Value, ey.Value);
-                    ex = ep.X; ey = ep.Y;
-                }
-                w *= frame.LogicalBounds.Width / frame.EncodedSize.Width;
-                h *= frame.LogicalBounds.Height / frame.EncodedSize.Height;
+                var mapped = frame is not null && frame.EncodedSize is { Width: > 0, Height: > 0 }
+                    ? frame.ToLogicalPoint(rawEx, rawEy)
+                    : new PointD(rawEx, rawEy);
+                if (double.IsFinite(mapped.X) && double.IsFinite(mapped.Y))
+                    endPt = mapped;
             }
-            list.Add(new HUDDrawing(Guid.NewGuid(), kind, x, y, ex, ey, w, h, a.Label, a.Color, a.Persist ?? false));
+
+            double originX = pt.X;
+            double originY = pt.Y;
+            double rawW = (a.Width ?? 48) * sx;
+            double rawH = (a.Height ?? 48) * sy;
+
+            // Accept two-corner (x, y) top-left + (end_x, end_y) bottom-right for box/highlight.
+            if (kind is HUDDrawingKind.Box or HUDDrawingKind.Highlight && endPt is { } ep)
+            {
+                double minX = Math.Min(pt.X, ep.X);
+                double minY = Math.Min(pt.Y, ep.Y);
+                double spanW = Math.Abs(ep.X - pt.X);
+                double spanH = Math.Abs(ep.Y - pt.Y);
+                if (spanW >= 8 && spanH >= 8)
+                {
+                    originX = minX;
+                    originY = minY;
+                    rawW = spanW;
+                    rawH = spanH;
+                }
+            }
+
+            double clampedW = double.IsFinite(rawW) ? Math.Clamp(rawW, 12, 1200) : 48;
+            double clampedH = double.IsFinite(rawH) ? Math.Clamp(rawH, 12, 900) : 48;
+
+            if (hasBounds)
+            {
+                if (kind is HUDDrawingKind.Box or HUDDrawingKind.Highlight)
+                {
+                    clampedW = Math.Min(clampedW, Math.Max(12, bounds.Width));
+                    clampedH = Math.Min(clampedH, Math.Max(12, bounds.Height));
+                    originX = Math.Clamp(originX, bounds.Left, Math.Max(bounds.Left, bounds.Right - clampedW));
+                    originY = Math.Clamp(originY, bounds.Top, Math.Max(bounds.Top, bounds.Bottom - clampedH));
+                    if (endPt is not null)
+                        endPt = new PointD(originX + clampedW, originY + clampedH);
+                }
+                else
+                {
+                    originX = Math.Clamp(originX, bounds.Left, bounds.Right);
+                    originY = Math.Clamp(originY, bounds.Top, bounds.Bottom);
+                    if (endPt is { } e2)
+                        endPt = new PointD(Math.Clamp(e2.X, bounds.Left, bounds.Right), Math.Clamp(e2.Y, bounds.Top, bounds.Bottom));
+                }
+            }
+
+            string? safeLabel = a.Label is not null ? Truncate(PrivacyRedactor.RedactText(a.Label), 80) : null;
+            list.Add(new HUDDrawing(
+                Guid.NewGuid(),
+                kind,
+                originX,
+                originY,
+                endPt?.X,
+                endPt?.Y,
+                clampedW,
+                clampedH,
+                safeLabel,
+                a.Color,
+                a.Persist ?? false));
         }
         return list;
     }

@@ -14,29 +14,30 @@
 </p>
 
 > [!WARNING]
-> **Early Alpha (Untested on Windows):** This port was built on macOS and has **not yet been run or tested on a real Windows PC**. Win32, WPF, WASAPI, UI Automation, and native ONNX runtime paths may still have bugs or rough edges. Testers, bug reports, and PRs are very welcome! For the tested macOS app, see [kenveroworks/benson](https://github.com/kenveroworks/benson).
+> **Early Alpha (Windows):** Initial Windows testing is underway; bug reports and PRs are very welcome! Note that the newest parity updates have not yet been re-tested on a real Windows PC. Win32, WPF, WASAPI, UI Automation, and native ONNX runtime paths may still have bugs or rough edges. For the tested macOS app, see [kenveroworks/benson](https://github.com/kenveroworks/benson).
 
-> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`2e2119f`) as a standalone Windows-native repository.
+> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`603ff69`) as a standalone Windows-native repository.
 
 ## Features
 
-- **Fast & low cost (BYOK):** Anthropic Messages API (`claude-haiku-5-5` recommended) and OpenAI Responses API (`gpt-6.1-luna`) with SSE streaming tool-call execution, prompt caching, reasoning effort controls, and optional OpenAI-compatible endpoints (**Ollama**, **LM Studio**, **OpenRouter**). Optional **Gemini Decision 2** (with multimodal WAV audio triage) and **TypeSafe Jev** turbo accelerators.
-- **Hands-free local voice ($0):**
-  - **Earlybird-29M** bundled directly (`resources/Earlybird/`, ~17 MB, MIT) with a native C# SIMD Group-128 Q4/Q8 streaming decoder — zero Python required.
-  - **Optional Parakeet TDT & Silero VAD** powered by **sherpa-onnx** (1-click opt-in downloads in Settings to `%LOCALAPPDATA%\Benson\Models`; nothing downloaded silently).
-  - **Windows Speech** fallback when Earlybird assets are absent, plus optional OpenAI `gpt-4o-mini-transcribe` cloud refine.
+- **Fast & low cost (BYOK):** Anthropic Messages API (`claude-haiku-5-5` recommended) and OpenAI Responses API (`gpt-6-luna`) with SSE streaming tool-call execution, live-streaming replies, Turn-1 and 1h-TTL prompt caching with deterministic JSON key ordering, adaptive screenshot resolution (`1024px` routine, `1280px` for annotations, detail cues, crops, and dense IDE/terminal apps), reasoning effort controls, and optional OpenAI-compatible endpoints (**Vercel DeepSeek 1k/s**, **Ollama**, **LM Studio**, **OpenRouter**). Optional **Gemini Decision 2** (with multimodal WAV audio triage) and **TypeSafe Jev** turbo accelerators.
+- **Hands-free local voice ($0) + persisted Voice Engine picker:**
+  - **Earlybird-29M** bundled directly (`resources/Earlybird/`, ~17 MB, MIT) with a native C# SIMD Group-128 Q4/Q8 streaming decoder (zero Python required).
+  - **Optional Parakeet TDT & Silero VAD** powered by **sherpa-onnx** (1-click opt-in downloads in Settings to `%LOCALAPPDATA%\Benson\Models`; nothing downloaded silently). Downloading Parakeet also fetches Silero VAD when enabled and uncached.
+  - **Improved STT accuracy:** Persisted Voice Engine picker in Settings, full-transcript Parakeet/cloud refinement (with >35% clipping guard), 99.5th-percentile AGC with `tanh` soft clipping (ignoring single-sample clicks/pops), Silero VAD chunk normalization and lowered `0.40` threshold, ring-buffer commit cursor clamping (preventing prior commands from bleeding into the next clip), continuous Earlybird gating during active commands, 140 ms push-to-talk key-up grace window, tuned silence holds (`460 ms` Earlybird / `480 ms` fallback for 4+ words), and expanded `"benson"` wake variants.
+  - **Windows Speech** fallback when Earlybird assets are absent, plus opt-in **OpenAI** (`gpt-4o-mini-transcribe`) and **Groq** (`whisper-large-v3-turbo`) cloud refine with compact, privacy-safe context prompts (omitting blocked/system apps).
   - **Local voice replies:** Supports bundled native `darian-{pico,nano,clear}.exe` helpers (via `scripts/build_darian.ps1`) with automatic fallback to Windows OneCore / SAPI TTS.
-- **Instant local commands ($0):** Open and close apps or websites (reusing existing browser tabs via CDP / UI Automation), live voice scrolling, live dictation, push-to-talk smart dictation, YouTube seeking, in-page find, window tiling (left/right/maximize with DWM border compensation), dark mode toggle, media/volume/brightness keys, zero-token local screen watchers, screen recording (`.mp4` via `ffmpeg` if available, `.avi` MJPEG fallback), personal memory (`memory.md`), and multi-step undo.
+- **Instant local commands ($0):** Open and close apps or websites (reusing exact-host browser tabs via CDP / UI Automation without hijacking subdomains), live voice scrolling (with taskbar/titlebar fallback to the active window), live dictation, push-to-talk smart dictation, YouTube seeking, in-page find, window tiling (left/right/maximize with DWM border compensation), dark mode toggle, media/volume/brightness keys, zero-token local screen watchers, screen recording (`.mp4` via `ffmpeg` if available, `.avi` MJPEG fallback), personal memory (`memory.md`), and multi-step undo (refocusing the original window before undoing typed text).
 - **Native Windows UI:**
   - Floating top-center non-activating status pill with animated orb, live narration, Guide Mode controls, 4s Undo chip, Background CDP Mini-PiP preview, confirmation popover, and temporary click-dodge.
-  - Per-monitor click-through transparent HUD overlay with hand-drawn annotations, interactive step-by-step Guide Mode, Pre-Flight amber spotlight, custom lockstep cursor, and adaptive light/dark typewriter reply cards.
+  - Per-monitor click-through transparent HUD overlay with hand-drawn, OCR-snapped annotations, interactive step-by-step Guide Mode, Pre-Flight amber spotlight, custom lockstep cursor, and interactive adaptive light/dark streaming reply cards (placed outside annotations, hover to pause, scrollable body, Copy, and dismiss).
   - Pure-black Dynamic Island Command Bar (`Alt + Space`, always hidden from screen shares via `WDA_EXCLUDEFROMCAPTURE`) with mid-task steering mode and 30-entry `↑`/`↓` history.
-  - System tray icon + docked dark Settings popover (`444×600`).
+  - System tray icon + docked dark Settings popover (`444×600`) with **Launch at Login** toggle and keyless offline **Try Demo** preview.
 - **Private & secure by default:**
   - **Local Privacy Shield** hides Benson overlays (`WDA_EXCLUDEFROMCAPTURE` toggle) and masks password managers (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`, `Dashlane`, `LastPass`, `Proton Pass`, `Signal`, `Windows Security`) and custom blocked apps, plus password fields and OCR-detected API keys, JWTs, PEM keys, SSNs, and Luhn credit cards locally before upload.
   - API keys are stored only in **Windows Credential Manager** (`CRED_TYPE_GENERIC` under `com.kenveroworks.benson.byok/*`).
   - OS-layer **SafetyGate** hard-blocks credential/DPAPI/SAM/SSH/AWS/self-tampering commands and UAC dialogs, confirms destructive actions (voice or button, 15s timeout, session allowlist), and includes instant kill-switches (`"STOP"`, `Alt + Esc`, `Esc × 2`, or moving your mouse).
-- **Built-in MCP server (`Benson.exe --mcp`):** Drive Windows safely over JSON-RPC 2.0 stdio (`2024-11-05`, `benson-windows`) from Claude Code, Cursor, or Codex.
+- **Built-in MCP server (`Benson.exe --mcp`):** Drive Windows safely over JSON-RPC 2.0 stdio (`2024-11-05`, `benson-windows`) from Claude Code, Cursor, or Codex using `benson_*` tools (legacy `jarvis_*` aliases remain accepted).
 
 ## Keyboard Shortcuts (Windows)
 
@@ -66,9 +67,9 @@ dotnet test src/Benson.Tests/Benson.Tests.csproj
 
 ## Architecture
 
-- `src/Benson.Core` (`net9.0`) — Cross-platform core: Earlybird-29M SIMD streaming decoder, Wake/STT controller, Privacy Shield, SafetyGate, Anthropic/OpenAI/Custom/Jev/Gemini Decision clients, SSE streaming action scanner, SSRF-hardened web search, 30-turn orchestrator, Tier-0 local commands, ActionJournal, memory store, watcher, Guide Mode, and MCP server.
-- `src/Benson.Windows` (`net9.0-windows10.0.19041.0`) — Native Windows backend & programmatic WPF UI: Win32 P/Invoke, Credential Manager, UI Automation, `SendInput` + `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks, dynamic-FPS screen capture + `Windows.Media.Ocr` + WASAPI loopback audio ear, screen recorder, PowerShell/CDP/UIA browser tools, WASAPI capture, `sherpa-onnx` Parakeet + Silero VAD, Darian/OneCore/SAPI TTS, and all floating overlays.
-- `src/Benson.Tests` (`net9.0`) — NUnit test suite covering security, privacy redaction, LLM clients, streaming scanners, Earlybird-29M real-weight smoke test, wake word & voice parsers, vision math, browser helpers, orchestrator logic, and MCP protocol.
+- `src/Benson.Core` (`net9.0`): Cross-platform core: Earlybird-29M SIMD streaming decoder, Wake/STT controller, Privacy Shield, SafetyGate, Anthropic/OpenAI/Custom/Jev/Gemini Decision clients, SSE streaming action scanner, SSRF-hardened web search, 30-turn orchestrator, Tier-0 local commands, ActionJournal, memory store, watcher, Guide Mode, and MCP server.
+- `src/Benson.Windows` (`net9.0-windows10.0.19041.0`): Native Windows backend & programmatic WPF UI: Win32 P/Invoke, Credential Manager, UI Automation, `SendInput` + `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks, dynamic-FPS screen capture + `Windows.Media.Ocr` + WASAPI loopback audio ear, screen recorder, PowerShell/CDP/UIA browser tools, WASAPI capture, `sherpa-onnx` Parakeet + Silero VAD, Darian/OneCore/SAPI TTS, and all floating overlays.
+- `src/Benson.Tests` (`net9.0`): NUnit test suite covering security, privacy redaction, LLM clients, streaming scanners, Earlybird-29M real-weight smoke test, STT accuracy helpers, wake word & voice parsers, vision math, browser helpers, orchestrator logic, and MCP protocol.
 
 ## License
 

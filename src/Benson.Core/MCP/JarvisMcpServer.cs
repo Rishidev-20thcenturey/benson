@@ -215,6 +215,7 @@ public sealed class JarvisMcpServer
         var prefs = _privacyProvider();
         switch (name)
         {
+            case "benson_desktop_context":
             case "jarvis_desktop_context":
             {
                 int maxEl = Math.Clamp(GetInt(args, "max_elements") ?? 60, 5, 120);
@@ -224,6 +225,7 @@ public sealed class JarvisMcpServer
                 return TextContent(text);
             }
 
+            case "benson_screenshot":
             case "jarvis_screenshot":
             {
                 bool cropWindow = GetBool(args, "active_window_only") ?? false;
@@ -260,6 +262,7 @@ public sealed class JarvisMcpServer
                 }
             }
 
+            case "benson_click":
             case "jarvis_click":
             {
                 bool bg = GetBool(args, "background") ?? prefs.DefaultBackground;
@@ -375,6 +378,7 @@ public sealed class JarvisMcpServer
                 return TextContent("Provide `ax_id`, `text`, or numeric `x` and `y`", isError: true);
             }
 
+            case "benson_type":
             case "jarvis_type":
             {
                 var text = GetString(args, "text");
@@ -388,6 +392,7 @@ public sealed class JarvisMcpServer
                 return TextContent($"Typed {text.Length} chars");
             }
 
+            case "benson_hotkey":
             case "jarvis_hotkey":
             {
                 var keys = GetStringArray(args, "keys");
@@ -400,6 +405,7 @@ public sealed class JarvisMcpServer
                 return TextContent($"Pressed {string.Join("+", keys)}");
             }
 
+            case "benson_scroll":
             case "jarvis_scroll":
             {
                 int dy = GetInt(args, "dy") ?? -6;
@@ -425,6 +431,7 @@ public sealed class JarvisMcpServer
                 return TextContent($"Scrolled (dx={dx}, dy={dy})");
             }
 
+            case "benson_open_app":
             case "jarvis_open_app":
             {
                 var app = GetString(args, "app");
@@ -436,6 +443,7 @@ public sealed class JarvisMcpServer
                 return TextContent(prefs.Enabled ? PrivacyRedactor.RedactText(r.Output) : r.Output, isError: !r.Ok);
             }
 
+            case "benson_open_url":
             case "jarvis_open_url":
             {
                 var url = GetString(args, "url");
@@ -452,6 +460,7 @@ public sealed class JarvisMcpServer
                 return TextContent(r.Detail, isError: !r.Ok);
             }
 
+            case "benson_web_search":
             case "jarvis_web_search":
             {
                 var q = GetString(args, "query");
@@ -469,6 +478,7 @@ public sealed class JarvisMcpServer
                 }
             }
 
+            case "benson_fetch_url":
             case "jarvis_fetch_url":
             {
                 var url = GetString(args, "url");
@@ -548,11 +558,11 @@ public sealed class JarvisMcpServer
 
     public static JsonArray BuildToolDefinitions() =>
     [
-        Tool("jarvis_desktop_context", "Read the frontmost Windows window metadata, live cursor position, and Privacy-Shield-redacted UI Automation tree.",
+        Tool("benson_desktop_context", "Read the frontmost Windows window metadata, live cursor position, and Privacy-Shield-redacted UI Automation tree.",
             new JsonObject { ["max_elements"] = Prop("integer", "Max UIA elements to return (default 60).") }),
-        Tool("jarvis_screenshot", "Capture the active display (or focused window) as a Privacy-Shield-redacted JPEG image.",
+        Tool("benson_screenshot", "Capture the active display (or focused window) as a Privacy-Shield-redacted JPEG image.",
             new JsonObject { ["active_window_only"] = Prop("boolean", "If true, crop strictly to the focused window.") }),
-        Tool("jarvis_click", "Safely click a Windows UI element by UIA `ax_id`, visible `text` (OCR + Jev icon grounding), or global screen `(x, y)` coordinates. Supports `background: true`.",
+        Tool("benson_click", "Safely click a Windows UI element by UIA `ax_id`, visible `text` (OCR + Jev icon grounding), or global screen `(x, y)` coordinates. Supports `background: true`.",
             new JsonObject
             {
                 ["ax_id"] = Prop("integer"),
@@ -563,15 +573,15 @@ public sealed class JarvisMcpServer
                 ["right_click"] = Prop("boolean"),
                 ["background"] = Prop("boolean")
             }),
-        Tool("jarvis_type", "Type text into the currently focused field (automatically blocked in password fields).",
+        Tool("benson_type", "Type text into the currently focused field (automatically blocked in password fields).",
             new JsonObject { ["text"] = Prop("string") }, ["text"]),
-        Tool("jarvis_hotkey", "Press a keyboard shortcut or key (e.g. `keys: [\"ctrl\", \"c\"]` or `key: \"enter\"`).",
+        Tool("benson_hotkey", "Press a keyboard shortcut or key (e.g. `keys: [\"ctrl\", \"c\"]` or `key: \"enter\"`).",
             new JsonObject
             {
                 ["keys"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
                 ["key"] = Prop("string")
             }),
-        Tool("jarvis_scroll", "Scroll vertically or horizontally at an optional `(x, y)` point.",
+        Tool("benson_scroll", "Scroll vertically or horizontally at an optional `(x, y)` point.",
             new JsonObject
             {
                 ["dy"] = Prop("integer"),
@@ -579,13 +589,13 @@ public sealed class JarvisMcpServer
                 ["x"] = Prop("number"),
                 ["y"] = Prop("number")
             }),
-        Tool("jarvis_open_app", "Launch an installed Windows app (blocks hidden privacy apps).",
+        Tool("benson_open_app", "Launch an installed Windows app (blocks hidden privacy apps).",
             new JsonObject { ["app"] = Prop("string") }, ["app"]),
-        Tool("jarvis_open_url", "Open a public HTTP(S) URL in the default browser, reusing an existing tab on the same domain.",
+        Tool("benson_open_url", "Open a public HTTP(S) URL in the default browser, reusing an existing tab on the same domain.",
             new JsonObject { ["url"] = Prop("string"), ["background"] = Prop("boolean") }, ["url"]),
-        Tool("jarvis_web_search", "Run a free DuckDuckGo web search without opening browser tabs.",
+        Tool("benson_web_search", "Run a free DuckDuckGo web search without opening browser tabs.",
             new JsonObject { ["query"] = Prop("string") }, ["query"]),
-        Tool("jarvis_fetch_url", "Fetch readable text from a public HTTP(S) webpage (SSRF & DNS hardened).",
+        Tool("benson_fetch_url", "Fetch readable text from a public HTTP(S) webpage (SSRF & DNS hardened).",
             new JsonObject { ["url"] = Prop("string") }, ["url"])
     ];
 

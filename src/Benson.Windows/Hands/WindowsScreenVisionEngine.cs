@@ -60,7 +60,9 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
     private WinOcr.OcrEngine? _ocrEngine;
     private bool _ocrInitAttempted;
-    private (List<CoreOcrLine> Lines, ulong DHash, RectD Bounds, long CapturedTickMs, bool PrivacyShieldEnabled, string ExcludedKey)? _ocrCache;
+    private long _invalidationGen;
+    private (List<CoreOcrLine> Lines, ulong DHash, RectD Bounds, ulong RawFrameSeq, long CapturedTickMs, bool PrivacyShieldEnabled, string ExcludedKey)? _ocrCache;
+    private (List<CoreOcrLine> Lines, ulong DHash, RectD Bounds, long CapturedTickMs)? _lastFrameOcrCache;
 
     // RAM-only circular buffer for optional system audio loopback (16 kHz mono Int16).
     private WasapiLoopbackCapture? _loopback;
@@ -165,6 +167,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         _latestPrivacyShieldEnabled = false;
         _latestExcludedKey = string.Empty;
         _ocrCache = null;
+        _lastFrameOcrCache = null;
+        _invalidationGen++;
     }
 
     public ulong CurrentRingHash()
@@ -320,6 +324,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         var logicalBounds = new RectD(gdiRect.X, gdiRect.Y, gdiRect.Width, gdiRect.Height);
 
         long captureStartTick = Environment.TickCount64;
+        long invGenAtStart;
+        lock (_lock) invGenAtStart = _invalidationGen;
         using var rawBmp = CaptureRegionToBitmap(gdiRect, excluded, includePrivacyBlocked: privacyShieldEnabled, out int maskedWindows);
         if (rawBmp is null)
         {
@@ -329,14 +335,15 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         byte[] rawBgra = CopyBitmapToBgra(rawBmp, out int rw, out int rh, out int rStride);
         ulong dHash = VisionMath.ComputeDHashBgra(rawBgra, rw, rh, rStride);
 
+        ulong capturedSeq = 0;
         if (!isWindowCrop)
         {
             long now = Environment.TickCount64;
             lock (_lock)
             {
-                _lastHash = dHash;
                 if (captureStartTick >= _minValidTickMs)
                 {
+                    _lastHash = dHash;
                     _latestBgra = rawBgra;
                     _latestWidth = rw;
                     _latestHeight = rh;
@@ -347,12 +354,16 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                     _latestPrivacyShieldEnabled = privacyShieldEnabled;
                     _latestExcludedKey = excludedKey;
                     _rawFrameSeq++;
+                    capturedSeq = _rawFrameSeq;
                 }
             }
         }
         else
         {
-            lock (_lock) _lastHash = dHash;
+            lock (_lock)
+            {
+                if (captureStartTick >= _minValidTickMs) _lastHash = dHash;
+            }
         }
 
         int redactedCount = maskedWindows;
@@ -378,16 +389,26 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             redactedCount += extraPixelBoxes.Count;
         }
 
-        // 2. Run OCR secret scan (requiring exact HammingDistance == 0 when reusing cache for secret redaction).
+        // 2. Run OCR secret scan on the sharp native buffer (requiring exact rawFrameSeq match for cache reuse).
         if (privacyShieldEnabled && !ct.IsCancellationRequested)
         {
-            List<CoreOcrLine>? lines = TryGetCachedOcrLines(logicalBounds, dHash, privacyShieldEnabled, excludedKey, maxHammingDistance: 0);
+            List<CoreOcrLine>? lines = TryGetCachedOcrLines(logicalBounds, dHash, capturedSeq, privacyShieldEnabled, excludedKey);
             if (lines is null)
             {
                 lines = await RunOcrAsync(rawBgra, rw, rh, ct).ConfigureAwait(false);
-                if (lines is not null && !isWindowCrop)
+                if (lines is not null)
                 {
-                    CacheOcrLines(lines, dHash, logicalBounds, privacyShieldEnabled, excludedKey, captureStartTick);
+                    if (!isWindowCrop && capturedSeq != 0)
+                    {
+                        CacheOcrLines(lines, dHash, logicalBounds, capturedSeq, privacyShieldEnabled, excludedKey, captureStartTick);
+                    }
+                    lock (_lock)
+                    {
+                        if (_invalidationGen == invGenAtStart && dHash != 0)
+                        {
+                            _lastFrameOcrCache = (lines, dHash, logicalBounds, Environment.TickCount64);
+                        }
+                    }
                 }
             }
             if (lines is { Count: > 0 })
@@ -540,14 +561,23 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         }
     }
 
-    public async Task WaitForScreenSettleAsync(
+    public Task WaitForScreenSettleAsync(
         ulong baselineHash,
         int maxWaitMs = 1500,
         bool isHover = false,
+        CancellationToken ct = default) =>
+        WaitForScreenSettleAsync(baselineHash, maxWaitMs, isHover, isHover ? 140 : 160, ct);
+
+    public async Task WaitForScreenSettleAsync(
+        ulong baselineHash,
+        int maxWaitMs,
+        bool isHover,
+        int idleSettleMs,
         CancellationToken ct = default)
     {
         int capMs = Math.Clamp(maxWaitMs, 100, 10_000);
         int noChangeExitMs = isHover ? Math.Min(350, capMs) : 650;
+        int clampedIdleMs = Math.Clamp(idleSettleMs, 60, capMs);
 
         bool hasRing;
         ulong initialSeq;
@@ -565,10 +595,13 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             try
             {
                 ulong effectiveBaseline = baselineHash != 0 ? baselineHash : initialHash;
+                bool alreadyChanged = baselineHash != 0 && initialHash != 0 &&
+                                      VisionMath.HammingDistance(initialHash, baselineHash) > 2;
                 ulong lastSeq = initialSeq;
-                ulong stableHash = effectiveBaseline;
-                bool sawChange = false;
+                ulong stableHash = alreadyChanged ? initialHash : effectiveBaseline;
+                bool sawChange = alreadyChanged;
                 int consecutiveMotion = 0;
+                int idleMs = 0;
                 int elapsed = 0;
                 const int pollMs = 50;
 
@@ -587,6 +620,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
                     if (seq == lastSeq)
                     {
+                        idleMs += pollMs;
+                        if (sawChange && idleMs >= clampedIdleMs) return;
                         if (!sawChange && elapsed >= noChangeExitMs) return;
                         continue;
                     }
@@ -594,25 +629,37 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
                     if (!sawChange)
                     {
-                        if (effectiveBaseline != 0 && VisionMath.HammingDistance(hash, effectiveBaseline) > 2)
+                        if (hash != 0 && effectiveBaseline != 0 && VisionMath.HammingDistance(hash, effectiveBaseline) > 2)
                         {
                             sawChange = true;
                             stableHash = hash;
                             consecutiveMotion = 0;
+                            idleMs = 0;
+                        }
+                        else if (hash != 0 && effectiveBaseline == 0)
+                        {
+                            effectiveBaseline = hash;
+                            stableHash = hash;
+                            idleMs = 0;
                         }
                         else if (elapsed >= noChangeExitMs)
                         {
                             return;
                         }
+                        else
+                        {
+                            idleMs += pollMs;
+                        }
                     }
                     else
                     {
-                        if (VisionMath.HammingDistance(hash, stableHash) <= 2)
+                        if (hash != 0 && stableHash != 0 && VisionMath.HammingDistance(hash, stableHash) <= 2)
                         {
                             return;
                         }
-                        stableHash = hash;
+                        if (hash != 0) stableHash = hash;
                         consecutiveMotion++;
+                        idleMs = 0;
                         if (consecutiveMotion >= 4)
                         {
                             return;
@@ -661,6 +708,99 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         }
     }
 
+    public async Task WaitForScrollSettleAsync(int maxWaitMs = 380, CancellationToken ct = default)
+    {
+        int capMs = Math.Clamp(maxWaitMs, 0, 2000);
+        if (capMs == 0) return;
+
+        bool hasRing;
+        ulong lastSeq;
+        ulong prevHash;
+        lock (_lock)
+        {
+            hasRing = _liveCts is not null && !_liveCts.IsCancellationRequested;
+            lastSeq = _rawFrameSeq;
+            prevHash = _latestDHash;
+            if (hasRing) _settleHighFpsCount++;
+        }
+
+        try
+        {
+            int initialDelay = Math.Min(100, capMs);
+            await Task.Delay(initialDelay, ct).ConfigureAwait(false);
+            if (!hasRing || initialDelay >= capMs) return;
+
+            int elapsed = initialDelay;
+            int idleMs = 0;
+            const int pollMs = 50;
+            while (elapsed < capMs && !ct.IsCancellationRequested)
+            {
+                await Task.Delay(pollMs, ct).ConfigureAwait(false);
+                elapsed += pollMs;
+
+                ulong seq;
+                ulong hash;
+                lock (_lock)
+                {
+                    seq = _rawFrameSeq;
+                    hash = _latestDHash;
+                }
+
+                if (seq == lastSeq)
+                {
+                    idleMs += pollMs;
+                    if (idleMs >= 140) return;
+                    continue;
+                }
+
+                lastSeq = seq;
+                idleMs = 0;
+                if (hash != 0 && prevHash != 0 && VisionMath.HammingDistance(hash, prevHash) <= 2)
+                {
+                    return;
+                }
+                if (hash != 0) prevHash = hash;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (hasRing)
+            {
+                lock (_lock)
+                {
+                    _settleHighFpsCount = Math.Max(0, _settleHighFpsCount - 1);
+                }
+            }
+        }
+    }
+
+    public IReadOnlyList<CoreOcrLine>? CachedOcrLinesForFrame(ulong dHash, RectD logicalBounds)
+    {
+        if (dHash == 0 || logicalBounds.IsEmpty) return null;
+        long now = Environment.TickCount64;
+        lock (_lock)
+        {
+            if (_lastFrameOcrCache is { } last &&
+                last.DHash == dHash &&
+                last.Bounds == logicalBounds &&
+                now - last.CapturedTickMs < 30_000)
+            {
+                return last.Lines;
+            }
+            if (_ocrCache is { } cached &&
+                cached.DHash == dHash &&
+                cached.Bounds == logicalBounds &&
+                now - cached.CapturedTickMs < OcrCacheMaxAgeMs)
+            {
+                return cached.Lines;
+            }
+            return null;
+        }
+    }
+
     public async Task<OcrHit?> FindTextOnScreenAsync(
         string query,
         bool privacyShieldEnabled = true,
@@ -674,6 +814,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         byte[]? bgra;
         int w, h;
         ulong hash;
+        ulong ringSeq;
         RectD bounds;
         long capturedAt;
         bool cachedPrivacy;
@@ -689,6 +830,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             w = _latestWidth;
             h = _latestHeight;
             hash = _latestDHash;
+            ringSeq = _rawFrameSeq;
             bounds = _latestBounds;
             capturedAt = _latestCapturedTickMs;
             cachedPrivacy = _latestPrivacyShieldEnabled;
@@ -703,6 +845,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         long frameStartTick = capturedAt;
         if (!ringFresh || (nearPoint is { } np && !bounds.Contains(np)))
         {
+            ringFresh = false;
+            ringSeq = 0;
             var displays = GetDisplayRects();
             if (displays.Length == 0) return null;
             int idx = VisionMath.SelectDisplayIndex(displays, null, nearPoint);
@@ -715,9 +859,9 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             hash = VisionMath.ComputeDHashBgra(bgra, w, h, stride);
         }
 
-        if (!accurate)
+        if (!accurate && ringFresh && ringSeq != 0)
         {
-            var cached = TryGetCachedOcrLines(bounds, hash, privacyShieldEnabled, excludedKey, maxHammingDistance: 2);
+            var cached = TryGetCachedOcrLines(bounds, hash, ringSeq, privacyShieldEnabled, excludedKey);
             if (cached is not null)
             {
                 return PrivacyRedactor.SearchLines(cached, q, bounds, privacyShieldEnabled, nearPoint);
@@ -726,7 +870,10 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
         var lines = await RunOcrAsync(bgra!, w, h, ct).ConfigureAwait(false);
         if (lines is null || lines.Count == 0) return null;
-        CacheOcrLines(lines, hash, bounds, privacyShieldEnabled, excludedKey, frameStartTick);
+        if (ringSeq != 0)
+        {
+            CacheOcrLines(lines, hash, bounds, ringSeq, privacyShieldEnabled, excludedKey, frameStartTick);
+        }
         return PrivacyRedactor.SearchLines(lines, q, bounds, privacyShieldEnabled, nearPoint);
     }
 
@@ -912,12 +1059,12 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                         long now = Environment.TickCount64;
                         lock (_lock)
                         {
-                            _latestDHash = hash;
-                            _lastHash = hash;
-                            _rawFrameSeq++;
                             if (captureStartTick >= _minValidTickMs &&
                                 string.Equals(excludedKey, ComputeExcludedKey(_excludedApps), StringComparison.Ordinal))
                             {
+                                _latestDHash = hash;
+                                _lastHash = hash;
+                                _rawFrameSeq++;
                                 _latestBgra = bgra;
                                 _latestWidth = w;
                                 _latestHeight = h;
@@ -1067,18 +1214,19 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
     private List<CoreOcrLine>? TryGetCachedOcrLines(
         RectD bounds,
         ulong dHash,
+        ulong requiredRawFrameSeq,
         bool privacyShieldEnabled,
-        string excludedKey,
-        int maxHammingDistance)
+        string excludedKey)
     {
+        if (requiredRawFrameSeq == 0 || dHash == 0) return null;
         long now = Environment.TickCount64;
         lock (_lock)
         {
             if (_ocrCache is { } cached &&
                 now - cached.CapturedTickMs < OcrCacheMaxAgeMs &&
+                cached.RawFrameSeq == requiredRawFrameSeq &&
+                cached.DHash == dHash &&
                 cached.Bounds == bounds &&
-                cached.DHash != 0 && dHash != 0 &&
-                VisionMath.HammingDistance(cached.DHash, dHash) <= maxHammingDistance &&
                 cached.PrivacyShieldEnabled == privacyShieldEnabled &&
                 string.Equals(cached.ExcludedKey, excludedKey, StringComparison.Ordinal))
             {
@@ -1092,14 +1240,16 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         List<CoreOcrLine> lines,
         ulong dHash,
         RectD bounds,
+        ulong rawFrameSeq,
         bool privacyShieldEnabled,
         string excludedKey,
         long captureStartTick)
     {
+        if (rawFrameSeq == 0) return;
         lock (_lock)
         {
             if (captureStartTick < _minValidTickMs) return;
-            _ocrCache = (lines, dHash, bounds, Environment.TickCount64, privacyShieldEnabled, excludedKey);
+            _ocrCache = (lines, dHash, bounds, rawFrameSeq, Environment.TickCount64, privacyShieldEnabled, excludedKey);
         }
     }
 

@@ -32,6 +32,7 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
     private MemoryStream? _stream;
     private int _generation;
     private bool _isSynthesizing;
+    private bool _isPlaying;
     private bool _usingBargeInAec;
     private bool _micCurrentlyGated;
     private Action<bool>? _activeSetMicMuted;
@@ -48,7 +49,7 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
         {
             lock (_lock)
             {
-                return !_disposed && (_isSynthesizing || _player?.PlaybackState == PlaybackState.Playing);
+                return !_disposed && (_isSynthesizing || _isPlaying);
             }
         }
     }
@@ -121,10 +122,11 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
 
         lock (_lock)
         {
-            wasAudiblyPlaying = _player?.PlaybackState == PlaybackState.Playing;
+            wasAudiblyPlaying = _isPlaying || _player?.PlaybackState == PlaybackState.Playing;
             usingAec = _usingBargeInAec;
             gen = ++_generation;
             _isSynthesizing = false;
+            _isPlaying = false;
 
             synthCts = _synthCts; _synthCts = null;
             unmuteCts = _unmuteCts; _unmuteCts = null;
@@ -148,79 +150,135 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
 
     private async Task SynthesizeAndPlayAsync(string sanitized, DarianVoiceChoice voice, int gen, CancellationToken ct)
     {
-        byte[]? wav = null;
         try
         {
-            string? helperPath = ResolveHelperPath(voice);
-            if (helperPath is not null)
+            byte[]? wav = null;
+            try
             {
-                byte[]? pcm = await SynthesizeWithDarianAsync(helperPath, sanitized, gen, ct).ConfigureAwait(false);
-                if (pcm is { Length: > 0 })
+                string? helperPath = ResolveHelperPath(voice);
+                if (helperPath is not null)
                 {
-                    wav = DarianTextSanitizer.WrapPcm24kMonoInWav(pcm);
+                    byte[]? pcm = await SynthesizeWithDarianAsync(helperPath, sanitized, gen, ct).ConfigureAwait(false);
+                    if (pcm is { Length: > 0 })
+                    {
+                        wav = DarianTextSanitizer.WrapPcm24kMonoInWav(pcm);
+                    }
+                }
+
+                if (wav is null && !ct.IsCancellationRequested)
+                {
+                    wav = await SynthesizeWithWinRtAsync(sanitized, voice, ct).ConfigureAwait(false)
+                          ?? SynthesizeWithSapi(sanitized, voice);
                 }
             }
-
-            if (wav is null && !ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
-                wav = await SynthesizeWithWinRtAsync(sanitized, voice, ct).ConfigureAwait(false)
-                      ?? SynthesizeWithSapi(sanitized, voice);
+                return;
             }
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch
-        {
-            wav = null;
-        }
+            catch
+            {
+                wav = null;
+            }
 
-        if (ct.IsCancellationRequested) return;
+            if (ct.IsCancellationRequested) return;
 
-        bool stillCurrent;
-        lock (_lock)
-        {
-            stillCurrent = !_disposed && _generation == gen;
-            if (stillCurrent) _isSynthesizing = false;
-        }
-        if (!stillCurrent) return;
-
-        if (wav is null || wav.Length <= 44)
-        {
-            ScheduleUnmute(gen, 0);
-            return;
-        }
-
-        MemoryStream? ms = null;
-        WaveFileReader? reader = null;
-        WaveOutEvent? output = null;
-        try
-        {
-            ms = new MemoryStream(wav, writable: false);
-            reader = new WaveFileReader(ms);
-            output = new WaveOutEvent { DesiredLatency = 80, NumberOfBuffers = 2 };
-            output.Init(reader);
-            output.Volume = PlaybackVolume;
-            output.PlaybackStopped += (_, _) => HandlePlaybackFinished(gen);
-
+            bool stillCurrent;
             lock (_lock)
             {
-                if (_disposed || _generation != gen)
-                {
-                    DisposePlayer(output, reader, ms);
-                    return;
-                }
-                _stream = ms;
-                _reader = reader;
-                _player = output;
+                stillCurrent = !_disposed && _generation == gen;
             }
-            output.Play();
+            if (!stillCurrent) return;
+
+            if (wav is null || wav.Length <= 44)
+            {
+                lock (_lock)
+                {
+                    if (_generation == gen) _isSynthesizing = false;
+                }
+                ScheduleUnmute(gen, 0);
+                return;
+            }
+
+            MemoryStream? ms = null;
+            WaveFileReader? reader = null;
+            WaveOutEvent? output = null;
+            bool attached = false;
+            try
+            {
+                ms = new MemoryStream(wav, writable: false);
+                reader = new WaveFileReader(ms);
+                output = new WaveOutEvent { DesiredLatency = 80, NumberOfBuffers = 2 };
+                output.Init(reader);
+                output.Volume = PlaybackVolume;
+                output.PlaybackStopped += (_, _) => HandlePlaybackFinished(gen);
+
+                lock (_lock)
+                {
+                    if (_disposed || _generation != gen)
+                    {
+                        DisposePlayer(output, reader, ms);
+                        return;
+                    }
+                    _stream = ms;
+                    _reader = reader;
+                    _player = output;
+                    _isSynthesizing = false;
+                    _isPlaying = true;
+                    attached = true;
+                }
+                output.Play();
+            }
+            catch
+            {
+                WaveOutEvent? toDisposePlayer = null;
+                WaveFileReader? toDisposeReader = null;
+                MemoryStream? toDisposeStream = null;
+                if (attached)
+                {
+                    lock (_lock)
+                    {
+                        if (ReferenceEquals(_player, output))
+                        {
+                            (toDisposePlayer, toDisposeReader, toDisposeStream) = DetachPlayerLocked();
+                        }
+                        if (_generation == gen)
+                        {
+                            _isSynthesizing = false;
+                            _isPlaying = false;
+                        }
+                    }
+                }
+                else
+                {
+                    toDisposePlayer = output;
+                    toDisposeReader = reader;
+                    toDisposeStream = ms;
+                    lock (_lock)
+                    {
+                        if (_generation == gen)
+                        {
+                            _isSynthesizing = false;
+                            _isPlaying = false;
+                        }
+                    }
+                }
+                DisposePlayer(toDisposePlayer, toDisposeReader, toDisposeStream);
+                ScheduleUnmute(gen, 0);
+            }
         }
-        catch
+        finally
         {
-            DisposePlayer(output, reader, ms);
-            ScheduleUnmute(gen, 0);
+            bool needsUnmute = false;
+            lock (_lock)
+            {
+                if (_generation == gen && _player is null)
+                {
+                    _isSynthesizing = false;
+                    _isPlaying = false;
+                    needsUnmute = _micCurrentlyGated;
+                }
+            }
+            if (needsUnmute) ScheduleUnmute(gen, 0);
         }
     }
 
@@ -538,6 +596,7 @@ public sealed class WindowsDarianTtsPlayer : ITtsPlayer
         _player = null;
         _reader = null;
         _stream = null;
+        _isPlaying = false;
         return (p, r, s);
     }
 
