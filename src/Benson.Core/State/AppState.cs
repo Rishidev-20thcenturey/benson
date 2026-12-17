@@ -342,6 +342,24 @@ public sealed class AppState : INotifyPropertyChanged
 
     public bool HasUsablePrimaryProvider => HasAnyPrimaryKey || HasKeylessLocalCustomEndpoint;
 
+    /// <summary>
+    /// Returns true when required default voice-pack models are still missing for the chosen STT mode.
+    /// Offline modes require both Silero VAD (~2 MB) and Parakeet; cloud STT only requires Silero VAD.
+    /// </summary>
+    public static bool NeedsVoicePack(STTProviderMode sttMode, bool isParakeetInstalled, bool isSileroVadInstalled) =>
+        sttMode.IsCloud() ? !isSileroVadInstalled : (!isParakeetInstalled || !isSileroVadInstalled);
+
+    /// <summary>
+    /// Returns the onboarding step to open automatically on launch (0 = welcome, 2 = voice pack), or null.
+    /// </summary>
+    public static int? AutoPresentOnboardingStep(bool hasCompletedOnboarding, bool needsProvider, bool needsVoicePack)
+    {
+        if (hasCompletedOnboarding) return null;
+        if (needsProvider) return 0;
+        if (needsVoicePack) return 2;
+        return null;
+    }
+
     public void RefreshSecretStatus()
     {
         HasOpenAIKey = _secrets.Exists(SecretAccount.OpenAI);
@@ -388,6 +406,7 @@ public sealed class AppState : INotifyPropertyChanged
     public int CdpPort { get => _settings.CdpPort; set { var c = Math.Clamp(value, 1024, 65535); if (_settings.CdpPort != c) { _settings.CdpPort = c; Persist(); OnPropertyChanged(); } } }
     public bool RequireVoiceConfirmation { get => _settings.RequireVoiceConfirmation; set { if (_settings.RequireVoiceConfirmation != value) { _settings.RequireVoiceConfirmation = value; Persist(); OnPropertyChanged(); } } }
     public bool UseSileroVad { get => _settings.UseSileroVad; set { if (_settings.UseSileroVad != value) { _settings.UseSileroVad = value; Persist(); OnPropertyChanged(); } } }
+    public bool HasCompletedOnboarding { get => _settings.HasCompletedOnboarding; set { if (_settings.HasCompletedOnboarding != value) { _settings.HasCompletedOnboarding = value; Persist(); OnPropertyChanged(); } } }
     public PushToTalkTrigger PushToTalkTrigger { get => _settings.PushToTalkTrigger; set { if (_settings.PushToTalkTrigger != value) { _settings.PushToTalkTrigger = value; Persist(); OnPropertyChanged(); } } }
     public PushToTalkMode PushToTalkMode { get => _settings.PushToTalkMode; set { if (_settings.PushToTalkMode != value) { _settings.PushToTalkMode = value; Persist(); OnPropertyChanged(); } } }
     public bool EnableSystemAudioEar { get => _settings.EnableSystemAudioEar; set { if (_settings.EnableSystemAudioEar != value) { _settings.EnableSystemAudioEar = value; Persist(); OnPropertyChanged(); } } }
@@ -397,6 +416,7 @@ public sealed class AppState : INotifyPropertyChanged
     public AbortHotkey AbortHotkey { get => _settings.AbortHotkey; set { if (_settings.AbortHotkey != value) { _settings.AbortHotkey = value; Persist(); OnPropertyChanged(); } } }
     public bool EnableTtsBargeIn { get => _settings.EnableTtsBargeIn; set { if (_settings.EnableTtsBargeIn != value) { _settings.EnableTtsBargeIn = value; Persist(); OnPropertyChanged(); } } }
     public bool AutoEffortBump { get => _settings.AutoEffortBump; set { if (_settings.AutoEffortBump != value) { _settings.AutoEffortBump = value; Persist(); OnPropertyChanged(); } } }
+    public bool UseOpenAIFastMode { get => _settings.UseOpenAIFastMode; set { if (_settings.UseOpenAIFastMode != value) { _settings.UseOpenAIFastMode = value; Persist(); OnPropertyChanged(); } } }
     public string OpenAIFastModel { get => _settings.OpenAIFastModel; set { if (_settings.OpenAIFastModel != value) { _settings.OpenAIFastModel = value; Persist(); OnPropertyChanged(); } } }
     public string OpenAIVisionModel { get => _settings.OpenAIVisionModel; set { if (_settings.OpenAIVisionModel != value) { _settings.OpenAIVisionModel = value; Persist(); OnPropertyChanged(); } } }
     public string OpenAIDeepModel { get => _settings.OpenAIDeepModel; set { if (_settings.OpenAIDeepModel != value) { _settings.OpenAIDeepModel = value; Persist(); OnPropertyChanged(); } } }

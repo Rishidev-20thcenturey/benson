@@ -508,20 +508,14 @@ public sealed class CloudSttClient
             return true;
         }
 
-        // Otherwise strip a direct-address occurrence embedded after brief chatter ("... hey Benson, open Chrome").
-        int searchFrom = 0;
-        while ((searchFrom = text.IndexOf(wake, searchFrom, StringComparison.OrdinalIgnoreCase)) >= 0)
+        // Otherwise strip a direct-address occurrence embedded after brief chatter ("... hey Benson, open Chrome"),
+        // without wiping a command whose only mention is a non-address reference or trailing sign-off.
+        var afterDirect = WakeWordMatcher.ExtractAfterWakeWord(text, wake, requireDirectAddress: true);
+        if (afterDirect is not null &&
+            (afterDirect.Length > 0 || text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length <= 2))
         {
-            int end = searchFrom + wake.Length;
-            bool leftOk = searchFrom == 0 || !char.IsLetterOrDigit(text[searchFrom - 1]);
-            bool rightOk = end == text.Length || !char.IsLetterOrDigit(text[end]);
-            if (leftOk && rightOk)
-            {
-                string after = TrimLeadingPunctuationAndWhitespace(text[end..]);
-                remainder = after;
-                return true;
-            }
-            searchFrom = end;
+            remainder = afterDirect;
+            return true;
         }
 
         remainder = text;

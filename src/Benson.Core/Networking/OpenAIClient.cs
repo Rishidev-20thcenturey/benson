@@ -20,6 +20,16 @@ public sealed class OpenAIClient : IJarvisLLMClient
 
     private readonly HttpClient _httpClient;
     private readonly HttpClient _streamClient;
+    private bool _useFastMode;
+
+    /// <summary>
+    /// Opt-in OpenAI Fast mode (<c>service_tier: "fast"</c>, ~2x token cost).
+    /// </summary>
+    public bool UseFastMode
+    {
+        get => Volatile.Read(ref _useFastMode);
+        set => Volatile.Write(ref _useFastMode, value);
+    }
 
     /// <summary>
     /// Shared singleton client backed by hardened connection pools.
@@ -116,7 +126,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
     /// <summary>
     /// Builds the serialized OpenAI Responses API request JSON payload.
     /// </summary>
-    public static string BuildRequestJson(LLMRequestPayload payload, string? effortOverride = null, bool stream = false)
+    public static string BuildRequestJson(LLMRequestPayload payload, string? effortOverride = null, bool stream = false, bool fastMode = false)
     {
         var inputItems = new JsonArray();
         foreach (var msg in payload.Messages)
@@ -194,6 +204,8 @@ public sealed class OpenAIClient : IJarvisLLMClient
 
         if (stream)
             root["stream"] = true;
+        if (fastMode)
+            root["service_tier"] = "fast";
 
         return LlmNetworking.SerializeSortedJson(root);
     }
@@ -265,7 +277,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         string effortOverride,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, effortOverride, stream: false);
+        string json = BuildRequestJson(payload, effortOverride, stream: false, fastMode: UseFastMode);
         using var req = CreateRequest(payload.ApiKey, json, acceptSse: false);
         using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         int status = (int)resp.StatusCode;
@@ -283,7 +295,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         Action<string>? onSayDelta,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, effortOverride, stream: true);
+        string json = BuildRequestJson(payload, effortOverride, stream: true, fastMode: UseFastMode);
         using var req = CreateRequest(payload.ApiKey, json, acceptSse: true);
         using var resp = await _streamClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         int status = (int)resp.StatusCode;

@@ -1345,7 +1345,10 @@ public sealed class WakeAndSttController : IDisposable
                     !WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(fullText))
                 {
                     var promotedAfter = WakeWordMatcher.ExtractAfterWakeWord(fullText, wakeWord, requireDirectAddress: true);
-                    if (promotedAfter is not null)
+                    bool trailingBareWakeOnCommand = promotedAfter is not null &&
+                        promotedAfter.Length == 0 &&
+                        _latestCommandText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length > 2;
+                    if (promotedAfter is not null && !trailingBareWakeOnCommand)
                     {
                         _capturedViaWakeWord = true;
                         hideReply = true;
@@ -2286,7 +2289,7 @@ public sealed class WakeAndSttController : IDisposable
         long start = Stopwatch.GetTimestamp();
         try
         {
-            var raw = await _parakeet.TranscribePcm16Async(pcm16k, wakeWord, ct).ConfigureAwait(false);
+            var raw = await _parakeet.TranscribePcm16Async(pcm16k, string.Empty, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(raw)) return null;
             var cleaned = CleanRefinedTranscript(raw, wakeWord, capturedViaWakeWord);
             if (cleaned.Length == 0) return null;
@@ -2311,8 +2314,13 @@ public sealed class WakeAndSttController : IDisposable
 
         if (capturedViaWakeWord)
         {
-            var afterWake = WakeWordMatcher.ExtractAfterWakeWord(output, wakeWord);
-            if (afterWake is not null)
+            var afterLeading = WakeWordMatcher.StripLeadingWakeWord(output, wakeWord);
+            if (afterLeading is not null)
+            {
+                output = afterLeading;
+            }
+            else if (WakeWordMatcher.ExtractAfterWakeWord(output, wakeWord, requireDirectAddress: true) is { } afterWake &&
+                     (afterWake.Length > 0 || output.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length <= 2))
             {
                 output = afterWake;
             }

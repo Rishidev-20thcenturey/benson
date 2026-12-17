@@ -231,6 +231,64 @@ public sealed class SttAccuracyTests
     }
 
     [Test]
+    public void WakeWordMatcher_And_CloudClean_PreserveEmbeddedOrTrailingWakeWord()
+    {
+        Assert.That(
+            WakeWordMatcher.ExtractAfterWakeWord("Benson, write an email saying Hi, this is Benson.", "benson"),
+            Is.EqualTo("write an email saying Hi, this is Benson"));
+        Assert.That(
+            WakeWordMatcher.ExtractAfterWakeWord("Benson, open Chrome, thanks Benson.", "benson"),
+            Is.EqualTo("open Chrome, thanks Benson"));
+        Assert.That(
+            WakeWordMatcher.ExtractAfterWakeWord("Hey Benson, I'm Benson.", "benson"),
+            Is.EqualTo("I'm Benson"));
+        Assert.That(
+            WakeWordMatcher.ExtractAfterWakeWord("Benson, open Chrome, wait Benson, open Edge", "benson"),
+            Is.EqualTo("open Edge"));
+        Assert.That(
+            WakeWordMatcher.ExtractAfterWakeWord("Write an email signed Benson.", "benson", requireDirectAddress: true),
+            Is.Null);
+        Assert.That(
+            WakeWordMatcher.ExtractAfterWakeWord("Hey Benson.", "benson"),
+            Is.EqualTo(string.Empty));
+        Assert.That(
+            CloudSttClient.CleanCloudTranscript("Write an email saying Hi, this is Benson.", "benson"),
+            Is.EqualTo("Write an email saying Hi, this is Benson."));
+        Assert.That(
+            CloudSttClient.CleanCloudTranscript("Write an email, thanks Benson.", "benson"),
+            Is.EqualTo("Write an email, thanks Benson."));
+        Assert.That(
+            CloudSttClient.CleanCloudTranscript("Hey Benson.", "benson"),
+            Is.EqualTo(string.Empty));
+        Assert.That(
+            CloudSttClient.CleanCloudTranscript("Wait a second, hey Benson, open Chrome", "benson"),
+            Is.EqualTo("open Chrome"));
+    }
+
+    [Test]
+    public void AppState_OnboardingVoicePackAndAutoPresentRules()
+    {
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: false, isSileroVadInstalled: true), Is.True);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: false), Is.True);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: true), Is.False);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Groq, isParakeetInstalled: false, isSileroVadInstalled: true), Is.False);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.OpenAI, isParakeetInstalled: false, isSileroVadInstalled: false), Is.True);
+
+        Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: true, needsVoicePack: true), Is.EqualTo(0));
+        Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: false, needsVoicePack: true), Is.EqualTo(2));
+        Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: false, needsVoicePack: false), Is.Null);
+        Assert.That(AppState.AutoPresentOnboardingStep(true, needsProvider: true, needsVoicePack: true), Is.Null);
+    }
+
+    [Test]
+    public void OpenAIClient_BuildRequestJson_EmitsServiceTierFastOnlyWhenEnabled()
+    {
+        var payload = new LLMRequestPayload("SYS", [new(ConversationRole.User, "hi")], "gpt-6-luna", "sk-test", ModelTier.Fast, ReasoningEffortLevel.Lowest);
+        Assert.That(OpenAIClient.BuildRequestJson(payload), Does.Not.Contain("service_tier"));
+        Assert.That(OpenAIClient.BuildRequestJson(payload, fastMode: true), Does.Contain("\"service_tier\":\"fast\""));
+    }
+
+    [Test]
     public void Earlybird_ShouldRefineWithParakeet_AlwaysRefinesNonTrivialAndSkipsTrivialAt098()
     {
         const string nonTrivial = "draft an email to design about release";

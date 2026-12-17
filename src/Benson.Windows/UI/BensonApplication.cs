@@ -4,6 +4,7 @@ using Benson.Core.Abstractions;
 using Benson.Core.Audio;
 using Benson.Core.Brain;
 using Benson.Core.Models;
+using Benson.Core.Networking;
 using Benson.Core.Security;
 using Benson.Core.State;
 using Benson.Windows.Audio;
@@ -57,6 +58,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private readonly CommandBarWindow _commandBar;
     private readonly SettingsWindow _settings;
     private readonly TrayIconManager _tray;
+    private OnboardingWindow? _onboarding;
 
     private readonly WpfThreading.DispatcherTimer _memoryPollTimer;
     private WpfThreading.DispatcherTimer? _firstRunTimer;
@@ -89,12 +91,12 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         _recorder = new WindowsScreenRecorderEngine();
         _tools = new WindowsSystemToolsEngine(_ax, _input);
 
-        _capture = new WasapiAudioCaptureService();
+        _capture = new WasapiAudioCaptureService(_state.AppendLog);
         _cues = new WindowsSoundCuePlayer(_state);
         _tts = new WindowsDarianTtsPlayer();
         _windowsSpeech = new WindowsSpeechFallbackEngine();
-        _parakeet = new SherpaParakeetStt();
-        _silero = new SherpaSileroVad();
+        _parakeet = new SherpaParakeetStt(_state.AppendLog);
+        _silero = new SherpaSileroVad(_state.AppendLog);
 
         _watcher = new LocalWatcherManager(_state, _vision, _cues);
         _guide = new GuideModeController(_state, _vision, _cues, this);
@@ -195,7 +197,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             onDownloadSileroVad: () => _ = DownloadSileroVadAsync(),
             onRefreshPermissions: RefreshPermissionsAndMemory,
             onQuit: RequestQuit,
-            onTryDemo: StartOfflineDemo);
+            onTryDemo: StartOfflineDemo,
+            onRerunSetup: () => ShowOnboardingWindow(startStep: 0));
 
         _tray = new TrayIconManager(
             _state,
@@ -273,6 +276,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _input.StartHardwareMonitor(); }
         catch (Exception ex) { _state.AppendLog($"Hardware monitor error: {ex.Message}"); }
 
+        OpenAIClient.Shared.UseFastMode = _state.UseOpenAIFastMode;
         _silero.SetEnabled(_state.UseSileroVad);
         if (_state.UseSileroVad)
         {
@@ -291,8 +295,16 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         SyncLiveVisionBuffer();
         _memoryPollTimer.Start();
 
-        if (!_state.HasUsablePrimaryProvider)
+        bool needsProvider = !_state.HasUsablePrimaryProvider;
+        bool needsVoicePack = AppState.NeedsVoicePack(_state.SttMode, _state.IsParakeetInstalled, _state.IsSileroVadInstalled);
+        int? onboardingStep = AppState.AutoPresentOnboardingStep(_state.HasCompletedOnboarding, needsProvider, needsVoicePack);
+        if (!_state.HasCompletedOnboarding && !needsProvider && !needsVoicePack)
         {
+            _state.HasCompletedOnboarding = true;
+        }
+        if (onboardingStep is { } stepToOpen || needsProvider)
+        {
+            int? capturedStep = onboardingStep;
             _firstRunTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Normal, _dispatcher)
             {
                 Interval = TimeSpan.FromMilliseconds(250)
@@ -301,8 +313,9 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             {
                 _firstRunTimer.Stop();
                 _firstRunTimer = null;
-                if (!_disposed && !_state.HasUsablePrimaryProvider)
-                    ShowSettingsWindow();
+                if (_disposed) return;
+                if (capturedStep is { } step) ShowOnboardingWindow(step);
+                else if (!_state.HasUsablePrimaryProvider) ShowSettingsWindow();
             };
             _firstRunTimer.Start();
         }
@@ -431,6 +444,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     {
         _vision.PurgeSystemAudio();
         _vision.StopLiveBuffer();
+        _orchestrator.ClearSessionOnSleep();
         _lastLiveBufferKey = string.Empty;
         SyncParakeetResidency();
         SyncStatusPillNow();
@@ -513,6 +527,10 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 if (_state.UseSileroVad) _silero.WarmLoadIfCached();
                 _state.IsSileroVadInstalled = _silero.IsModelCachedOnDisk;
                 _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+                break;
+
+            case nameof(AppState.UseOpenAIFastMode):
+                OpenAIClient.Shared.UseFastMode = _state.UseOpenAIFastMode;
                 break;
 
             case nameof(AppState.CommandBarHotkey):
@@ -751,6 +769,30 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
     public void ShowSettingsWindow() => _settings.ShowWindow();
 
+    public void ShowOnboardingWindow(int startStep = 0)
+    {
+        RunOnUiThread(() =>
+        {
+            if (_disposed) return;
+            _settings.HideWindow();
+            try { _onboarding?.Close(); } catch { }
+            var win = new OnboardingWindow(
+                _state,
+                _secrets,
+                onDownloadParakeet: DownloadParakeetAsync,
+                onDownloadSileroVad: DownloadSileroVadAsync,
+                onRefreshPermissions: RefreshPermissionsAndMemory,
+                startStep: startStep);
+            win.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_onboarding, win)) _onboarding = null;
+            };
+            _onboarding = win;
+            win.Show();
+            win.Activate();
+        });
+    }
+
     public void ToggleCommandBar() => _commandBar.Toggle();
 
     public void RequestQuit() => RunOnUiThread(() => _ = ShutdownAsync());
@@ -827,6 +869,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _commandBar.Dispose(); } catch { }
         try { _statusPill.HideImmediately(); _statusPill.Dispose(); } catch { }
         try { _hud.Dispose(); } catch { }
+        try { _onboarding?.Close(); _onboarding = null; } catch { }
         try { _settings.Dispose(); } catch { }
 
         try { _orchestrator.Dispose(); } catch { }

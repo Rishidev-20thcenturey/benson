@@ -150,7 +150,8 @@ public static class VoiceCommandParsers
         ["stripe"] = "https://dashboard.stripe.com",
         ["google docs"] = "https://docs.google.com",
         ["google drive"] = "https://drive.google.com",
-        ["google sheets"] = "https://sheets.google.com"
+        ["google sheets"] = "https://sheets.google.com",
+        ["canva"] = "https://www.canva.com"
     };
 
     private static readonly string[] SafeTlds =

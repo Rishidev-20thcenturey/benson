@@ -23,6 +23,7 @@ public sealed class AppSettings
     public int CdpPort { get; set; } = 9222;
     public bool RequireVoiceConfirmation { get; set; } = true;
     public bool UseSileroVad { get; set; } = true;
+    public bool HasCompletedOnboarding { get; set; } = false;
     public PushToTalkTrigger PushToTalkTrigger { get; set; } = PushToTalkTrigger.Off;
     public PushToTalkMode PushToTalkMode { get; set; } = PushToTalkMode.Command;
     public bool EnableSystemAudioEar { get; set; } = false;
@@ -32,6 +33,7 @@ public sealed class AppSettings
     public AbortHotkey AbortHotkey { get; set; } = AbortHotkey.AltEsc;
     public bool EnableTtsBargeIn { get; set; } = false;
     public bool AutoEffortBump { get; set; } = true;
+    public bool UseOpenAIFastMode { get; set; } = false;
 
     public string OpenAIFastModel { get; set; } = "gpt-6-luna";
     public string OpenAIVisionModel { get; set; } = "gpt-6-luna";

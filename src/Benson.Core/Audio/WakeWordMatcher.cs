@@ -49,9 +49,12 @@ public static class WakeWordMatcher
         "email", "video", "channel", "google", "youtube", "safari", "chrome", "brave", "finder"
     };
 
-    private static readonly HashSet<string> ObjectDeterminers = new(StringComparer.Ordinal)
+    private static readonly HashSet<string> NonAddressPrecedingWords = new(StringComparer.Ordinal)
     {
-        "the", "a", "an", "my", "our", "this", "that", "about", "of", "for", "from"
+        "the", "a", "an", "my", "our", "this", "that", "about", "of", "for", "from",
+        "is", "am", "im", "i'm", "it's", "that's", "name's", "was", "be",
+        "to", "with", "by", "as", "like", "called", "named", "signed",
+        "say", "saying", "said", "type", "write"
     };
 
     private static readonly string[] ThirdPersonCues =
@@ -542,30 +545,36 @@ public static class WakeWordMatcher
         var ordered = FindWakeMatchRanges(text, wakeWord);
         if (ordered.Count == 0) return null;
 
-        bool IsPrecededDirectlyByDeterminer(int start)
+        bool IsPrecededDirectlyByNonAddress(int start)
         {
             if (start <= 0) return false;
             if (!char.IsWhiteSpace(text[start - 1])) return false;
             int pos = start - 1;
             while (pos >= 0 && char.IsWhiteSpace(text[pos])) pos--;
             int wordEnd = pos + 1;
-            while (pos >= 0 && char.IsLetter(text[pos])) pos--;
+            while (pos >= 0 && (char.IsLetter(text[pos]) || text[pos] is '\'' or '\u2019')) pos--;
             int wordStart = pos + 1;
             if (wordEnd <= wordStart) return false;
-            var prevWord = text.Substring(wordStart, wordEnd - wordStart).ToLowerInvariant();
-            return ObjectDeterminers.Contains(prevWord);
+            var prevWord = text.Substring(wordStart, wordEnd - wordStart).ToLowerInvariant().Replace('\u2019', '\'');
+            return NonAddressPrecedingWords.Contains(prevWord);
         }
 
-        (int Start, int End)? chosen = null;
+        (int Start, int End)? lastNonEmptyDirect = null;
+        (int Start, int End)? lastDirect = null;
         for (int i = ordered.Count - 1; i >= 0; i--)
         {
-            if (!IsPrecededDirectlyByDeterminer(ordered[i].Start))
+            if (!IsPrecededDirectlyByNonAddress(ordered[i].Start))
             {
-                chosen = ordered[i];
-                break;
+                lastDirect ??= ordered[i];
+                if (TrimWhitespaceAndPunctuation(text[ordered[i].End..]).Length > 0)
+                {
+                    lastNonEmptyDirect = ordered[i];
+                    break;
+                }
             }
         }
 
+        var chosen = lastNonEmptyDirect ?? lastDirect;
         if (chosen is null)
         {
             if (requireDirectAddress) return null;

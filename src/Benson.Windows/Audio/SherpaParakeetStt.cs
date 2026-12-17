@@ -56,6 +56,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
 
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
+    private readonly Action<string>? _log;
 
     private OfflineRecognizer? _recognizer;
     private Task<OfflineRecognizer?>? _activeLoadTask;
@@ -63,10 +64,12 @@ public sealed class SherpaParakeetStt : IParakeetStt
     private int _activeTranscriptions;
     private bool _pendingUnload;
     private bool? _downloadedCache;
+    private string? _lastLoggedError;
     private bool _disposed;
 
-    public SherpaParakeetStt()
+    public SherpaParakeetStt(Action<string>? log = null)
     {
+        _log = log;
     }
 
     public bool IsModelDownloaded
@@ -709,14 +712,19 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 return stream.Result.Text ?? string.Empty;
             }, ct).ConfigureAwait(false);
 
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                lock (_stateLock) _lastLoggedError = null;
+            }
             return CloudSttClient.CleanCloudTranscript(raw, wakeWord);
         }
         catch (OperationCanceledException)
         {
             return string.Empty;
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorOnce("Parakeet decode failed (falling back)", ex);
             return string.Empty;
         }
         finally
@@ -812,7 +820,8 @@ public sealed class SherpaParakeetStt : IParakeetStt
 
             var cfg = new OfflineRecognizerConfig();
             cfg.FeatConfig.SampleRate = 16000;
-            cfg.FeatConfig.FeatureDim = 80;
+            // nvidia/parakeet-tdt-0.6b-v3 FastConformer expects 128 log-mel filterbank bins.
+            cfg.FeatConfig.FeatureDim = 128;
             cfg.ModelConfig.Transducer.Encoder = Path.Combine(dir, "encoder.int8.onnx");
             cfg.ModelConfig.Transducer.Decoder = Path.Combine(dir, "decoder.int8.onnx");
             cfg.ModelConfig.Transducer.Joiner = Path.Combine(dir, "joiner.int8.onnx");
@@ -832,6 +841,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 {
                     _recognizer = created;
                     _activeLoadTask = null;
+                    _lastLoggedError = null;
                 }
             }
 
@@ -842,14 +852,31 @@ public sealed class SherpaParakeetStt : IParakeetStt
             }
             return created;
         }
-        catch
+        catch (Exception ex)
         {
+            LogErrorOnce("Parakeet load failed (falling back)", ex);
             try { created?.Dispose(); } catch { }
             lock (_stateLock)
             {
                 if (_loadGeneration == expectedGeneration) _activeLoadTask = null;
             }
             return null;
+        }
+    }
+
+    private void LogErrorOnce(string prefix, Exception ex)
+    {
+        if (_log is null) return;
+        string msg = $"{prefix}: {ex.Message}";
+        bool shouldEmit;
+        lock (_stateLock)
+        {
+            shouldEmit = !string.Equals(_lastLoggedError, msg, StringComparison.Ordinal);
+            if (shouldEmit) _lastLoggedError = msg;
+        }
+        if (shouldEmit)
+        {
+            try { _log(msg); } catch { }
         }
     }
 

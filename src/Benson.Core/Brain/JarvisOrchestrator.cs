@@ -656,6 +656,27 @@ public sealed class JarvisOrchestrator : IDisposable
         _state.AppendLog("New session started.");
     }
 
+    public void ClearSessionOnSleep()
+    {
+        bool hadHistory;
+        lock (_lock)
+        {
+            if (_hasRunningTask) return;
+            hadHistory = _sessionMessages.Count > 0 || _steeringQueue.Count > 0 || _allowedWebHosts.Count > 0 || _sessionWebTainted;
+            _sessionMessages.Clear();
+            _allowedWebHosts.Clear();
+            _steeringQueue.Clear();
+            _sessionWebTainted = false;
+            _backgroundCdpTabId = null;
+        }
+        if (!hadHistory) return;
+        _safety.ClearSessionAllowlist();
+        _journal.Clear();
+        _state.SessionTurnCount = 0;
+        _state.UsageStats = new TokenUsageStats();
+        _state.AppendLog("Session cleared (clean slate).");
+    }
+
     public async Task UndoLastTaskAsync()
     {
         var msg = await _journal.RewindLastTaskAsync(_state, _tools, _input, _ax, _state.EnableShellAndScripts, _state.EnableBrowserCdp ? _state.CdpPort : null).ConfigureAwait(false);

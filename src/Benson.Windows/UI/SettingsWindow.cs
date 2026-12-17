@@ -70,6 +70,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly Action _onRefreshPermissions;
     private readonly Action _onQuit;
     private readonly Action? _onTryDemo;
+    private readonly Action? _onRerunSetup;
 
     // Header
     private readonly WpfShapes.Ellipse _statusDot;
@@ -151,6 +152,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly KeyRowControls _jevKeyRow;
     private readonly WpfControls.TextBlock _jevNoteText;
     private readonly WpfControls.CheckBox _autoEffortToggle;
+    private readonly Wpf.UIElement _openAIFastModeRow;
+    private readonly WpfControls.CheckBox _openAIFastModeToggle;
     private readonly WpfControls.CheckBox _chimesToggle;
     private readonly WpfControls.Grid _bargeInRow;
     private readonly WpfControls.CheckBox _bargeInToggle;
@@ -209,7 +212,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         Action onDownloadSileroVad,
         Action onRefreshPermissions,
         Action onQuit,
-        Action? onTryDemo = null)
+        Action? onTryDemo = null,
+        Action? onRerunSetup = null)
     {
         _appState = appState;
         _secrets = secrets;
@@ -229,6 +233,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         _onRefreshPermissions = onRefreshPermissions;
         _onQuit = onQuit;
         _onTryDemo = onTryDemo;
+        _onRerunSetup = onRerunSetup;
 
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
         _versionString = ver is not null ? $"v{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "v0.5.0";
@@ -296,7 +301,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             out _detectOllamaBtn, out _ollamaModelsWrap, out _ollamaStatusText,
             out _customBaseUrlBox, out _customModelIdBox, out _customKeyAdvRow,
             out _geminiKeyRow, out _geminiNoteText, out _jevKeyRow, out _jevNoteText,
-            out _autoEffortToggle, out _chimesToggle, out _bargeInRow, out _bargeInToggle,
+            out _autoEffortToggle, out _openAIFastModeRow, out _openAIFastModeToggle, out _chimesToggle, out _bargeInRow, out _bargeInToggle,
             out _sileroToggle, out _sileroSubtitleText, out _downloadSileroBtn,
             out _pttTriggerCombo, out _pttModeRow, out _pttModeCombo,
             out _activeWindowCropToggle, out _historyTurnsLabel, out _shellScriptsToggle,
@@ -703,6 +708,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 : "Optional \u00B7 Jev key for visual icon grounding, chatter filter & injection guard";
 
             _autoEffortToggle.IsChecked = _appState.AutoEffortBump;
+            _openAIFastModeRow.Visibility = provider == LLMProviderChoice.OpenAI ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _openAIFastModeToggle.IsChecked = _appState.UseOpenAIFastMode;
             _chimesToggle.IsChecked = _appState.EnableChimes;
             _bargeInRow.Visibility = voice != DarianVoiceChoice.Off ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _bargeInToggle.IsChecked = _appState.EnableTtsBargeIn;
@@ -1483,6 +1490,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out KeyRowControls jevRow,
         out WpfControls.TextBlock jevNote,
         out WpfControls.CheckBox autoEffortToggle,
+        out Wpf.UIElement openAIFastModeRow,
+        out WpfControls.CheckBox openAIFastModeToggle,
         out WpfControls.CheckBox chimesToggle,
         out WpfControls.Grid bargeInRow,
         out WpfControls.CheckBox bargeInToggle,
@@ -1516,14 +1525,15 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     {
         var body = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 8, 0, 0) };
 
-        // Custom endpoint
+        // 1. Model & Speed
+        var modelBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
         var (ucRow, ucCb, _) = MakeToggleRow(
             "Use Local / Custom Endpoint (Vercel, Ollama, LM Studio, OpenRouter)",
             null,
             _appState.ProviderChoice == LLMProviderChoice.Custom,
             on => { if (!_isSyncing) _appState.ProviderChoice = on ? LLMProviderChoice.Custom : LLMProviderChoice.Anthropic; });
         useCustomToggle = ucCb;
-        body.Children.Add(ucRow);
+        modelBody.Children.Add(ucRow);
 
         customPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 7, 0, 0) };
         var presetsWrap = new WpfControls.WrapPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 6) };
@@ -1556,12 +1566,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
         customKeyAdvRow = BuildKeyRow("API Key", SecretAccount.Custom, "Custom");
         customPanel.Children.Add(customKeyAdvRow.Row);
-        body.Children.Add(customPanel);
+        modelBody.Children.Add(customPanel);
 
-        body.Children.Add(WpfHelpers.MakeDivider(8));
+        modelBody.Children.Add(WpfHelpers.MakeDivider(8));
 
         // Optional fast decision keys
-        body.Children.Add(new WpfControls.TextBlock
+        modelBody.Children.Add(new WpfControls.TextBlock
         {
             Text = "Optional Fast Decision Models",
             FontSize = 11,
@@ -1573,30 +1583,38 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         geminiNote = new WpfControls.TextBlock { FontSize = 10, Foreground = WpfHelpers.TextMutedBrush, Margin = new Wpf.Thickness(0, 2, 0, 6), TextWrapping = Wpf.TextWrapping.Wrap };
         jevRow = BuildKeyRow("Jev Turbo", SecretAccount.Jev, "Jev Turbo");
         jevNote = new WpfControls.TextBlock { FontSize = 10, Foreground = WpfHelpers.TextMutedBrush, Margin = new Wpf.Thickness(0, 2, 0, 6), TextWrapping = Wpf.TextWrapping.Wrap };
-        body.Children.Add(geminiRow.Row);
-        body.Children.Add(geminiNote);
-        body.Children.Add(jevRow.Row);
-        body.Children.Add(jevNote);
+        modelBody.Children.Add(geminiRow.Row);
+        modelBody.Children.Add(geminiNote);
+        modelBody.Children.Add(jevRow.Row);
+        modelBody.Children.Add(jevNote);
+
+        modelBody.Children.Add(WpfHelpers.MakeDivider(6));
 
         var (aeRow, aeCb, _) = MakeToggleRow("Auto Effort Bump", "Auto 1-turn effort bump on repetition recovery", _appState.AutoEffortBump, on => { if (!_isSyncing) _appState.AutoEffortBump = on; });
         autoEffortToggle = aeCb;
-        body.Children.Add(aeRow);
+        modelBody.Children.Add(aeRow);
 
-        body.Children.Add(WpfHelpers.MakeDivider(8));
+        var (fmRow, fmCb, _) = MakeToggleRow("OpenAI Fast Mode", "Uses service_tier: fast on OpenAI (~2x token cost)", _appState.UseOpenAIFastMode, on => { if (!_isSyncing) _appState.UseOpenAIFastMode = on; });
+        openAIFastModeRow = fmRow;
+        openAIFastModeToggle = fmCb;
+        fmRow.Margin = new Wpf.Thickness(0, 6, 0, 0);
+        modelBody.Children.Add(fmRow);
+        body.Children.Add(MakeAdvSubGroup("Model & Speed", modelBody));
 
-        // Audio, VAD & Push-to-Talk
+        // 2. Voice & Audio
+        var voiceBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
         var (chRow, chCb, _) = MakeToggleRow("Chimes", "Subtle audio cues on wake, confirm, done & stop", _appState.EnableChimes, on => { if (!_isSyncing) _appState.EnableChimes = on; });
         chimesToggle = chCb;
         chRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(chRow);
+        voiceBody.Children.Add(chRow);
 
         var (biRow, biCb, _) = MakeToggleRow("TTS Barge-In", "Interrupt Benson voice reply mid-sentence", _appState.EnableTtsBargeIn, on => { if (!_isSyncing) _appState.EnableTtsBargeIn = on; });
         bargeInRow = biRow;
         bargeInToggle = biCb;
         biRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(biRow);
+        voiceBody.Children.Add(biRow);
 
-        var sileroOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        var sileroOuter = new WpfControls.Grid();
         sileroOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         sileroOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
         var (silRow, silCb, silSub) = MakeToggleRow("Smart Speech Detection (Recommended)", "Filters out room noise & clicks before listening", _appState.UseSileroVad, on => { if (!_isSyncing) _appState.UseSileroVad = on; });
@@ -1608,26 +1626,53 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         WpfControls.Grid.SetColumn(downloadSileroBtn, 1);
         sileroOuter.Children.Add(silRow);
         sileroOuter.Children.Add(downloadSileroBtn);
-        body.Children.Add(sileroOuter);
+        voiceBody.Children.Add(sileroOuter);
+
+        voiceBody.Children.Add(WpfHelpers.MakeDivider(6));
 
         var (pttRow, pttCb) = MakeLabeledCombo("Push-to-Talk", Enum.GetValues<PushToTalkTrigger>().Select(t => ((object)t, t.DisplayName())), v => { if (!_isSyncing) _appState.PushToTalkTrigger = (PushToTalkTrigger)v; });
         pttTriggerCombo = pttCb;
         pttRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(pttRow);
+        voiceBody.Children.Add(pttRow);
 
         var (ptmRow, ptmCb) = MakeLabeledCombo("PTT Mode", Enum.GetValues<PushToTalkMode>().Select(m => ((object)m, m.DisplayName())), v => { if (!_isSyncing) _appState.PushToTalkMode = (PushToTalkMode)v; });
         pttModeRow = ptmRow;
         pttModeCombo = ptmCb;
         ptmRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(ptmRow);
+        voiceBody.Children.Add(ptmRow);
 
-        body.Children.Add(WpfHelpers.MakeDivider(8));
+        // System Audio Ear
+        var (saRow, saCb, _) = MakeToggleRow("System Audio Ear (RAM-only)", "Rolling loopback buffer (purged on sleep; transcribed only when asked)", _appState.EnableSystemAudioEar, on => { if (!_isSyncing) _appState.EnableSystemAudioEar = on; });
+        sysAudioToggle = saCb;
+        voiceBody.Children.Add(saRow);
 
-        // Vision & hands
+        sysAudioBufRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 5, 0, 0) };
+        sysAudioBufRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(56) });
+        sysAudioBufRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        sysAudioBufRow.Children.Add(new WpfControls.TextBlock { Text = "Buffer", FontSize = 11, Foreground = WpfHelpers.TextSecondaryBrush, VerticalAlignment = Wpf.VerticalAlignment.Center });
+        var bufWrap = MakeSegmentedContainer();
+        var bufGrid = (WpfControls.Grid)bufWrap.Child;
+        int[] bufOptions = [30, 60, 90, 120, 180];
+        for (int i = 0; i < bufOptions.Length; i++)
+        {
+            bufGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+            int secs = bufOptions[i];
+            var btn = MakeSegmentButton($"{secs}s", () => _appState.SystemAudioBufferSeconds = secs, fontSize: 10.5);
+            WpfControls.Grid.SetColumn(btn, i);
+            bufGrid.Children.Add(btn);
+            _bufferButtons[secs] = btn;
+        }
+        WpfControls.Grid.SetColumn(bufWrap, 1);
+        sysAudioBufRow.Children.Add(bufWrap);
+        voiceBody.Children.Add(sysAudioBufRow);
+        body.Children.Add(MakeAdvSubGroup("Voice & Audio", voiceBody));
+
+        // 3. Automation & Privacy
+        var autoBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
         var (crRow, crCb, _) = MakeToggleRow("Prefer Active Window Crop", "Faster & ~40% cheaper vision tokens (off = full display)", _appState.PreferActiveWindowCrop, on => { if (!_isSyncing) _appState.PreferActiveWindowCrop = on; });
         cropToggle = crCb;
         crRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(crRow);
+        autoBody.Children.Add(crRow);
 
         // Screenshot history turns stepper
         var histRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
@@ -1644,12 +1689,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         WpfControls.Grid.SetColumn(stepBtns, 1);
         histRow.Children.Add(historyTurnsLabel);
         histRow.Children.Add(stepBtns);
-        body.Children.Add(histRow);
+        autoBody.Children.Add(histRow);
 
         var (shRow, shCb, _) = MakeToggleRow("Instant App & Tab Shortcuts (Shell/Scripts)", "Allow sandboxed PowerShell & browser tab reuse helpers", _appState.EnableShellAndScripts, on => { if (!_isSyncing) _appState.EnableShellAndScripts = on; });
         shellToggle = shCb;
         shRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(shRow);
+        autoBody.Children.Add(shRow);
 
         // Browser CDP + port
         var cdpOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
@@ -1668,18 +1713,20 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         WpfControls.Grid.SetColumn(portCont, 1);
         cdpOuter.Children.Add(cdpRow);
         cdpOuter.Children.Add(portCont);
-        body.Children.Add(cdpOuter);
+        autoBody.Children.Add(cdpOuter);
 
         var (cfRow, cfCb, _) = MakeToggleRow("Confirm Before Risky Actions", "Require explicit approval for destructive or outbound actions", _appState.RequireVoiceConfirmation, on => { if (!_isSyncing) _appState.RequireVoiceConfirmation = on; });
         confirmToggle = cfCb;
         cfRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(cfRow);
+        autoBody.Children.Add(cfRow);
 
         var (stRow, stCb, _) = MakeToggleRow("Stealth on Screen Share", "Hide orb, status pill & HUD overlays during screen shares", _appState.StealthOnScreenShare, on => { if (!_isSyncing) _appState.StealthOnScreenShare = on; });
         stealthToggle = stCb;
-        stRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(stRow);
+        autoBody.Children.Add(stRow);
+        body.Children.Add(MakeAdvSubGroup("Automation & Privacy", autoBody));
 
+        // 4. System & Data
+        var sysBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
         var (llRow, llCb, llSub) = MakeToggleRow("Launch at Login", "Start Benson automatically when you sign in to Windows", ReadLaunchAtLogin(), on =>
         {
             if (_isSyncing) return;
@@ -1688,45 +1735,18 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         launchAtLoginToggle = llCb;
         launchAtLoginSubtitle = llSub!;
         llRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(llRow);
+        sysBody.Children.Add(llRow);
 
         var (cbHkRow, cbHk) = MakeLabeledCombo("Command Bar", Enum.GetValues<CommandBarHotkey>().Select(h => ((object)h, h.DisplayName())), v => { if (!_isSyncing) _appState.CommandBarHotkey = (CommandBarHotkey)v; });
         cmdBarHkCombo = cbHk;
         cbHkRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(cbHkRow);
+        sysBody.Children.Add(cbHkRow);
 
         var (abHkRow, abHk) = MakeLabeledCombo("Abort Hotkey", Enum.GetValues<AbortHotkey>().Select(h => ((object)h, h.DisplayName())), v => { if (!_isSyncing) _appState.AbortHotkey = (AbortHotkey)v; });
         abortHkCombo = abHk;
-        abHkRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        body.Children.Add(abHkRow);
+        sysBody.Children.Add(abHkRow);
 
-        // System Audio Ear
-        var (saRow, saCb, _) = MakeToggleRow("System Audio Ear (RAM-only)", "Rolling loopback buffer (purged on sleep; transcribed only when asked)", _appState.EnableSystemAudioEar, on => { if (!_isSyncing) _appState.EnableSystemAudioEar = on; });
-        sysAudioToggle = saCb;
-        saRow.Margin = new Wpf.Thickness(0, 0, 0, 5);
-        body.Children.Add(saRow);
-
-        sysAudioBufRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
-        sysAudioBufRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(56) });
-        sysAudioBufRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-        sysAudioBufRow.Children.Add(new WpfControls.TextBlock { Text = "Buffer", FontSize = 11, Foreground = WpfHelpers.TextSecondaryBrush, VerticalAlignment = Wpf.VerticalAlignment.Center });
-        var bufWrap = MakeSegmentedContainer();
-        var bufGrid = (WpfControls.Grid)bufWrap.Child;
-        int[] bufOptions = [30, 60, 90, 120, 180];
-        for (int i = 0; i < bufOptions.Length; i++)
-        {
-            bufGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-            int secs = bufOptions[i];
-            var btn = MakeSegmentButton($"{secs}s", () => _appState.SystemAudioBufferSeconds = secs, fontSize: 10.5);
-            WpfControls.Grid.SetColumn(btn, i);
-            bufGrid.Children.Add(btn);
-            _bufferButtons[secs] = btn;
-        }
-        WpfControls.Grid.SetColumn(bufWrap, 1);
-        sysAudioBufRow.Children.Add(bufWrap);
-        body.Children.Add(sysAudioBufRow);
-
-        body.Children.Add(WpfHelpers.MakeDivider(8));
+        sysBody.Children.Add(WpfHelpers.MakeDivider(8));
 
         // Personal memory
         var memRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 8) };
@@ -1752,10 +1772,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         memRow.Children.Add(memTextStack);
         memRow.Children.Add(openMemBtn);
         memRow.Children.Add(clearMemBtn);
-        body.Children.Add(memRow);
+        sysBody.Children.Add(memRow);
 
         // MCP Server
-        var mcpRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 8) };
+        var mcpRow = new WpfControls.Grid();
         mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
         var mcpTextStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
@@ -1779,13 +1799,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         WpfControls.Grid.SetColumn(copyMcpBtn, 1);
         mcpRow.Children.Add(mcpTextStack);
         mcpRow.Children.Add(copyMcpBtn);
-        body.Children.Add(mcpRow);
-
-        body.Children.Add(WpfHelpers.MakeDivider(6));
+        sysBody.Children.Add(mcpRow);
+        body.Children.Add(MakeAdvSubGroup("System & Data", sysBody));
 
         // Footer
         var footRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 2, 0, 6) };
         footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
         footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
         footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
         footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
@@ -1799,16 +1819,24 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _appState.ClearLog();
         }, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10);
         clearLogBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+        WpfControls.Button? setupBtn = null;
+        if (_onRerunSetup is not null)
+        {
+            setupBtn = WpfHelpers.MakeModernButton("Setup", _onRerunSetup, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10, toolTip: "Re-run the setup & voice pack window");
+            setupBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+            WpfControls.Grid.SetColumn(setupBtn, 3);
+        }
         var refreshBtn = WpfHelpers.MakeModernButton("Refresh", _onRefreshPermissions, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10);
         refreshBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
 
         WpfControls.Grid.SetColumn(footerInfo, 0);
         WpfControls.Grid.SetColumn(reset30dBtn, 1);
         WpfControls.Grid.SetColumn(clearLogBtn, 2);
-        WpfControls.Grid.SetColumn(refreshBtn, 3);
+        WpfControls.Grid.SetColumn(refreshBtn, 4);
         footRow.Children.Add(footerInfo);
         footRow.Children.Add(reset30dBtn);
         footRow.Children.Add(clearLogBtn);
+        if (setupBtn is not null) footRow.Children.Add(setupBtn);
         footRow.Children.Add(refreshBtn);
         body.Children.Add(footRow);
 
@@ -2456,9 +2484,24 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             Template = expTemplate,
             IsExpanded = false
         };
-        exp.Expanded += (_, _) => chevron.Text = "\u25BE";
-        exp.Collapsed += (_, _) => chevron.Text = "\u25B8";
+        exp.Expanded += (_, _) => chevron.Text = exp.IsExpanded ? "\u25BE" : "\u25B8";
+        exp.Collapsed += (_, _) => chevron.Text = exp.IsExpanded ? "\u25BE" : "\u25B8";
         return exp;
+    }
+
+    private static WpfControls.Border MakeAdvSubGroup(string title, WpfControls.StackPanel content)
+    {
+        content.Margin = new Wpf.Thickness(0, 7, 0, 1);
+        var exp = MakeDarkExpander(title, content);
+        var border = WpfHelpers.MakeRoundedBorder(
+            child: exp,
+            cornerRadius: 9,
+            background: WpfHelpers.HexBrush("#0AFFFFFF"),
+            borderBrush: WpfHelpers.HexBrush("#12FFFFFF"),
+            borderThickness: 0.75,
+            padding: new Wpf.Thickness(9, 6, 9, 6));
+        border.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        return border;
     }
 
     private void FlashLater(int ms, Action action)

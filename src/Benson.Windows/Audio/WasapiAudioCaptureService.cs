@@ -19,6 +19,9 @@ internal sealed class LinearPcm16kResampler
     private bool _hasPrev;
     private float _prevSample;
     private double _fracPos;
+    private int _lpSampleRate;
+    private double _lpB0, _lpB1, _lpB2, _lpA1, _lpA2;
+    private double _lpZ1, _lpZ2;
 
     public void Reset()
     {
@@ -29,6 +32,8 @@ internal sealed class LinearPcm16kResampler
         _hasPrev = false;
         _prevSample = 0f;
         _fracPos = 0.0;
+        _lpZ1 = 0.0;
+        _lpZ2 = 0.0;
     }
 
     public (float[] Float16k, short[] Pcm16k) Process(byte[] buffer, int bytesRecorded, WaveFormat format)
@@ -115,6 +120,11 @@ internal sealed class LinearPcm16kResampler
             return (fOut, sOut);
         }
 
+        if (format.SampleRate > TargetSampleRate)
+        {
+            ApplyAntiAliasLowPass(frameCount, format.SampleRate);
+        }
+
         double step = (double)format.SampleRate / TargetSampleRate;
         double pos = _fracPos;
         int estimated = (int)Math.Floor((frameCount - pos) / step) + 2;
@@ -155,6 +165,39 @@ internal sealed class LinearPcm16kResampler
         return (floats[..written], shorts[..written]);
     }
 
+    private void ApplyAntiAliasLowPass(int count, int sampleRate)
+    {
+        if (sampleRate != _lpSampleRate)
+        {
+            double fc = Math.Min(7_000.0, sampleRate * 0.45);
+            double w0 = 2.0 * Math.PI * fc / sampleRate;
+            double cosW0 = Math.Cos(w0);
+            double alpha = Math.Sin(w0) / Math.Sqrt(2.0);
+            double invA0 = 1.0 / (1.0 + alpha);
+            _lpB0 = (1.0 - cosW0) * 0.5 * invA0;
+            _lpB1 = (1.0 - cosW0) * invA0;
+            _lpB2 = _lpB0;
+            _lpA1 = -2.0 * cosW0 * invA0;
+            _lpA2 = (1.0 - alpha) * invA0;
+            _lpZ1 = 0.0;
+            _lpZ2 = 0.0;
+            _lpSampleRate = sampleRate;
+        }
+
+        double b0 = _lpB0, b1 = _lpB1, b2 = _lpB2, a1 = _lpA1, a2 = _lpA2;
+        double z1 = _lpZ1, z2 = _lpZ2;
+        for (int i = 0; i < count; i++)
+        {
+            double x = _monoScratch[i];
+            double y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            _monoScratch[i] = (float)y;
+        }
+        _lpZ1 = Math.Abs(z1) < 1e-20 ? 0.0 : z1;
+        _lpZ2 = Math.Abs(z2) < 1e-20 ? 0.0 : z2;
+    }
+
     private static bool IsFloatFormat(WaveFormat format)
     {
         if (format.Encoding == WaveFormatEncoding.IeeeFloat) return true;
@@ -184,6 +227,7 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
 
     private readonly object _lock = new();
     private readonly LinearPcm16kResampler _resampler = new();
+    private readonly Action<string>? _log;
 
     private IWaveIn? _capture;
     private CancellationTokenSource? _reconnectCts;
@@ -192,12 +236,14 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
     private bool _voiceProcessingRequested;
     private int _reconnectAttempt;
     private long _startedAtTick;
+    private string? _lastLoggedFormat;
     private bool _disposed;
 
     public event Action<float[], short[]>? AudioFrameCaptured16k;
 
-    public WasapiAudioCaptureService()
+    public WasapiAudioCaptureService(Action<string>? log = null)
     {
+        _log = log;
     }
 
     public bool IsRunning
@@ -286,6 +332,19 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
                 _isRunning = true;
             }
             created.StartRecording();
+            if (_log is not null)
+            {
+                string backend = created is WasapiCapture ? "WASAPI" : "WaveIn";
+                var fmt = created.WaveFormat;
+                string fmtKey = $"{backend} {fmt.SampleRate}Hz {fmt.Channels}ch {fmt.BitsPerSample}-bit";
+                bool emit;
+                lock (_lock)
+                {
+                    emit = !string.Equals(_lastLoggedFormat, fmtKey, StringComparison.Ordinal);
+                    if (emit) _lastLoggedFormat = fmtKey;
+                }
+                if (emit) _log($"Mic capture: {fmtKey}");
+            }
         }
         catch
         {
@@ -368,6 +427,11 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
                 _isRunning = false;
                 shouldReconnect = _shouldBeRunning && !_disposed;
             }
+        }
+
+        if (e.Exception is not null)
+        {
+            _log?.Invoke($"Mic capture stopped: {e.Exception.Message}");
         }
 
         DetachAndDispose(ended);

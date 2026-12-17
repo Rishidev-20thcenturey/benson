@@ -28,7 +28,7 @@ public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
     private const long MaxModelBytes = 20_971_520L; // 20 MiB
     private const int MaxRedirects = 5;
     private const int ChunkSize = 512;
-    private const int MaxAccumulatorSamples = 2048;
+    private const int MaxAccumulatorSamples = 4096;
 
     private static readonly HashSet<string> AllowedDownloadHosts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -41,6 +41,7 @@ public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
     private readonly List<float> _accumulator = new(1024);
+    private readonly Action<string>? _log;
 
     private bool _enabled = true;
     private bool _isReady;
@@ -56,8 +57,9 @@ public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
     private CancellationTokenSource? _workerCts;
     private Task? _workerTask;
 
-    public SherpaSileroVad()
+    public SherpaSileroVad(Action<string>? log = null)
     {
+        _log = log;
     }
 
     public bool IsModelCachedOnDisk
@@ -424,8 +426,9 @@ public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
 
                 created = new VoiceActivityDetector(cfg, 30.0f);
             }
-            catch
+            catch (Exception ex)
             {
+                _log?.Invoke($"Silero VAD load failed (using RMS fallback): {ex.Message}");
                 created?.Dispose();
                 return false;
             }
@@ -501,7 +504,9 @@ public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
 
                 try
                 {
-                    vad.AcceptWaveform(SttAudioHelpers.NormalizeChunkForVad(chunk));
+                    // Pass raw high-pass-filtered 16 kHz samples so Silero sees natural amplitude
+                    // rather than per-chunk gain that amplifies quiet room hiss up to 6x.
+                    vad.AcceptWaveform(chunk);
                     bool detected = vad.IsSpeechDetected();
                     while (!vad.IsEmpty())
                     {
