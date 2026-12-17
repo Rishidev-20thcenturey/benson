@@ -20,10 +20,9 @@ namespace Benson.Windows.Audio;
 /// </summary>
 public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
 {
-    // Flip to true after pinning ExpectedModelSha256 with the real lowercase hex SHA-256 of ModelDownloadUrl.
-    // Whenever ExpectedModelSha256 is non-empty, downloads always fail closed on mismatch regardless of this flag.
-    private const bool RequireVerifiedSha256 = false;
-    public const string ExpectedModelSha256 = "";
+    // Pinned lowercase hex SHA-256 of ModelDownloadUrl (k2-fsa/sherpa-onnx asr-models/silero_vad.onnx).
+    private const bool RequireVerifiedSha256 = true;
+    public const string ExpectedModelSha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6";
 
     private const string ModelDownloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx";
     private const long MaxModelBytes = 20_971_520L; // 20 MiB

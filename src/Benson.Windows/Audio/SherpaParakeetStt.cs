@@ -21,10 +21,9 @@ namespace Benson.Windows.Audio;
 /// </summary>
 public sealed class SherpaParakeetStt : IParakeetStt
 {
-    // Flip to true after pinning ExpectedArchiveSha256 with the real lowercase hex SHA-256 of ArchiveUrl.
-    // Whenever ExpectedArchiveSha256 is non-empty, downloads always fail closed on mismatch regardless of this flag.
-    private const bool RequireVerifiedSha256 = false;
-    public const string ExpectedArchiveSha256 = "";
+    // Pinned lowercase hex SHA-256 of ArchiveUrl (k2-fsa/sherpa-onnx asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2).
+    private const bool RequireVerifiedSha256 = true;
+    public const string ExpectedArchiveSha256 = "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1";
 
     private const string ArchiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
     private const string ExpectedArchiveDir = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
