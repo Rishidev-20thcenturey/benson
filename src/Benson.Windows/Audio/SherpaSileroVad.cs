@@ -18,8 +18,11 @@ namespace Benson.Windows.Audio;
 ///   so the real-time audio capture callback never blocks.
 /// - Publishes timestamps in monotonic seconds (<c>Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency</c>).
 /// </summary>
-public sealed class SherpaSileroVad : ISileroVad
+public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
 {
+    // Flip to true after pinning ExpectedModelSha256 with the real lowercase hex SHA-256 of ModelDownloadUrl.
+    // Whenever ExpectedModelSha256 is non-empty, downloads always fail closed on mismatch regardless of this flag.
+    private const bool RequireVerifiedSha256 = false;
     public const string ExpectedModelSha256 = "";
 
     private const string ModelDownloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx";
@@ -226,12 +229,27 @@ public sealed class SherpaSileroVad : ISileroVad
                         return false;
                     }
 
-                    if (!string.IsNullOrWhiteSpace(ExpectedModelSha256) &&
-                        !string.Equals(computedSha256, ExpectedModelSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                    string expectedSha256 = ExpectedModelSha256.Trim();
+                    if (expectedSha256.Length > 0)
                     {
-                        status?.Report($"Silero VAD SHA-256 mismatch (got {computedSha256}).");
+                        if (!string.Equals(computedSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            status?.Report($"Silero VAD SHA-256 mismatch (got {computedSha256}).");
+                            return false;
+                        }
+                    }
+#pragma warning disable CS0162
+                    else if (RequireVerifiedSha256)
+                    {
+                        status?.Report($"Silero VAD SHA-256 is not pinned (got {computedSha256}); refusing unverified download.");
                         return false;
                     }
+                    else
+                    {
+                        Trace.TraceWarning($"SherpaSileroVad: ExpectedModelSha256 is empty; skipping SHA-256 verification for downloaded model (SHA-256: {computedSha256}).");
+                        status?.Report($"Warning: Silero VAD SHA-256 verification skipped (unpinned; got {computedSha256}).");
+                    }
+#pragma warning restore CS0162
 
                     File.Move(tempPath, targetPath, overwrite: true);
                     status?.Report("Loading Silero VAD...");
@@ -252,10 +270,9 @@ public sealed class SherpaSileroVad : ISileroVad
                 }
             }
 
-            if (Volatile.Read(ref _disposed)) return false;
-
             lock (_lock)
             {
+                if (_disposed) return false;
                 _enabled = true;
             }
             bool loaded = await LoadFromDiskAsync(ct).ConfigureAwait(false);
@@ -369,11 +386,21 @@ public sealed class SherpaSileroVad : ISileroVad
 
     private async Task<bool> LoadFromDiskAsync(CancellationToken ct)
     {
-        await _lifecycleGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_disposed || !_enabled) return false;
-            if (_vad is not null && _isReady) return true;
+            await _lifecycleGate.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        try
+        {
+            lock (_lock)
+            {
+                if (_disposed || !_enabled) return false;
+                if (_vad is not null && _isReady) return true;
+            }
 
             string modelPath = BensonPaths.SileroVadModelPath;
             if (!File.Exists(modelPath)) return false;
@@ -406,7 +433,12 @@ public sealed class SherpaSileroVad : ISileroVad
 
             await StopWorkerUnlockedAsync().ConfigureAwait(false);
 
-            if (_disposed || !_enabled || ct.IsCancellationRequested)
+            bool shouldAbort;
+            lock (_lock)
+            {
+                shouldAbort = _disposed || !_enabled || ct.IsCancellationRequested;
+            }
+            if (shouldAbort)
             {
                 created.Dispose();
                 return false;
@@ -419,26 +451,39 @@ public sealed class SherpaSileroVad : ISileroVad
                 SingleWriter = false
             });
             var cts = new CancellationTokenSource();
-            var worker = Task.Run(() => ConsumeLoopAsync(created, channel.Reader, cts.Token), cts.Token);
+            var workerToken = cts.Token;
 
             lock (_lock)
             {
-                _vad = created;
-                _channel = channel;
-                _workerCts = cts;
-                _workerTask = worker;
-                _accumulator.Clear();
-                _isVoiceActive = false;
-                _probability = 0f;
-                _updatedAtSeconds = NowSeconds();
-                _isReady = true;
+                if (_disposed || !_enabled || ct.IsCancellationRequested)
+                {
+                    shouldAbort = true;
+                }
+                else
+                {
+                    _vad = created;
+                    _channel = channel;
+                    _workerCts = cts;
+                    _workerTask = Task.Run(() => ConsumeLoopAsync(created, channel.Reader, workerToken), CancellationToken.None);
+                    _accumulator.Clear();
+                    _isVoiceActive = false;
+                    _probability = 0f;
+                    _updatedAtSeconds = NowSeconds();
+                    _isReady = true;
+                }
+            }
+            if (shouldAbort)
+            {
+                try { cts.Dispose(); } catch { }
+                try { created.Dispose(); } catch { }
+                return false;
             }
 
             return true;
         }
         finally
         {
-            _lifecycleGate.Release();
+            try { _lifecycleGate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -488,14 +533,21 @@ public sealed class SherpaSileroVad : ISileroVad
 
     private async Task UnloadWorkerAsync()
     {
-        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
         try
         {
             await StopWorkerUnlockedAsync().ConfigureAwait(false);
         }
         finally
         {
-            _lifecycleGate.Release();
+            try { _lifecycleGate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -537,26 +589,74 @@ public sealed class SherpaSileroVad : ISileroVad
 
     private static double NowSeconds() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
-    public void Dispose()
+    private bool TryMarkDisposed(out Channel<float[]>? channelToComplete, out CancellationTokenSource? ctsToCancel)
     {
         lock (_lock)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                channelToComplete = null;
+                ctsToCancel = null;
+                return false;
+            }
             _disposed = true;
             _enabled = false;
             _isReady = false;
             _isVoiceActive = false;
+            _probability = 0f;
             _accumulator.Clear();
+            channelToComplete = _channel;
+            ctsToCancel = _workerCts;
+            return true;
         }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (!TryMarkDisposed(out var channel, out var cts)) return;
+        channel?.Writer.TryComplete();
+        try { cts?.Cancel(); } catch { }
 
         try
         {
-            UnloadWorkerAsync().GetAwaiter().GetResult();
+            await UnloadWorkerAsync().ConfigureAwait(false);
         }
         catch
         {
         }
-        _lifecycleGate.Dispose();
-        _downloadGate.Dispose();
+        DisposeGatesSafe();
+    }
+
+    public void Dispose()
+    {
+        if (!TryMarkDisposed(out var channel, out var cts)) return;
+        channel?.Writer.TryComplete();
+        try { cts?.Cancel(); } catch { }
+
+        if (SynchronizationContext.Current is not null)
+        {
+            // Avoid sync-over-async deadlock when Dispose is called on a UI thread; prefer DisposeAsync().
+            _ = Task.Run(async () =>
+            {
+                try { await UnloadWorkerAsync().ConfigureAwait(false); } catch { }
+                DisposeGatesSafe();
+            });
+            return;
+        }
+
+        try
+        {
+            Task.Run(UnloadWorkerAsync).Wait(TimeSpan.FromSeconds(3));
+        }
+        catch
+        {
+        }
+        DisposeGatesSafe();
+    }
+
+    private void DisposeGatesSafe()
+    {
+        try { _lifecycleGate.Dispose(); } catch { }
+        try { _downloadGate.Dispose(); } catch { }
     }
 }

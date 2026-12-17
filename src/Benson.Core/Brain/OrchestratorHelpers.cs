@@ -679,70 +679,63 @@ public static class OrchestratorHelpers
         return string.Join("\n\n", parts);
     }
 
-    public static string NarratingStatusLabel(ActionStep action)
+    /// <summary>
+    /// Fixed, transcription-free set of 1-word action labels permitted in the floating status pill during <see cref="JarvisPhase.Acting"/>.
+    /// </summary>
+    public static readonly HashSet<string> AllowedActingStatusLabels = new(StringComparer.Ordinal)
     {
-        static string? CleanShort(string? raw, int limit = 18)
-        {
-            var t = (raw ?? string.Empty).Trim();
-            if (t.Length == 0) return null;
-            return t.Length <= limit ? t : t[..(limit - 1)] + "\u2026";
-        }
+        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted"
+    };
 
-        return action.Op switch
+    /// <summary>
+    /// Resolves the floating status pill title to a strict fixed-word vocabulary so spoken user transcripts
+    /// or arbitrary target strings never flash inside the pill.
+    /// </summary>
+    public static string ResolveStatusTitle(
+        JarvisPhase phase,
+        string? liveStatusText,
+        bool isScreenRecording,
+        int? recordingCountdown,
+        bool isGuideActive,
+        string? guideProgressLabel = null)
+    {
+        if (recordingCountdown is > 0)
+            return $"Recording in {recordingCountdown.Value}\u2026";
+        if (isScreenRecording && phase == JarvisPhase.Sleeping)
+            return "Recording";
+        return phase switch
         {
-            "open_app" => CleanShort(action.Target) is { } t ? $"Opening {t}" : "Opening app",
-            "open_url" => FormatOpenUrlLabel(action.Url ?? action.Target),
-            "click" or "double_click" or "right_click" => CleanShort(action.Label ?? action.Target) is { } l
-                ? $"Clicking {l}"
-                : (action.Op == "double_click" ? "Double-clicking" : "Clicking target"),
-            "ax_press" or "ocr_click" => CleanShort(action.Target ?? action.Label) is { } b ? $"Clicking {b}" : "Clicking button",
-            "ax_menu" => CleanShort(action.Target ?? action.Label) is { } m ? $"Menu: {m}" : "Choosing menu",
-            "type_text" or "ax_set_value" => "Typing text",
-            "replace_selection" => "Replacing text",
-            "scroll" => "Scrolling page",
-            "drag" => "Dragging item",
-            "hover" => "Hovering target",
-            "zoom" => "Zooming in",
-            "web_search" => "Searching web",
-            "fetch_url" => "Reading page",
-            "hotkey" => action.Keys is { Count: > 0 } ks ? $"Pressing {string.Join("+", ks)}" : "Pressing shortcut",
-            "key" => CleanShort(action.Key, 12) is { } k ? $"Pressing {k}" : "Pressing key",
-            "guide_steps" => "Starting guide",
-            "watch_screen" => "Arming watcher",
-            "cdp_eval" => "Reading browser",
-            "shell" or "applescript" => "Running command",
-            "clipboard_set" => "Copying text",
-            "clear_drawings" => "Clearing screen",
-            "wait_ms" => "Waiting",
+            JarvisPhase.Listening => "Listening",
+            JarvisPhase.Thinking => "Thinking",
+            JarvisPhase.Acting => (liveStatusText ?? string.Empty).Trim() is { Length: > 0 } live && AllowedActingStatusLabels.Contains(live)
+                ? live
+                : "Working",
+            JarvisPhase.Confirming => "Confirm action",
+            JarvisPhase.Error => "Error",
+            JarvisPhase.Sleeping => isGuideActive ? $"Guide {guideProgressLabel}" : "Working",
             _ => "Working"
         };
-
-        static string FormatOpenUrlLabel(string? raw)
-        {
-            if (!string.IsNullOrWhiteSpace(raw))
-            {
-                var norm = raw.Contains("://", StringComparison.Ordinal) ? raw : "https://" + raw;
-                if (Uri.TryCreate(norm, UriKind.Absolute, out var uri) && !string.IsNullOrEmpty(uri.Host))
-                {
-                    var host = uri.Host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? uri.Host[4..] : uri.Host;
-                    if (host.Length > 20) host = host[..19] + "\u2026";
-                    return $"Opening {host}";
-                }
-            }
-            return "Opening page";
-        }
     }
 
-    public static string ThinkingStatusLabel(string command)
+    /// <summary>
+    /// Deterministic 1-word status pill label describing the active action (no user text or target details).
+    /// </summary>
+    public static string NarratingStatusLabel(ActionStep action) => action.Op switch
     {
-        var words = (command ?? string.Empty)
-            .Trim(' ', '\t', '\r', '\n', '.', '!', '?', ',', ';', ':')
-            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (words.Length == 0) return "Thinking";
-        var preview = string.Join(" ", words.Take(4));
-        if (preview.Length > 26) preview = preview[..25] + "\u2026";
-        return char.ToUpperInvariant(preview[0]) + preview[1..];
-    }
+        "open_app" or "open_url" => "Opening",
+        "click" or "double_click" or "right_click" or "ax_press" or "ocr_click" or "ax_menu" => "Clicking",
+        "type_text" or "ax_set_value" or "replace_selection" or "key" or "hotkey" => "Typing",
+        "scroll" => "Scrolling",
+        "web_search" => "Searching",
+        "fetch_url" or "cdp_eval" or "zoom" => "Reading",
+        "wait_ms" => "Waiting",
+        _ => "Working"
+    };
+
+    /// <summary>
+    /// Fixed thinking label (never echoes spoken user transcription into the status pill).
+    /// </summary>
+    public static string ThinkingStatusLabel(string command) => "Thinking";
 
     public static List<HUDDrawing> MapDrawings(IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame)
     {

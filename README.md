@@ -13,7 +13,7 @@
   <img src="docs/hud-states.png" width="560" alt="Benson Listening, Thinking, and Working status pills" />
 </p>
 
-> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`v0.2`) as a standalone Windows-native repository. Bug reports and PRs are welcome.
+> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`v0.3`) as a standalone Windows-native repository. Bug reports and PRs are welcome.
 
 ## Features
 
@@ -26,7 +26,7 @@
   - **Local voice replies:** Supports bundled native `darian-{pico,nano,clear}.exe` helpers (via `scripts/build_darian.ps1`) with automatic fallback to Windows OneCore / SAPI TTS.
 - **Instant local commands ($0):** Open and close apps or websites (reusing exact-host browser tabs via CDP / UI Automation without hijacking subdomains), live voice scrolling (with taskbar/titlebar fallback to the active window), live dictation, push-to-talk smart dictation, YouTube seeking, in-page find, window tiling (left/right/maximize with DWM border compensation), dark mode toggle, media/volume/brightness keys, zero-token local screen watchers, screen recording (`.mp4` via `ffmpeg` if available, `.avi` MJPEG fallback), personal memory (`memory.md`), and multi-step undo (refocusing the original window before undoing typed text).
 - **Native Windows UI:**
-  - Floating top-center non-activating status pill with animated orb, live narration, Guide Mode controls, 4s Undo chip, Background CDP Mini-PiP preview, confirmation popover, and temporary click-dodge.
+  - Floating top-center non-activating status pill with animated orb, fixed 1-word transcription-free status label (matching macOS), Guide Mode controls, 4s Undo chip, Background CDP Mini-PiP preview, confirmation popover, and temporary click-dodge.
   - Per-monitor click-through transparent HUD overlay with hand-drawn, OCR-snapped annotations, interactive step-by-step Guide Mode, Pre-Flight amber spotlight, custom lockstep cursor, and interactive adaptive light/dark streaming reply cards (placed outside annotations, hover to pause, scrollable body, Copy, and dismiss).
   - Pure-black Dynamic Island Command Bar (`Alt + Space`, always hidden from screen shares via `WDA_EXCLUDEFROMCAPTURE`) with mid-task steering mode and 30-entry `↑`/`↓` history.
   - System tray icon + docked dark Settings popover (`444×600`) with **Launch at Login** toggle and keyless offline **Try Demo** preview.
@@ -35,6 +35,7 @@
   - API keys are stored only in **Windows Credential Manager** (`CRED_TYPE_GENERIC` under `com.kenveroworks.benson.byok/*`).
   - OS-layer **SafetyGate** hard-blocks credential/DPAPI/SAM/SSH/AWS/self-tampering commands and UAC dialogs, confirms destructive actions (voice or button, 15s timeout, session allowlist), and includes instant kill-switches (`"STOP"`, `Alt + Esc`, `Esc × 2`, or moving your mouse).
 - **Built-in MCP server (`Benson.exe --mcp`):** Drive Windows safely over JSON-RPC 2.0 stdio (`2024-11-05`, `benson-windows`) from Claude Code, Cursor, or Codex using `benson_*` tools (legacy `jarvis_*` aliases remain accepted).
+- **Reliability & release packaging (`v0.3`):** Decoupled screen recording cancellation token, `CancellationTokenSource` and usage-tracking concurrency hardening, `IAsyncDisposable` Silero VAD shutdown, `SeekExactTens` boundary fix, tightened `.gitignore`, and automated self-contained `win-x64` / `win-arm64` GitHub Release zip builds (with `SHA256SUMS.txt` and MCP stdio smoke test).
 
 ## Keyboard Shortcuts (Windows)
 
@@ -46,7 +47,7 @@
 
 ## Build & Run (Windows 10/11)
 
-Requires [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows 10 (19041+) or Windows 11.
+Requires [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows 10 (19041+) or Windows 11 to build from source. Prebuilt self-contained `win-x64` and `win-arm64` release zips (with `SHA256SUMS.txt`) are also attached on [GitHub Releases](https://github.com/kenveroworks/benson-windows/releases).
 
 ```powershell
 # Run core unit tests (also runs on macOS/Linux)

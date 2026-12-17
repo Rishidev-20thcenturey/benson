@@ -25,3 +25,29 @@ resources/Darian/*.exe
 /Models/
 *.onnx
 *.tar.bz2
+
+# Secrets, certificates, and signing keys
+.env
+.env.*
+*.p12
+*.pfx
+*.cer
+*.key
+*.pem
+*.snk
+
+# Logs, temporary files, and release archives/installers
+*.log
+*.tmp
+*.zip
+*.msi
+*.msix
+
+# Local editor/agent/toolchain state and personal memory
+.claude/
+.cursor/
+.local/
+.dotnet/
+.nuget/
+Library/
+memory.md

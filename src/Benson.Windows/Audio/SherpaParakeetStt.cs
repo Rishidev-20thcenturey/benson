@@ -21,6 +21,9 @@ namespace Benson.Windows.Audio;
 /// </summary>
 public sealed class SherpaParakeetStt : IParakeetStt
 {
+    // Flip to true after pinning ExpectedArchiveSha256 with the real lowercase hex SHA-256 of ArchiveUrl.
+    // Whenever ExpectedArchiveSha256 is non-empty, downloads always fail closed on mismatch regardless of this flag.
+    private const bool RequireVerifiedSha256 = false;
     public const string ExpectedArchiveSha256 = "";
 
     private const string ArchiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
@@ -200,12 +203,27 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 return false;
             }
 
-            if (!string.IsNullOrWhiteSpace(ExpectedArchiveSha256) &&
-                !string.Equals(computedSha256, ExpectedArchiveSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            string expectedSha256 = ExpectedArchiveSha256.Trim();
+            if (expectedSha256.Length > 0)
             {
-                status?.Report($"Parakeet archive SHA-256 mismatch (got {computedSha256}).");
+                if (!string.Equals(computedSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    status?.Report($"Parakeet archive SHA-256 mismatch (got {computedSha256}).");
+                    return false;
+                }
+            }
+#pragma warning disable CS0162
+            else if (RequireVerifiedSha256)
+            {
+                status?.Report($"Parakeet archive SHA-256 is not pinned (got {computedSha256}); refusing unverified download.");
                 return false;
             }
+            else
+            {
+                Trace.TraceWarning($"SherpaParakeetStt: ExpectedArchiveSha256 is empty; skipping SHA-256 verification for downloaded archive (SHA-256: {computedSha256}).");
+                status?.Report($"Warning: Parakeet SHA-256 verification skipped (unpinned; got {computedSha256}).");
+            }
+#pragma warning restore CS0162
 
             status?.Report("Verifying Parakeet archive contents...");
             var listResult = await RunProcessCappedAsync(

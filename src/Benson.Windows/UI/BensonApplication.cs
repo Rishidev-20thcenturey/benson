@@ -753,16 +753,42 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
     public void ToggleCommandBar() => _commandBar.Toggle();
 
-    public void RequestQuit() => RunOnUiThread(Shutdown);
+    public void RequestQuit() => RunOnUiThread(() => _ = ShutdownAsync());
 
     // MARK: - Shutdown & Disposal
+
+    public async Task ShutdownAsync()
+    {
+        if (Interlocked.Exchange(ref _shutdownStarted, 1) != 0) return;
+
+        try { _wakeStt.Stop(); } catch { }
+        if (_silero is IAsyncDisposable asyncSilero)
+        {
+            try
+            {
+                await asyncSilero.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(true);
+            }
+            catch { }
+        }
+
+        if (_dispatcher.CheckAccess() || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            CleanupResources();
+        else
+            try { _dispatcher.Invoke(CleanupResources); } catch { CleanupResources(); }
+
+        ShutdownDispatcher();
+    }
 
     public void Shutdown()
     {
         if (Interlocked.Exchange(ref _shutdownStarted, 1) != 0) return;
 
         CleanupResources();
+        ShutdownDispatcher();
+    }
 
+    private void ShutdownDispatcher()
+    {
         try
         {
             if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
@@ -807,7 +833,14 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _wakeStt.Dispose(); } catch { }
         try { _guide.Dispose(); } catch { }
         try { _watcher.Dispose(); } catch { }
-        try { _silero.Dispose(); } catch { }
+        try
+        {
+            if (_silero is IAsyncDisposable asyncSilero)
+                Task.Run(() => asyncSilero.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(2));
+            else
+                _silero.Dispose();
+        }
+        catch { }
         try { _parakeet.Dispose(); } catch { }
         try { _windowsSpeech.Dispose(); } catch { }
         try { _tts.Dispose(); } catch { }

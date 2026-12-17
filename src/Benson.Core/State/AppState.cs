@@ -145,6 +145,7 @@ public sealed class AppState : INotifyPropertyChanged
     private readonly string _eventsLogPath;
     private readonly object _logLock = new();
     private readonly object _flushIoLock = new();
+    private readonly object _usageLock = new();
     private readonly List<string> _recentLog = [];
     private bool _logFlushPending;
     private CancellationTokenSource? _replyHideCts;
@@ -257,10 +258,36 @@ public sealed class AppState : INotifyPropertyChanged
     public int SessionTurnCount { get => _sessionTurnCount; set => SetField(ref _sessionTurnCount, value); }
 
     private TokenUsageStats _usageStats = new();
-    public TokenUsageStats UsageStats { get => _usageStats; set => SetField(ref _usageStats, value); }
+    public TokenUsageStats UsageStats
+    {
+        get { lock (_usageLock) return _usageStats; }
+        set
+        {
+            bool changed;
+            lock (_usageLock)
+            {
+                changed = !EqualityComparer<TokenUsageStats>.Default.Equals(_usageStats, value);
+                if (changed) _usageStats = value;
+            }
+            if (changed) OnPropertyChanged();
+        }
+    }
 
     private TokenUsageStats _monthlyUsageStats;
-    public TokenUsageStats MonthlyUsageStats { get => _monthlyUsageStats; set => SetField(ref _monthlyUsageStats, value); }
+    public TokenUsageStats MonthlyUsageStats
+    {
+        get { lock (_usageLock) return _monthlyUsageStats; }
+        set
+        {
+            bool changed;
+            lock (_usageLock)
+            {
+                changed = !EqualityComparer<TokenUsageStats>.Default.Equals(_monthlyUsageStats, value);
+                if (changed) _monthlyUsageStats = value;
+            }
+            if (changed) OnPropertyChanged();
+        }
+    }
 
     private int _lastRedactionCount;
     public int LastRedactionCount { get => _lastRedactionCount; set => SetField(ref _lastRedactionCount, value); }
@@ -326,7 +353,13 @@ public sealed class AppState : INotifyPropertyChanged
     }
 
     // Persisted preferences
-    private void Persist() => SettingsStore.Save(_settings, _settingsPath);
+    private void Persist()
+    {
+        lock (_usageLock)
+        {
+            SettingsStore.Save(_settings, _settingsPath);
+        }
+    }
 
     public LLMProviderChoice ProviderChoice { get => _settings.ProviderChoice; set { if (_settings.ProviderChoice != value) { _settings.ProviderChoice = value; Persist(); OnPropertyChanged(); } } }
     public ReasoningEffortLevel ReasoningEffort { get => _settings.ReasoningEffort; set { if (_settings.ReasoningEffort != value) { _settings.ReasoningEffort = value; Persist(); OnPropertyChanged(); } } }
@@ -378,22 +411,31 @@ public sealed class AppState : INotifyPropertyChanged
 
     public void RecordUsage(int inputTokens, int cachedReadTokens, int outputTokens, double estimatedUsd)
     {
-        UsageStats = new TokenUsageStats(
-            UsageStats.TotalInputTokens + inputTokens,
-            UsageStats.TotalCachedReadTokens + cachedReadTokens,
-            UsageStats.TotalOutputTokens + outputTokens,
-            UsageStats.TotalEstimatedUsd + estimatedUsd);
-        _settings.MonthlyUsageBuckets = RollingUsageLedger.Record(
-            _settings.MonthlyUsageBuckets, inputTokens, cachedReadTokens, outputTokens, estimatedUsd);
-        MonthlyUsageStats = RollingUsageLedger.Aggregate(_settings.MonthlyUsageBuckets);
-        Persist();
+        lock (_usageLock)
+        {
+            _usageStats = new TokenUsageStats(
+                _usageStats.TotalInputTokens + inputTokens,
+                _usageStats.TotalCachedReadTokens + cachedReadTokens,
+                _usageStats.TotalOutputTokens + outputTokens,
+                _usageStats.TotalEstimatedUsd + estimatedUsd);
+            _settings.MonthlyUsageBuckets = RollingUsageLedger.Record(
+                _settings.MonthlyUsageBuckets, inputTokens, cachedReadTokens, outputTokens, estimatedUsd);
+            _monthlyUsageStats = RollingUsageLedger.Aggregate(_settings.MonthlyUsageBuckets);
+            Persist();
+        }
+        OnPropertyChanged(nameof(UsageStats));
+        OnPropertyChanged(nameof(MonthlyUsageStats));
     }
 
     public void ResetMonthlyUsage()
     {
-        _settings.MonthlyUsageBuckets = [];
-        MonthlyUsageStats = new TokenUsageStats();
-        Persist();
+        lock (_usageLock)
+        {
+            _settings.MonthlyUsageBuckets = [];
+            _monthlyUsageStats = new TokenUsageStats();
+            Persist();
+        }
+        OnPropertyChanged(nameof(MonthlyUsageStats));
     }
 
     public void UpdateStreamingReply(string text, PointD? anchor = null)

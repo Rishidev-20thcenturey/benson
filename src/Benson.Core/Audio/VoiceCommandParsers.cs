@@ -630,7 +630,7 @@ public static class VoiceCommandParsers
         {
             foreach (var p in patterns)
             {
-                if (work.Contains(p, StringComparison.Ordinal)) return digit;
+                if (padded.Contains(" " + p, StringComparison.Ordinal)) return digit;
             }
         }
         return null;

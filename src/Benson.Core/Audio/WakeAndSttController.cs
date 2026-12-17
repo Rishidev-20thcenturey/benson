@@ -707,16 +707,16 @@ public sealed class WakeAndSttController : IDisposable
 
     public void ResetOpenSessionIdleTimer()
     {
-        CancellationTokenSource cts;
+        CancellationToken token;
         lock (_stateLock)
         {
             if (_disposed) return;
             CancelAndDispose(ref _idleSleepTimerCts);
-            cts = new CancellationTokenSource();
+            var cts = new CancellationTokenSource();
             _idleSleepTimerCts = cts;
+            token = cts.Token;
         }
 
-        var token = cts.Token;
         _ = Task.Run(async () =>
         {
             try
@@ -1824,14 +1824,15 @@ public sealed class WakeAndSttController : IDisposable
                                         _appState.SttMode == STTProviderMode.Parakeet);
             if (wantsParakeetRefine)
             {
-                CancellationTokenSource steerCts;
+                CancellationToken ct;
                 lock (_stateLock)
                 {
+                    if (_disposed) return;
                     CancelAndDispose(ref _steeringRefineCts);
-                    steerCts = new CancellationTokenSource();
+                    var steerCts = new CancellationTokenSource();
                     _steeringRefineCts = steerCts;
+                    ct = steerCts.Token;
                 }
-                var ct = steerCts.Token;
                 _ = Task.Run(async () =>
                 {
                     var refined = await TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, ct).ConfigureAwait(false);
@@ -1860,10 +1861,11 @@ public sealed class WakeAndSttController : IDisposable
         if (usedEarlybird)
         {
             Guid refineId;
-            CancellationTokenSource refineCts;
+            CancellationToken ct;
             bool fireWarmup = false;
             lock (_stateLock)
             {
+                if (_disposed) return;
                 _isCommittingCommand = true;
                 _sessionGeneration++;
                 if (!_hasFiredPerceptionWarmup)
@@ -1874,8 +1876,9 @@ public sealed class WakeAndSttController : IDisposable
                 CancelAndDispose(ref _cloudRefineCts);
                 refineId = Guid.NewGuid();
                 _activeRefineId = refineId;
-                refineCts = new CancellationTokenSource();
+                var refineCts = new CancellationTokenSource();
                 _cloudRefineCts = refineCts;
+                ct = refineCts.Token;
                 _hasActiveCloudRefine = true;
             }
 
@@ -1896,20 +1899,28 @@ public sealed class WakeAndSttController : IDisposable
                                        _parakeet.IsModelDownloaded &&
                                        pcmSnapshot.Length >= MinSpeechClipSamples &&
                                        EarlybirdLocalStt.ShouldRefineWithParakeet(cachedEarlybirdUpdate, cmd, wakeWord, wasWakeCaptured);
-            var ct = refineCts.Token;
 
             _ = Task.Run(async () =>
             {
-                using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var localCt = localCts.Token;
-                Task<(string Text, int LatencyMs, string Label)?>? speculativeCloud = cloudChoice is { } choice
-                    ? TranscribeWithCloudAsync(pcmSnapshot, choice.Mode, choice.ApiKey, wakeWord, wasWakeCaptured, cloudPrompt, localCt)
-                    : null;
-                Task<(string Text, int LatencyMs)?>? speculativeParakeet = cachedWantsParakeet
-                    ? TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, localCt)
-                    : null;
+                CancellationTokenSource? localCts = null;
                 try
                 {
+                    if (ct.IsCancellationRequested) return;
+                    try
+                    {
+                        localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+                    var localCt = localCts.Token;
+                    Task<(string Text, int LatencyMs, string Label)?>? speculativeCloud = cloudChoice is { } choice
+                        ? TranscribeWithCloudAsync(pcmSnapshot, choice.Mode, choice.ApiKey, wakeWord, wasWakeCaptured, cloudPrompt, localCt)
+                        : null;
+                    Task<(string Text, int LatencyMs)?>? speculativeParakeet = cachedWantsParakeet
+                        ? TranscribeWithParakeetAsync(pcmSnapshot, wakeWord, wasWakeCaptured, localCt)
+                        : null;
                     EarlybirdUpdate? flushed = null;
                     try
                     {
@@ -2025,7 +2036,11 @@ public sealed class WakeAndSttController : IDisposable
                 }
                 finally
                 {
-                    try { localCts.Cancel(); } catch { }
+                    if (localCts is not null)
+                    {
+                        try { localCts.Cancel(); } catch { }
+                        try { localCts.Dispose(); } catch { }
+                    }
                     lock (_stateLock)
                     {
                         if (_activeRefineId == refineId)
@@ -2043,10 +2058,11 @@ public sealed class WakeAndSttController : IDisposable
         if (backend is not null && pcmSnapshot.Length >= MinSpeechClipSamples)
         {
             Guid refineId;
-            CancellationTokenSource refineCts;
+            CancellationToken ct;
             bool fireWarmup = false;
             lock (_stateLock)
             {
+                if (_disposed) return;
                 _isCommittingCommand = true;
                 _sessionGeneration++;
                 if (!_hasFiredPerceptionWarmup)
@@ -2057,15 +2073,15 @@ public sealed class WakeAndSttController : IDisposable
                 CancelAndDispose(ref _cloudRefineCts);
                 refineId = Guid.NewGuid();
                 _activeRefineId = refineId;
-                refineCts = new CancellationTokenSource();
+                var refineCts = new CancellationTokenSource();
                 _cloudRefineCts = refineCts;
+                ct = refineCts.Token;
                 _hasActiveCloudRefine = true;
             }
 
             if (fireWarmup) PerceptionWarmupRequested?.Invoke(cmd);
             if (!fromOpenSession) _appState.Phase = JarvisPhase.Thinking;
 
-            var ct = refineCts.Token;
             var chosenBackend = backend.Value;
             string? cloudPrompt = !chosenBackend.IsParakeet
                 ? CurrentSttContext(wakeWord).CloudPrompt

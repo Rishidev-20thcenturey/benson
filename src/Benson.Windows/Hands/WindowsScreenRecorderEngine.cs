@@ -73,11 +73,20 @@ public sealed class WindowsScreenRecorderEngine : IScreenRecorderEngine, IDispos
 
         lock (_lock)
         {
-            if (_disposed || _isRecording || _sessionCts is not null)
+            if (_disposed || _isRecording || _sessionCts is not null || ct.IsCancellationRequested)
             {
                 return null;
             }
-            sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            try
+            {
+                sessionCts = ct.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(ct)
+                    : new CancellationTokenSource();
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
             sessionToken = sessionCts.Token;
             _sessionCts = sessionCts;
             _onCountdownTick = onCountdownTick;
@@ -138,7 +147,7 @@ public sealed class WindowsScreenRecorderEngine : IScreenRecorderEngine, IDispos
             bool aborted = false;
             lock (_lock)
             {
-                if (_disposed || sessionToken.IsCancellationRequested)
+                if (_disposed || !ReferenceEquals(_sessionCts, sessionCts) || sessionToken.IsCancellationRequested)
                 {
                     aborted = true;
                 }
@@ -146,7 +155,6 @@ public sealed class WindowsScreenRecorderEngine : IScreenRecorderEngine, IDispos
                 {
                     _outputPath = path;
                     _isRecording = true;
-                    _recordTask = Task.Run(() => RecordLoop(bounds, encW, encH, ffmpegPath, path, excluded, sessionToken), CancellationToken.None);
                 }
             }
             if (aborted)
@@ -156,6 +164,24 @@ public sealed class WindowsScreenRecorderEngine : IScreenRecorderEngine, IDispos
             }
 
             onRecordingChanged?.Invoke(true);
+
+            lock (_lock)
+            {
+                if (_disposed || !ReferenceEquals(_sessionCts, sessionCts) || sessionToken.IsCancellationRequested)
+                {
+                    aborted = true;
+                }
+                else
+                {
+                    _recordTask = Task.Run(() => RecordLoop(bounds, encW, encH, ffmpegPath, path, excluded, sessionCts, sessionToken), CancellationToken.None);
+                }
+            }
+            if (aborted)
+            {
+                ResetState(notify: true, expectedCts: sessionCts);
+                return null;
+            }
+
             return path;
         }
         catch (OperationCanceledException)
@@ -194,7 +220,10 @@ public sealed class WindowsScreenRecorderEngine : IScreenRecorderEngine, IDispos
             try { await task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); } catch { }
         }
 
-        ResetState(notify: true);
+        if (cts is not null)
+        {
+            ResetState(notify: true, expectedCts: cts);
+        }
         if (!wasRecording || string.IsNullOrEmpty(path)) return null;
         return File.Exists(path) && new FileInfo(path).Length > 0 ? path : null;
     }
@@ -206,6 +235,7 @@ public sealed class WindowsScreenRecorderEngine : IScreenRecorderEngine, IDispos
         string? ffmpegPath,
         string outputPath,
         HashSet<string> excluded,
+        CancellationTokenSource sessionCts,
         CancellationToken ct)
     {
         bool useFfmpeg = ffmpegPath is not null;
@@ -379,6 +409,8 @@ public sealed class WindowsScreenRecorderEngine : IScreenRecorderEngine, IDispos
             {
                 try { avi.Dispose(); } catch { }
             }
+
+            ResetState(notify: true, expectedCts: sessionCts);
         }
     }
 

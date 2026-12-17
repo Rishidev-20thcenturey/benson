@@ -303,16 +303,15 @@ public sealed class JarvisOrchestrator : IDisposable
         {
             oldDraft.Bridge.Cancel();
             try { oldDraft.Cts.Cancel(); } catch { }
-            oldDraft.Cts.Dispose();
         }
         if (oldPending is not null && !ReferenceEquals(oldPending, oldDraft?.Cts))
         {
             try { oldPending.Cancel(); } catch { }
-            oldPending.Dispose();
         }
 
         _ = Task.Run(async () =>
         {
+            bool handedToLlmTask = false;
             try
             {
                 if (token.IsCancellationRequested)
@@ -353,9 +352,15 @@ public sealed class JarvisOrchestrator : IDisposable
                 var payload = new LLMRequestPayload(JarvisPrompts.SystemPrompt, msgs, route.Value.ModelId, route.Value.ApiKey, frame is not null ? ModelTier.Vision : ModelTier.Fast, _state.ReasoningEffort, route.Value.CustomBaseUrl, route.Value.IsLocal);
                 var llmTask = Task.Run<LLMResponseResult?>(async () =>
                 {
-                    try { return await route.Value.Client.ExecutePlanStreamingAsync(payload, bridge.OnAction, token).ConfigureAwait(false); }
+                    try
+                    {
+                        if (token.IsCancellationRequested) return null;
+                        return await route.Value.Client.ExecutePlanStreamingAsync(payload, bridge.OnAction, token).ConfigureAwait(false);
+                    }
                     catch { return null; }
-                }, token);
+                    finally { try { cts.Dispose(); } catch { } }
+                }, CancellationToken.None);
+                handedToLlmTask = true;
                 var draft = new ActiveDraft(norm, fromOpenSession, cts, bridge, llmTask, desktop, frame, b64, turnText, route.Value.Label);
                 bool stored = false;
                 bool ownsCts = false;
@@ -381,7 +386,6 @@ public sealed class JarvisOrchestrator : IDisposable
                     if (ownsCts)
                     {
                         try { cts.Cancel(); } catch { }
-                        cts.Dispose();
                     }
                 }
             }
@@ -389,7 +393,14 @@ public sealed class JarvisOrchestrator : IDisposable
             {
                 ReleasePendingDraft(cts, bridge);
             }
-        }, token);
+            finally
+            {
+                if (!handedToLlmTask)
+                {
+                    try { cts.Dispose(); } catch { }
+                }
+            }
+        }, CancellationToken.None);
     }
 
     private void ReleasePendingDraft(CancellationTokenSource cts, SpeculativeStreamBridge bridge)
@@ -407,7 +418,6 @@ public sealed class JarvisOrchestrator : IDisposable
         if (ownsCts)
         {
             try { cts.Cancel(); } catch { }
-            cts.Dispose();
         }
     }
 
@@ -426,12 +436,10 @@ public sealed class JarvisOrchestrator : IDisposable
         {
             d.Bridge.Cancel();
             try { d.Cts.Cancel(); } catch { }
-            d.Cts.Dispose();
         }
         if (pending is not null && !ReferenceEquals(pending, d?.Cts))
         {
             try { pending.Cancel(); } catch { }
-            pending.Dispose();
         }
     }
 
@@ -500,6 +508,7 @@ public sealed class JarvisOrchestrator : IDisposable
         {
             try
             {
+                taskToken.ThrowIfCancellationRequested();
                 await RunCommandPipelineAsync(taskId, command, fromOpenSession, openWav, matchingDraft, preserveTaintSkipHostSeed, shouldSettleScroll, taskToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -521,27 +530,21 @@ public sealed class JarvisOrchestrator : IDisposable
                 {
                     matchingDraft.Bridge.Cancel();
                     try { matchingDraft.Cts.Cancel(); } catch { }
-                    matchingDraft.Cts.Dispose();
                 }
                 bool isCurrentTask;
-                bool ownsCts = false;
                 lock (_lock)
                 {
                     isCurrentTask = _activeTaskId == taskId;
+                    if (ReferenceEquals(_activeCts, cts))
+                    {
+                        _activeCts = null;
+                    }
                     if (isCurrentTask)
                     {
                         _hasRunningTask = false;
-                        if (ReferenceEquals(_activeCts, cts))
-                        {
-                            _activeCts = null;
-                            ownsCts = true;
-                        }
                     }
                 }
-                if (ownsCts)
-                {
-                    try { cts.Dispose(); } catch { }
-                }
+                try { cts.Dispose(); } catch { }
                 if (isCurrentTask)
                 {
                     _vision.SetActingHighFps(false);
@@ -553,7 +556,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 }
                 _resetOpenSessionTimer();
             }
-        }, taskToken);
+        }, CancellationToken.None);
     }
 
     public void InjectSteeringNote(string raw, bool fromOpenSession = false)
@@ -598,8 +601,7 @@ public sealed class JarvisOrchestrator : IDisposable
             waitCts = _activeWaitCts;
         }
         try { waitCts?.Cancel(); } catch { }
-        var preview = text.Length <= 22 ? text : text[..21] + "\u2026";
-        _state.LiveStatusText = $"Noted: {preview}";
+        _state.LiveStatusText = "Noted";
         _cues.Play(SoundCue.Wake);
         _state.AppendLog($"Steering: {text}");
     }
@@ -923,8 +925,6 @@ public sealed class JarvisOrchestrator : IDisposable
         }
         try { waitCts?.Cancel(); } catch { }
         try { cts?.Cancel(); } catch { }
-        waitCts?.Dispose();
-        cts?.Dispose();
     }
 
     private async Task RunCommandPipelineAsync(Guid taskId, string command, bool fromOpenSession, byte[]? openWav, ActiveDraft? matchingDraft, bool skipTier0, bool shouldSettleScroll, CancellationToken ct)
@@ -1192,7 +1192,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     var capturedFrame = activeFrame;
                     var capturedCmd = activeUserCommand;
                     var sayGate = new LiveSayStreamGate(initiallyAllowed: !OrchestratorHelpers.LooksLikeAnnotateCommand(activeUserCommand));
-                    using var consumerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    using var consumerCts = CreateLinkedCtsOrThrowCanceled(ct);
                     var consumerToken = consumerCts.Token;
                     bool streamAborted = false;
                     var consumer = Task.Run(async () =>
@@ -1980,11 +1980,19 @@ public sealed class JarvisOrchestrator : IDisposable
             case "wait_ms":
             {
                 int ms = Math.Clamp(step.Ms ?? 500, 50, 4000);
-                var wCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var wCts = CreateLinkedCtsOrThrowCanceled(ct);
+                var wToken = wCts.Token;
                 lock (_lock) _activeWaitCts = wCts;
-                try { await Task.Delay(ms, wCts.Token).ConfigureAwait(false); }
+                try { await Task.Delay(ms, wToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
-                finally { lock (_lock) if (ReferenceEquals(_activeWaitCts, wCts)) _activeWaitCts = null; wCts.Dispose(); }
+                finally
+                {
+                    lock (_lock)
+                    {
+                        if (ReferenceEquals(_activeWaitCts, wCts)) _activeWaitCts = null;
+                    }
+                    try { wCts.Dispose(); } catch { }
+                }
                 return new(true, $"Waited {ms}ms");
             }
             case "annotate":
@@ -2109,7 +2117,7 @@ public sealed class JarvisOrchestrator : IDisposable
             {
                 _ = _recorder.StartRecordingAsync(rec.CountdownSeconds, _state.ExcludedAppNameSet(),
                     c => { _state.ScreenRecordingCountdown = c; _overlay.SyncStatusPillNow(); },
-                    r => { _state.IsScreenRecording = r; _overlay.SyncStatusPillNow(); }, ct);
+                    r => { _state.IsScreenRecording = r; _overlay.SyncStatusPillNow(); }, CancellationToken.None);
             }
             else
             {
@@ -2703,6 +2711,20 @@ public sealed class JarvisOrchestrator : IDisposable
     private bool HasPendingSteering() { lock (_lock) return _steeringQueue.Count > 0; }
 
     private bool IsActiveTask(Guid taskId) { lock (_lock) return _activeTaskId == taskId; }
+
+    private static CancellationTokenSource CreateLinkedCtsOrThrowCanceled(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+            throw new OperationCanceledException(ct);
+        try
+        {
+            return CancellationTokenSource.CreateLinkedTokenSource(ct);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new OperationCanceledException(ct);
+        }
+    }
 
     private void CancelActiveCtsIfMatches(Guid taskId)
     {

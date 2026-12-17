@@ -468,22 +468,14 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         SetOrbAnimating(IsVisible && _dodgeDepth == 0 && !isUndoChipOnly);
     }
 
-    private string ResolveStatusTitle(JarvisPhase phase, bool isRec, int? countdown, bool guideActive)
-    {
-        if (countdown is > 0) return $"Recording in {countdown.Value}\u2026";
-        var live = (_appState.LiveStatusText ?? string.Empty).Trim();
-        if (isRec && (phase == JarvisPhase.Sleeping || live.Length == 0)) return "Recording";
-        return phase switch
-        {
-            JarvisPhase.Listening => live.Length > 0 ? live : "Listening",
-            JarvisPhase.Thinking => live.Length > 0 ? live : "Thinking",
-            JarvisPhase.Acting => live.Length > 0 ? live : "Working",
-            JarvisPhase.Confirming => "Confirm action",
-            JarvisPhase.Error => "Error",
-            JarvisPhase.Sleeping => guideActive ? $"Guide {_guide.StepProgressLabel}" : "Working",
-            _ => "Working"
-        };
-    }
+    private string ResolveStatusTitle(JarvisPhase phase, bool isRec, int? countdown, bool guideActive) =>
+        OrchestratorHelpers.ResolveStatusTitle(
+            phase,
+            _appState.LiveStatusText,
+            isRec,
+            countdown,
+            guideActive,
+            _guide.StepProgressLabel);
 
     private void PositionOnPrimaryTopCenter()
     {
