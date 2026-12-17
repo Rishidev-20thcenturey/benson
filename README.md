@@ -13,10 +13,7 @@
   <img src="docs/hud-states.png" width="560" alt="Benson Listening, Thinking, and Working status pills" />
 </p>
 
-> [!WARNING]
-> **Early Alpha (Windows):** Initial Windows testing is underway; bug reports and PRs are very welcome! Note that the newest parity updates have not yet been re-tested on a real Windows PC. Win32, WPF, WASAPI, UI Automation, and native ONNX runtime paths may still have bugs or rough edges. For the tested macOS app, see [kenveroworks/benson](https://github.com/kenveroworks/benson).
-
-> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`603ff69`) as a standalone Windows-native repository.
+> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`v0.2`) as a standalone Windows-native repository. Bug reports and PRs are welcome.
 
 ## Features
 
