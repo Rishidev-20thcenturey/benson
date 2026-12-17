@@ -1,0 +1,177 @@
+using System.Text;
+using System.Text.Json;
+
+namespace Benson.Core.Models;
+
+public sealed class AppSettings
+{
+    public const string DefaultExcludedApps = "1Password, Bitwarden, KeePass, KeePassXC, Dashlane, LastPass, Proton Pass, Signal, Windows Security";
+
+    public LLMProviderChoice ProviderChoice { get; set; } = LLMProviderChoice.Anthropic;
+    public ReasoningEffortLevel ReasoningEffort { get; set; } = ReasoningEffortLevel.Lowest;
+    public string WakeWord { get; set; } = "benson";
+    public bool EnableChimes { get; set; } = true;
+    public DarianVoiceChoice VoiceReplyChoice { get; set; } = DarianVoiceChoice.Off;
+    public STTProviderMode SttMode { get; set; } = STTProviderMode.Earlybird;
+    public int ScreenshotHistoryTurns { get; set; } = 3;
+    public bool PreferActiveWindowCrop { get; set; } = false;
+    public bool BackgroundModeEnabled { get; set; } = false;
+    public bool EnablePrivacyShield { get; set; } = true;
+    public string ExcludedPrivacyApps { get; set; } = DefaultExcludedApps;
+    public bool EnableShellAndScripts { get; set; } = true;
+    public bool EnableBrowserCdp { get; set; } = false;
+    public int CdpPort { get; set; } = 9222;
+    public bool RequireVoiceConfirmation { get; set; } = true;
+    public bool UseSileroVad { get; set; } = true;
+    public PushToTalkTrigger PushToTalkTrigger { get; set; } = PushToTalkTrigger.Off;
+    public PushToTalkMode PushToTalkMode { get; set; } = PushToTalkMode.Command;
+    public bool EnableSystemAudioEar { get; set; } = false;
+    public int SystemAudioBufferSeconds { get; set; } = 90;
+    public bool StealthOnScreenShare { get; set; } = false;
+    public CommandBarHotkey CommandBarHotkey { get; set; } = CommandBarHotkey.AltSpace;
+    public AbortHotkey AbortHotkey { get; set; } = AbortHotkey.AltEsc;
+    public bool EnableTtsBargeIn { get; set; } = false;
+    public bool AutoEffortBump { get; set; } = true;
+
+    public string OpenAIFastModel { get; set; } = "gpt-6.1-luna";
+    public string OpenAIVisionModel { get; set; } = "gpt-6.1-luna";
+    public string OpenAIDeepModel { get; set; } = "gpt-6.1-luna";
+    public string AnthropicFastModel { get; set; } = "claude-haiku-5-5";
+    public string AnthropicDeepModel { get; set; } = "claude-haiku-5-5";
+    public string CustomBaseUrl { get; set; } = "https://openrouter.ai/api/v1";
+    public string CustomModelId { get; set; } = "anthropic/claude-haiku-5-5";
+
+    public List<DailyUsageBucket> MonthlyUsageBuckets { get; set; } = [];
+}
+
+public static class BensonPaths
+{
+    public static string DataDirectory
+    {
+        get
+        {
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(local))
+                local = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrEmpty(local))
+                local = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrEmpty(local))
+                throw new InvalidOperationException("Unable to resolve a private user data directory.");
+            return Path.Combine(local, "Benson");
+        }
+    }
+
+    public static string SettingsFilePath => Path.Combine(DataDirectory, "settings.json");
+    public static string MemoryFilePath => Path.Combine(DataDirectory, "memory.md");
+    public static string LogsDirectory => Path.Combine(DataDirectory, "Logs");
+    public static string EventsLogPath => Path.Combine(LogsDirectory, "events.log");
+    public static string ModelsDirectory => Path.Combine(DataDirectory, "Models");
+    public static string SileroVadModelPath => Path.Combine(ModelsDirectory, "silero-vad", "silero_vad.onnx");
+    public static string ParakeetModelDirectory => Path.Combine(ModelsDirectory, "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8");
+    public static string DesktopDirectory
+    {
+        get
+        {
+            var d = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            return string.IsNullOrEmpty(d) ? DataDirectory : d;
+        }
+    }
+}
+
+public static class SettingsStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static readonly object Sync = new();
+
+    public static AppSettings Load(string? path = null)
+    {
+        var file = path ?? BensonPaths.SettingsFilePath;
+        lock (Sync)
+        {
+            try
+            {
+                if (!File.Exists(file)) return new AppSettings();
+                var json = File.ReadAllText(file);
+                var parsed = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+                Normalize(parsed);
+                return parsed;
+            }
+            catch
+            {
+                return new AppSettings();
+            }
+        }
+    }
+
+    public static void Save(AppSettings settings, string? path = null)
+    {
+        var file = path ?? BensonPaths.SettingsFilePath;
+        lock (Sync)
+        {
+            string? tmp = null;
+            try
+            {
+                var dir = Path.GetDirectoryName(file);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+                var destInfo = new FileInfo(file);
+                if ((destInfo.Exists && (destInfo.Attributes & FileAttributes.ReparsePoint) != 0) ||
+                    destInfo.LinkTarget is not null)
+                    return;
+
+                tmp = $"{file}.{Guid.NewGuid():N}.tmp";
+                var json = JsonSerializer.Serialize(settings, JsonOptions);
+                var bytes = Encoding.UTF8.GetBytes(json);
+
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    PreallocationSize = bytes.Length
+                };
+                if (!OperatingSystem.IsWindows())
+                {
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                }
+
+                using (var fs = new FileStream(tmp, options))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                }
+
+                File.Move(tmp, file, overwrite: true);
+            }
+            catch
+            {
+                if (tmp is not null)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                }
+                // Non-fatal persistence error
+            }
+        }
+    }
+
+    private static void Normalize(AppSettings s)
+    {
+        if (s.ProviderChoice == LLMProviderChoice.Auto) s.ProviderChoice = LLMProviderChoice.Anthropic;
+        s.ScreenshotHistoryTurns = Math.Clamp(s.ScreenshotHistoryTurns, 1, 10);
+        if (s.CdpPort is < 1024 or > 65535) s.CdpPort = 9222;
+        if (s.SystemAudioBufferSeconds is not (30 or 60 or 90 or 120 or 180)) s.SystemAudioBufferSeconds = 90;
+        if (string.IsNullOrWhiteSpace(s.WakeWord)) s.WakeWord = "benson";
+        if (string.IsNullOrWhiteSpace(s.CustomBaseUrl)) s.CustomBaseUrl = "https://openrouter.ai/api/v1";
+        if (string.IsNullOrWhiteSpace(s.CustomModelId)) s.CustomModelId = "anthropic/claude-haiku-5-5";
+        if (string.IsNullOrWhiteSpace(s.OpenAIFastModel)) s.OpenAIFastModel = "gpt-6.1-luna";
+        if (string.IsNullOrWhiteSpace(s.OpenAIVisionModel)) s.OpenAIVisionModel = "gpt-6.1-luna";
+        if (string.IsNullOrWhiteSpace(s.OpenAIDeepModel)) s.OpenAIDeepModel = "gpt-6.1-luna";
+        if (string.IsNullOrWhiteSpace(s.AnthropicFastModel)) s.AnthropicFastModel = "claude-haiku-5-5";
+        if (string.IsNullOrWhiteSpace(s.AnthropicDeepModel)) s.AnthropicDeepModel = "claude-haiku-5-5";
+        s.MonthlyUsageBuckets = RollingUsageLedger.Pruned(s.MonthlyUsageBuckets ?? []);
+    }
+}

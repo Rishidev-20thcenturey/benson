@@ -21,6 +21,7 @@ desktop.ini
 resources/Darian/*.exe
 
 # Optional runtime-downloaded models (stored in %LOCALAPPDATA%\Benson\Models, never committed)
-models/
+/models/
+/Models/
 *.onnx
 *.tar.bz2
