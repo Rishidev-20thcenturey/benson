@@ -1,0 +1,593 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text;
+using Benson.Core.Abstractions;
+using Benson.Core.Models;
+using Benson.Core.Security;
+
+namespace Benson.Core.State;
+
+public sealed class PopoverMetricsState : INotifyPropertyChanged
+{
+    private readonly object _visLock = new();
+    private bool _isVisible;
+    private RectD? _popoverFrame;
+    private string _bufferedHeardPreview = string.Empty;
+    private float _micLevel;
+    private string _lastHeardPreview = string.Empty;
+    private int _memoryMb;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public bool IsVisibleForAudioTap
+    {
+        get { lock (_visLock) return _isVisible; }
+    }
+
+    public bool IsPointInsideOpenSettingsPopover(PointD point, double padding = 12)
+    {
+        lock (_visLock)
+        {
+            if (!_isVisible) return false;
+            if (_popoverFrame is null) return true;
+            return _popoverFrame.Value.InsetBy(-padding, -padding).Contains(point);
+        }
+    }
+
+    public string CurrentHeardPreview
+    {
+        get { lock (_visLock) return _bufferedHeardPreview; }
+    }
+
+    public float MicLevel
+    {
+        get => _micLevel;
+        private set { if (SetField(ref _micLevel, value)) { } }
+    }
+
+    public string LastHeardPreview
+    {
+        get => _lastHeardPreview;
+        private set { SetField(ref _lastHeardPreview, value); }
+    }
+
+    public int MemoryMb
+    {
+        get => _memoryMb;
+        set { SetField(ref _memoryMb, value); }
+    }
+
+    public void SetPopoverVisible(bool visible, RectD? frame = null)
+    {
+        string preview;
+        lock (_visLock)
+        {
+            _isVisible = visible;
+            _popoverFrame = visible ? frame : null;
+            preview = _bufferedHeardPreview;
+        }
+        if (visible)
+        {
+            if (LastHeardPreview != preview) LastHeardPreview = preview;
+        }
+        else if (MicLevel != 0)
+        {
+            MicLevel = 0;
+        }
+    }
+
+    public void UpdateMicLevelIfVisible(float level)
+    {
+        if (!IsVisibleForAudioTap) return;
+        if (MathF.Abs(_micLevel - level) > 0.002f || (level == 0 && _micLevel != 0))
+            MicLevel = level;
+    }
+
+    public void UpdateHeardPreviewIfVisible(string preview)
+    {
+        bool vis;
+        lock (_visLock)
+        {
+            _bufferedHeardPreview = preview;
+            vis = _isVisible;
+        }
+        if (vis && LastHeardPreview != preview)
+            LastHeardPreview = preview;
+    }
+
+    private bool SetField<T>(ref T field, T value, [CallerMemberName] string? name = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return false;
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        return true;
+    }
+}
+
+public sealed class CursorOverlayState : INotifyPropertyChanged
+{
+    private PointD? _agentCursorPoint;
+    private int _agentCursorClickTick;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public PointD? AgentCursorPoint
+    {
+        get => _agentCursorPoint;
+        set
+        {
+            if (_agentCursorPoint == value) return;
+            _agentCursorPoint = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(AgentCursorPoint)));
+        }
+    }
+
+    public int AgentCursorClickTick
+    {
+        get => _agentCursorClickTick;
+        set
+        {
+            if (_agentCursorClickTick == value) return;
+            _agentCursorClickTick = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(AgentCursorClickTick)));
+        }
+    }
+}
+
+public sealed class AppState : INotifyPropertyChanged
+{
+    private readonly ISecretStore _secrets;
+    private readonly string? _settingsPath;
+    private readonly string _eventsLogPath;
+    private readonly object _logLock = new();
+    private readonly object _flushIoLock = new();
+    private readonly List<string> _recentLog = [];
+    private bool _logFlushPending;
+    private CancellationTokenSource? _replyHideCts;
+    private CancellationTokenSource? _cursorHideCts;
+    private CancellationTokenSource? _undoHideCts;
+    private CancellationTokenSource? _drawingsHideCts;
+
+    private AppSettings _settings;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public event Action<string, bool>? ReplySpeakRequested;
+    public event Action? VoiceReplyDisabled;
+    public event Action? DrawingsChanged;
+    public event Action? LogChanged;
+
+    public PopoverMetricsState PopoverMetrics { get; } = new();
+    public CursorOverlayState CursorOverlay { get; } = new();
+    public Func<RectD, double?>? RegionLuminanceSampler { get; set; }
+
+    public AppState(ISecretStore secrets, bool earlybirdAvailable = false, string? settingsPath = null, string? eventsLogPath = null)
+    {
+        _secrets = secrets;
+        _settingsPath = settingsPath;
+        _eventsLogPath = eventsLogPath ?? BensonPaths.EventsLogPath;
+        _settings = SettingsStore.Load(settingsPath);
+        _isEarlybirdAvailable = earlybirdAvailable;
+        if (earlybirdAvailable) _settings.SttMode = STTProviderMode.Earlybird;
+        else if (_settings.SttMode == STTProviderMode.Earlybird) _settings.SttMode = STTProviderMode.WindowsLocal;
+        _monthlyUsageStats = RollingUsageLedger.Aggregate(_settings.MonthlyUsageBuckets);
+        RefreshSecretStatus();
+    }
+
+    public AppSettings SnapshotSettings() => _settings;
+
+    // Runtime state
+    private JarvisPhase _phase = JarvisPhase.Sleeping;
+    public JarvisPhase Phase { get => _phase; set => SetField(ref _phase, value); }
+
+    private bool _isSessionAwake;
+    public bool IsSessionAwake { get => _isSessionAwake; set => SetField(ref _isSessionAwake, value); }
+
+    private bool _isWakeListeningEnabled = true;
+    public bool IsWakeListeningEnabled { get => _isWakeListeningEnabled; set => SetField(ref _isWakeListeningEnabled, value); }
+
+    private string? _replyText;
+    public string? ReplyText { get => _replyText; set => SetField(ref _replyText, value); }
+
+    private PointD? _replyAnchorPoint;
+    public PointD? ReplyAnchorPoint { get => _replyAnchorPoint; set => SetField(ref _replyAnchorPoint, value); }
+
+    private bool _replyUseLightSurface;
+    public bool ReplyUseLightSurface { get => _replyUseLightSurface; set => SetField(ref _replyUseLightSurface, value); }
+
+    private IReadOnlyList<HUDDrawing> _drawings = [];
+    public IReadOnlyList<HUDDrawing> Drawings
+    {
+        get => _drawings;
+        set
+        {
+            _drawings = value;
+            OnPropertyChanged();
+            DrawingsChanged?.Invoke();
+        }
+    }
+
+    private PendingConfirmation? _pendingConfirmation;
+    public PendingConfirmation? PendingConfirmation { get => _pendingConfirmation; set => SetField(ref _pendingConfirmation, value); }
+
+    private string _liveStatusText = string.Empty;
+    public string LiveStatusText { get => _liveStatusText; set => SetField(ref _liveStatusText, value); }
+
+    private byte[]? _backgroundPipThumbnail;
+    public byte[]? BackgroundPipThumbnail { get => _backgroundPipThumbnail; set => SetField(ref _backgroundPipThumbnail, value); }
+
+    private string? _backgroundPipTabId;
+    public string? BackgroundPipTabId { get => _backgroundPipTabId; set => SetField(ref _backgroundPipTabId, value); }
+
+    private string _backgroundPipTabTitle = string.Empty;
+    public string BackgroundPipTabTitle { get => _backgroundPipTabTitle; set => SetField(ref _backgroundPipTabTitle, value); }
+
+    private bool _canUndoLastTask;
+    public bool CanUndoLastTask { get => _canUndoLastTask; set => SetField(ref _canUndoLastTask, value); }
+
+    private string _lastTaskUndoSummary = string.Empty;
+    public string LastTaskUndoSummary { get => _lastTaskUndoSummary; set => SetField(ref _lastTaskUndoSummary, value); }
+
+    private string? _activeWatcherSummary;
+    public string? ActiveWatcherSummary { get => _activeWatcherSummary; set => SetField(ref _activeWatcherSummary, value); }
+
+    private bool _isScreenRecording;
+    public bool IsScreenRecording { get => _isScreenRecording; set => SetField(ref _isScreenRecording, value); }
+
+    private int? _screenRecordingCountdown;
+    public int? ScreenRecordingCountdown { get => _screenRecordingCountdown; set => SetField(ref _screenRecordingCountdown, value); }
+
+    private PermissionStatus _permissions = new();
+    public PermissionStatus Permissions { get => _permissions; set => SetField(ref _permissions, value); }
+
+    private int _lastLatencyMs;
+    public int LastLatencyMs { get => _lastLatencyMs; set => SetField(ref _lastLatencyMs, value); }
+
+    private int _sessionTurnCount;
+    public int SessionTurnCount { get => _sessionTurnCount; set => SetField(ref _sessionTurnCount, value); }
+
+    private TokenUsageStats _usageStats = new();
+    public TokenUsageStats UsageStats { get => _usageStats; set => SetField(ref _usageStats, value); }
+
+    private TokenUsageStats _monthlyUsageStats;
+    public TokenUsageStats MonthlyUsageStats { get => _monthlyUsageStats; set => SetField(ref _monthlyUsageStats, value); }
+
+    private int _lastRedactionCount;
+    public int LastRedactionCount { get => _lastRedactionCount; set => SetField(ref _lastRedactionCount, value); }
+
+    private int _jevCallsCount;
+    public int JevCallsCount { get => _jevCallsCount; set => SetField(ref _jevCallsCount, value); }
+
+    private int _geminiDecisionCallsCount;
+    public int GeminiDecisionCallsCount { get => _geminiDecisionCallsCount; set => SetField(ref _geminiDecisionCallsCount, value); }
+
+    private bool _isParakeetInstalled;
+    public bool IsParakeetInstalled { get => _isParakeetInstalled; set => SetField(ref _isParakeetInstalled, value); }
+
+    private bool _isParakeetDownloading;
+    public bool IsParakeetDownloading { get => _isParakeetDownloading; set => SetField(ref _isParakeetDownloading, value); }
+
+    private bool _isParakeetLoadedInRam;
+    public bool IsParakeetLoadedInRam { get => _isParakeetLoadedInRam; set => SetField(ref _isParakeetLoadedInRam, value); }
+
+    private string _parakeetStatusNote = string.Empty;
+    public string ParakeetStatusNote { get => _parakeetStatusNote; set => SetField(ref _parakeetStatusNote, value); }
+
+    private bool _isEarlybirdAvailable;
+    public bool IsEarlybirdAvailable { get => _isEarlybirdAvailable; set => SetField(ref _isEarlybirdAvailable, value); }
+
+    private bool _isEarlybirdLoadedInRam;
+    public bool IsEarlybirdLoadedInRam { get => _isEarlybirdLoadedInRam; set => SetField(ref _isEarlybirdLoadedInRam, value); }
+
+    private bool _isSileroVadInstalled;
+    public bool IsSileroVadInstalled { get => _isSileroVadInstalled; set => SetField(ref _isSileroVadInstalled, value); }
+
+    private bool _isSileroVadLoaded;
+    public bool IsSileroVadLoaded { get => _isSileroVadLoaded; set => SetField(ref _isSileroVadLoaded, value); }
+
+    private bool _isSileroVadDownloading;
+    public bool IsSileroVadDownloading { get => _isSileroVadDownloading; set => SetField(ref _isSileroVadDownloading, value); }
+
+    // Secret presence flags
+    private bool _hasOpenAIKey; public bool HasOpenAIKey { get => _hasOpenAIKey; private set => SetField(ref _hasOpenAIKey, value); }
+    private bool _hasAnthropicKey; public bool HasAnthropicKey { get => _hasAnthropicKey; private set => SetField(ref _hasAnthropicKey, value); }
+    private bool _hasCustomKey; public bool HasCustomKey { get => _hasCustomKey; private set => SetField(ref _hasCustomKey, value); }
+    private bool _hasJevKey; public bool HasJevKey { get => _hasJevKey; private set => SetField(ref _hasJevKey, value); }
+    private bool _hasGeminiDecisionKey; public bool HasGeminiDecisionKey { get => _hasGeminiDecisionKey; private set => SetField(ref _hasGeminiDecisionKey, value); }
+
+    public bool HasAnyPrimaryKey => HasAnthropicKey || HasOpenAIKey || HasCustomKey;
+
+    public void RefreshSecretStatus()
+    {
+        HasOpenAIKey = _secrets.Exists(SecretAccount.OpenAI);
+        HasAnthropicKey = _secrets.Exists(SecretAccount.Anthropic);
+        HasCustomKey = _secrets.Exists(SecretAccount.Custom);
+        HasJevKey = _secrets.Exists(SecretAccount.Jev);
+        HasGeminiDecisionKey = _secrets.Exists(SecretAccount.GeminiDecision);
+    }
+
+    // Persisted preferences
+    private void Persist() => SettingsStore.Save(_settings, _settingsPath);
+
+    public LLMProviderChoice ProviderChoice { get => _settings.ProviderChoice; set { if (_settings.ProviderChoice != value) { _settings.ProviderChoice = value; Persist(); OnPropertyChanged(); } } }
+    public ReasoningEffortLevel ReasoningEffort { get => _settings.ReasoningEffort; set { if (_settings.ReasoningEffort != value) { _settings.ReasoningEffort = value; Persist(); OnPropertyChanged(); } } }
+    public string WakeWord { get => _settings.WakeWord; set { var v = string.IsNullOrWhiteSpace(value) ? "benson" : value.Trim(); if (_settings.WakeWord != v) { _settings.WakeWord = v; Persist(); OnPropertyChanged(); } } }
+    public bool EnableChimes { get => _settings.EnableChimes; set { if (_settings.EnableChimes != value) { _settings.EnableChimes = value; Persist(); OnPropertyChanged(); } } }
+    public DarianVoiceChoice VoiceReplyChoice
+    {
+        get => _settings.VoiceReplyChoice;
+        set
+        {
+            if (_settings.VoiceReplyChoice == value) return;
+            _settings.VoiceReplyChoice = value;
+            Persist();
+            OnPropertyChanged();
+            if (value == DarianVoiceChoice.Off) VoiceReplyDisabled?.Invoke();
+        }
+    }
+    public STTProviderMode SttMode { get => _settings.SttMode; set { if (_settings.SttMode != value) { _settings.SttMode = value; Persist(); OnPropertyChanged(); } } }
+    public int ScreenshotHistoryTurns { get => _settings.ScreenshotHistoryTurns; set { var c = Math.Clamp(value, 1, 10); if (_settings.ScreenshotHistoryTurns != c) { _settings.ScreenshotHistoryTurns = c; Persist(); OnPropertyChanged(); } } }
+    public bool PreferActiveWindowCrop { get => _settings.PreferActiveWindowCrop; set { if (_settings.PreferActiveWindowCrop != value) { _settings.PreferActiveWindowCrop = value; Persist(); OnPropertyChanged(); } } }
+    public bool BackgroundModeEnabled { get => _settings.BackgroundModeEnabled; set { if (_settings.BackgroundModeEnabled != value) { _settings.BackgroundModeEnabled = value; Persist(); OnPropertyChanged(); } } }
+    public bool EnablePrivacyShield { get => _settings.EnablePrivacyShield; set { if (_settings.EnablePrivacyShield != value) { _settings.EnablePrivacyShield = value; Persist(); OnPropertyChanged(); } } }
+    public string ExcludedPrivacyApps { get => _settings.ExcludedPrivacyApps; set { if (_settings.ExcludedPrivacyApps != value) { _settings.ExcludedPrivacyApps = value; Persist(); OnPropertyChanged(); } } }
+    public bool EnableShellAndScripts { get => _settings.EnableShellAndScripts; set { if (_settings.EnableShellAndScripts != value) { _settings.EnableShellAndScripts = value; Persist(); OnPropertyChanged(); } } }
+    public bool EnableBrowserCdp { get => _settings.EnableBrowserCdp; set { if (_settings.EnableBrowserCdp != value) { _settings.EnableBrowserCdp = value; Persist(); OnPropertyChanged(); } } }
+    public int CdpPort { get => _settings.CdpPort; set { var c = Math.Clamp(value, 1024, 65535); if (_settings.CdpPort != c) { _settings.CdpPort = c; Persist(); OnPropertyChanged(); } } }
+    public bool RequireVoiceConfirmation { get => _settings.RequireVoiceConfirmation; set { if (_settings.RequireVoiceConfirmation != value) { _settings.RequireVoiceConfirmation = value; Persist(); OnPropertyChanged(); } } }
+    public bool UseSileroVad { get => _settings.UseSileroVad; set { if (_settings.UseSileroVad != value) { _settings.UseSileroVad = value; Persist(); OnPropertyChanged(); } } }
+    public PushToTalkTrigger PushToTalkTrigger { get => _settings.PushToTalkTrigger; set { if (_settings.PushToTalkTrigger != value) { _settings.PushToTalkTrigger = value; Persist(); OnPropertyChanged(); } } }
+    public PushToTalkMode PushToTalkMode { get => _settings.PushToTalkMode; set { if (_settings.PushToTalkMode != value) { _settings.PushToTalkMode = value; Persist(); OnPropertyChanged(); } } }
+    public bool EnableSystemAudioEar { get => _settings.EnableSystemAudioEar; set { if (_settings.EnableSystemAudioEar != value) { _settings.EnableSystemAudioEar = value; Persist(); OnPropertyChanged(); } } }
+    public int SystemAudioBufferSeconds { get => _settings.SystemAudioBufferSeconds; set { if (_settings.SystemAudioBufferSeconds != value) { _settings.SystemAudioBufferSeconds = value; Persist(); OnPropertyChanged(); } } }
+    public bool StealthOnScreenShare { get => _settings.StealthOnScreenShare; set { if (_settings.StealthOnScreenShare != value) { _settings.StealthOnScreenShare = value; Persist(); OnPropertyChanged(); } } }
+    public CommandBarHotkey CommandBarHotkey { get => _settings.CommandBarHotkey; set { if (_settings.CommandBarHotkey != value) { _settings.CommandBarHotkey = value; Persist(); OnPropertyChanged(); } } }
+    public AbortHotkey AbortHotkey { get => _settings.AbortHotkey; set { if (_settings.AbortHotkey != value) { _settings.AbortHotkey = value; Persist(); OnPropertyChanged(); } } }
+    public bool EnableTtsBargeIn { get => _settings.EnableTtsBargeIn; set { if (_settings.EnableTtsBargeIn != value) { _settings.EnableTtsBargeIn = value; Persist(); OnPropertyChanged(); } } }
+    public bool AutoEffortBump { get => _settings.AutoEffortBump; set { if (_settings.AutoEffortBump != value) { _settings.AutoEffortBump = value; Persist(); OnPropertyChanged(); } } }
+    public string OpenAIFastModel { get => _settings.OpenAIFastModel; set { if (_settings.OpenAIFastModel != value) { _settings.OpenAIFastModel = value; Persist(); OnPropertyChanged(); } } }
+    public string OpenAIVisionModel { get => _settings.OpenAIVisionModel; set { if (_settings.OpenAIVisionModel != value) { _settings.OpenAIVisionModel = value; Persist(); OnPropertyChanged(); } } }
+    public string OpenAIDeepModel { get => _settings.OpenAIDeepModel; set { if (_settings.OpenAIDeepModel != value) { _settings.OpenAIDeepModel = value; Persist(); OnPropertyChanged(); } } }
+    public string AnthropicFastModel { get => _settings.AnthropicFastModel; set { if (_settings.AnthropicFastModel != value) { _settings.AnthropicFastModel = value; Persist(); OnPropertyChanged(); } } }
+    public string AnthropicDeepModel { get => _settings.AnthropicDeepModel; set { if (_settings.AnthropicDeepModel != value) { _settings.AnthropicDeepModel = value; Persist(); OnPropertyChanged(); } } }
+    public string CustomBaseUrl { get => _settings.CustomBaseUrl; set { if (_settings.CustomBaseUrl != value) { _settings.CustomBaseUrl = value; Persist(); OnPropertyChanged(); } } }
+    public string CustomModelId { get => _settings.CustomModelId; set { if (_settings.CustomModelId != value) { _settings.CustomModelId = value; Persist(); OnPropertyChanged(); } } }
+
+    public HashSet<string> ExcludedAppNameSet() => EnablePrivacyShield
+        ? PrivacyAppPolicy.ParseExcludedAppNames(ExcludedPrivacyApps)
+        : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    public void RecordUsage(int inputTokens, int cachedReadTokens, int outputTokens, double estimatedUsd)
+    {
+        UsageStats = new TokenUsageStats(
+            UsageStats.TotalInputTokens + inputTokens,
+            UsageStats.TotalCachedReadTokens + cachedReadTokens,
+            UsageStats.TotalOutputTokens + outputTokens,
+            UsageStats.TotalEstimatedUsd + estimatedUsd);
+        _settings.MonthlyUsageBuckets = RollingUsageLedger.Record(
+            _settings.MonthlyUsageBuckets, inputTokens, cachedReadTokens, outputTokens, estimatedUsd);
+        MonthlyUsageStats = RollingUsageLedger.Aggregate(_settings.MonthlyUsageBuckets);
+        Persist();
+    }
+
+    public void ResetMonthlyUsage()
+    {
+        _settings.MonthlyUsageBuckets = [];
+        MonthlyUsageStats = new TokenUsageStats();
+        Persist();
+    }
+
+    public void ShowReply(string text, double autoHideAfter = 6.0, bool speak = true, PointD? anchor = null)
+    {
+        var clean = PrivacyRedactor.RedactText(text).Trim();
+        if (clean.Length == 0) return;
+
+        bool useLight = false;
+        if (RegionLuminanceSampler is not null)
+        {
+            var sampleRect = anchor is { } a
+                ? new RectD(a.X - 160, a.Y - 40, 320, 80)
+                : new RectD(600, 110, 320, 80);
+            var luma = RegionLuminanceSampler(sampleRect);
+            if (luma.HasValue) useLight = luma.Value < 0.44;
+        }
+        ReplyUseLightSurface = useLight;
+        ReplyAnchorPoint = anchor;
+        ReplyText = clean;
+
+        if (speak && VoiceReplyChoice != DarianVoiceChoice.Off)
+            ReplySpeakRequested?.Invoke(clean, EnableTtsBargeIn);
+
+        _replyHideCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _replyHideCts = cts;
+        double effective = Math.Max(autoHideAfter, Math.Min(14.0, clean.Length * 0.045 + 2.5));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(effective), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested && ReplyText == clean)
+                    ReplyText = null;
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    public void HideReply()
+    {
+        _replyHideCts?.Cancel();
+        ReplyText = null;
+        ReplyAnchorPoint = null;
+    }
+
+    public void SetDrawings(IReadOnlyList<HUDDrawing> items, double ephemeralFadeSeconds = 3.5)
+    {
+        Drawings = items;
+        _drawingsHideCts?.Cancel();
+        if (items.Any(d => !d.Persist))
+        {
+            var cts = new CancellationTokenSource();
+            _drawingsHideCts = cts;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(ephemeralFadeSeconds), cts.Token).ConfigureAwait(false);
+                    if (!cts.IsCancellationRequested)
+                    {
+                        var remaining = Drawings.Where(d => d.Persist).ToList();
+                        Drawings = remaining;
+                    }
+                }
+                catch (OperationCanceledException) { }
+            });
+        }
+    }
+
+    public void ClearDrawings()
+    {
+        _drawingsHideCts?.Cancel();
+        Drawings = [];
+    }
+
+    public void ShowAgentCursor(PointD pt, double autoHideAfter = 0.75)
+    {
+        CursorOverlay.AgentCursorPoint = pt;
+        _cursorHideCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cursorHideCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(autoHideAfter), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested) CursorOverlay.AgentCursorPoint = null;
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    public void HideAgentCursor()
+    {
+        _cursorHideCts?.Cancel();
+        CursorOverlay.AgentCursorPoint = null;
+    }
+
+    public void ShowUndoChip(string summary, double durationSeconds = 4.2)
+    {
+        LastTaskUndoSummary = summary;
+        CanUndoLastTask = true;
+        _undoHideCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _undoHideCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(durationSeconds), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested)
+                {
+                    CanUndoLastTask = false;
+                    LastTaskUndoSummary = string.Empty;
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    public void HideUndoChip()
+    {
+        _undoHideCts?.Cancel();
+        CanUndoLastTask = false;
+        LastTaskUndoSummary = string.Empty;
+    }
+
+    public void ClearBackgroundPip()
+    {
+        BackgroundPipThumbnail = null;
+        BackgroundPipTabId = null;
+        BackgroundPipTabTitle = string.Empty;
+    }
+
+    public IReadOnlyList<string> GetRecentLog()
+    {
+        lock (_logLock) return [.. _recentLog];
+    }
+
+    public void AppendLog(string message)
+    {
+        var safe = PrivacyRedactor.RedactText(message).Trim();
+        if (safe.Length == 0) return;
+        var line = $"[{DateTime.Now:HH:mm:ss}] {safe}";
+        bool scheduleFlush = false;
+        lock (_logLock)
+        {
+            _recentLog.Add(line);
+            if (_recentLog.Count > 80) _recentLog.RemoveRange(0, _recentLog.Count - 80);
+            if (!_logFlushPending)
+            {
+                _logFlushPending = true;
+                scheduleFlush = true;
+            }
+        }
+        LogChanged?.Invoke();
+        OnPropertyChanged(nameof(GetRecentLog));
+        if (scheduleFlush)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(250).ConfigureAwait(false);
+                FlushLogNow();
+            });
+        }
+    }
+
+    public void ClearLog()
+    {
+        lock (_logLock) _recentLog.Clear();
+        LogChanged?.Invoke();
+        OnPropertyChanged(nameof(GetRecentLog));
+        FlushLogNow();
+    }
+
+    public void FlushLogNow()
+    {
+        lock (_flushIoLock)
+        {
+            string content;
+            lock (_logLock)
+            {
+                _logFlushPending = false;
+                content = string.Join(Environment.NewLine, _recentLog) + (_recentLog.Count > 0 ? Environment.NewLine : string.Empty);
+            }
+            string? tmp = null;
+            try
+            {
+                var dir = Path.GetDirectoryName(_eventsLogPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                tmp = $"{_eventsLogPath}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(tmp, content, Encoding.UTF8);
+                File.Move(tmp, _eventsLogPath, overwrite: true);
+            }
+            catch
+            {
+                if (tmp is not null)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                }
+            }
+        }
+    }
+
+    private bool SetField<T>(ref T field, T value, [CallerMemberName] string? name = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return false;
+        field = value;
+        OnPropertyChanged(name);
+        return true;
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}

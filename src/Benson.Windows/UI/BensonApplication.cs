@@ -1,0 +1,775 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using Benson.Core.Abstractions;
+using Benson.Core.Audio;
+using Benson.Core.Brain;
+using Benson.Core.Models;
+using Benson.Core.Security;
+using Benson.Core.State;
+using Benson.Windows.Audio;
+using Benson.Windows.Hands;
+using Benson.Windows.Security;
+using Microsoft.Win32;
+using Wpf = System.Windows;
+using WpfThreading = System.Windows.Threading;
+
+namespace Benson.Windows.UI;
+
+/// <summary>
+/// Root application coordinator for Benson on Windows.
+/// Owns lifecycle and wiring for all platform engines, Core controllers, overlays, settings window, and tray icon.
+/// </summary>
+public sealed class BensonApplication : IOverlayHost, IDisposable
+{
+    public const string SingleInstanceMutexName = @"Global\KenveroWorks.Benson.Windows";
+    public const string FallbackSingleInstanceMutexName = @"Local\KenveroWorks.Benson.Windows";
+
+    private readonly Wpf.Application _app;
+    private readonly WpfThreading.Dispatcher _dispatcher;
+
+    private readonly ISecretStore _secrets;
+    private readonly AppState _state;
+    private readonly SafetyGate _safety;
+    private readonly ActionJournal _journal;
+    private readonly JarvisMemoryStore _memory;
+    private readonly EarlybirdLocalStt _earlybird;
+
+    private readonly IAccessibilityEngine _ax;
+    private readonly IInputInjector _input;
+    private readonly IScreenVisionEngine _vision;
+    private readonly IScreenRecorderEngine _recorder;
+    private readonly ISystemToolsEngine _tools;
+
+    private readonly IAudioCaptureService _capture;
+    private readonly ISoundCuePlayer _cues;
+    private readonly ITtsPlayer _tts;
+    private readonly IWindowsSpeechEngine _windowsSpeech;
+    private readonly IParakeetStt _parakeet;
+    private readonly ISileroVad _silero;
+
+    private readonly LocalWatcherManager _watcher;
+    private readonly GuideModeController _guide;
+    private readonly WakeAndSttController _wakeStt;
+    private readonly JarvisOrchestrator _orchestrator;
+
+    private readonly StatusPillWindow _statusPill;
+    private readonly HudOverlayManager _hud;
+    private readonly CommandBarWindow _commandBar;
+    private readonly SettingsWindow _settings;
+    private readonly TrayIconManager _tray;
+
+    private readonly WpfThreading.DispatcherTimer _memoryPollTimer;
+    private WpfThreading.DispatcherTimer? _firstRunTimer;
+
+    private string _lastLiveBufferKey = string.Empty;
+    private bool _lastParakeetShouldLoad;
+    private int _shutdownStarted;
+    private bool _disposed;
+
+    public BensonApplication(Wpf.Application app)
+    {
+        _app = app ?? throw new ArgumentNullException(nameof(app));
+        _dispatcher = app.Dispatcher;
+
+        _secrets = new WindowsCredentialStore();
+        _earlybird = EarlybirdLocalStt.Shared;
+        bool earlybirdOnDisk = EarlybirdLocalStt.IsAvailableOnDisk();
+        _state = new AppState(_secrets, earlybirdAvailable: earlybirdOnDisk);
+        _safety = new SafetyGate();
+        _journal = new ActionJournal();
+        _memory = new JarvisMemoryStore();
+
+        _ax = new WindowsAccessibilityEngine(_state.PopoverMetrics);
+        _input = new WindowsInputInjector();
+        ((WindowsAccessibilityEngine)_ax).UpdateExcludedApps(_state.ExcludedAppNameSet());
+        ((WindowsInputInjector)_input).SetSecureInputProvider(() => _ax.IsSecureInputEnabled());
+        _vision = new WindowsScreenVisionEngine();
+        _recorder = new WindowsScreenRecorderEngine();
+        _tools = new WindowsSystemToolsEngine(_ax, _input);
+
+        _capture = new WasapiAudioCaptureService();
+        _cues = new WindowsSoundCuePlayer(_state);
+        _tts = new WindowsDarianTtsPlayer();
+        _windowsSpeech = new WindowsSpeechFallbackEngine();
+        _parakeet = new SherpaParakeetStt();
+        _silero = new SherpaSileroVad();
+
+        _watcher = new LocalWatcherManager(_state, _vision, _cues);
+        _guide = new GuideModeController(_state, _vision, _cues, this);
+
+        _wakeStt = new WakeAndSttController(
+            _state,
+            _secrets,
+            _capture,
+            _earlybird,
+            _parakeet,
+            _silero,
+            _windowsSpeech,
+            _cues,
+            hasRunningTask: () => _orchestrator is { HasRunningTask: true });
+
+        _orchestrator = new JarvisOrchestrator(
+            _state,
+            _secrets,
+            _safety,
+            _journal,
+            _memory,
+            _watcher,
+            _guide,
+            _ax,
+            _input,
+            _vision,
+            _recorder,
+            _tools,
+            _parakeet,
+            _earlybird,
+            _tts,
+            _cues,
+            this,
+            _wakeStt.ConsumeLatestCommandWav,
+            _wakeStt.ResetForConfirmation,
+            _wakeStt.MarkEmergencyStop,
+            _wakeStt.ResetOpenSessionIdleTimer,
+            _wakeStt.ForceSleep,
+            _wakeStt.SetOutputSpeechMuted,
+            _wakeStt.SetTtsBargeInActive);
+
+        _statusPill = new StatusPillWindow(
+            _state,
+            _guide,
+            hasRunningTask: () => _orchestrator.HasRunningTask,
+            onEmergencyStop: () => _orchestrator.EmergencyStop(),
+            onStopRecording: () => _ = StopScreenRecordingAsync(),
+            onUndoLastTask: () => _ = _orchestrator.UndoLastTaskAsync(),
+            onFocusPipTab: tabId =>
+            {
+                if (!string.IsNullOrEmpty(tabId))
+                    _ = _tools.CdpFocusTabAsync(_state.CdpPort, tabId);
+            },
+            onResolveConfirmation: (approved, allowSession) =>
+                _safety.ResolveConfirmation(approved, allowSession, p => _state.PendingConfirmation = p, _tts.Stop));
+
+        _hud = new HudOverlayManager(_state, _guide, _dispatcher);
+
+        _commandBar = new CommandBarWindow(
+            hasRunningTask: () => _orchestrator.HasRunningTask,
+            onSubmit: cmd =>
+            {
+                _wakeStt.CancelPendingCaptureForExternalCommand();
+                _orchestrator.HandleUserCommand(cmd, fromOpenSession: false);
+            },
+            onSteer: note => _orchestrator.InjectSteeringNote(note, fromOpenSession: false),
+            onVoiceTap: () => _wakeStt.TriggerManualListen(),
+            onShowCue: () => _cues.Play(SoundCue.Wake));
+
+        _settings = new SettingsWindow(
+            _state,
+            _secrets,
+            _memory,
+            _tools,
+            _tts,
+            _vision,
+            isEarlybirdAvailable: () => EarlybirdLocalStt.IsAvailableOnDisk(),
+            onOpenCommandBar: () => _commandBar.ShowBar(),
+            onToggleWakeListening: enabled =>
+            {
+                if (enabled) StartWakeListenerSafe();
+                else _wakeStt.Stop();
+                _tray?.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled, _state.IsSessionAwake);
+            },
+            onNewSession: () =>
+            {
+                _orchestrator.ClearSession();
+                _state.ShowReply("Started a new session.", autoHideAfter: 2.0, speak: false);
+            },
+            onRunCommand: cmd =>
+            {
+                _wakeStt.CancelPendingCaptureForExternalCommand();
+                _orchestrator.HandleUserCommand(cmd, fromOpenSession: false);
+            },
+            onEmergencyStop: () => _orchestrator.EmergencyStop(),
+            onDownloadParakeet: () => _ = DownloadParakeetAsync(),
+            onRemoveParakeet: () => _ = RemoveParakeetAsync(),
+            onDownloadSileroVad: () => _ = DownloadSileroVadAsync(),
+            onRefreshPermissions: RefreshPermissionsAndMemory,
+            onQuit: RequestQuit);
+
+        _tray = new TrayIconManager(
+            _state,
+            onToggleSettings: () => _settings.ToggleWindow(),
+            onShowCommandBar: () =>
+            {
+                _settings.HideWindow();
+                _commandBar.ShowBar();
+            },
+            onEmergencyStop: () => _orchestrator.EmergencyStop(),
+            onNewSession: () =>
+            {
+                _orchestrator.ClearSession();
+                _state.ShowReply("Started a new session.", autoHideAfter: 2.0, speak: false);
+            },
+            onQuit: RequestQuit,
+            dispatcher: _dispatcher);
+
+        _memoryPollTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(3)
+        };
+        _memoryPollTimer.Tick += (_, _) =>
+        {
+            if (!_disposed && _settings.IsVisible)
+            {
+                SampleWorkingSetMb();
+                _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam;
+                _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
+                _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+            }
+        };
+
+        WireEvents();
+    }
+
+    public void Start()
+    {
+        if (_disposed) return;
+
+        _state.IsEarlybirdAvailable = EarlybirdLocalStt.IsAvailableOnDisk();
+        _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam;
+        _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
+        _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
+        _state.IsSileroVadInstalled = _silero.IsModelCachedOnDisk;
+        _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+
+        _input.UpdateHotkeys(_state.CommandBarHotkey, _state.AbortHotkey, _state.PushToTalkTrigger);
+        try { _input.StartHardwareMonitor(); }
+        catch (Exception ex) { _state.AppendLog($"Hardware monitor error: {ex.Message}"); }
+
+        _silero.SetEnabled(_state.UseSileroVad);
+        if (_state.UseSileroVad)
+        {
+            try { _silero.WarmLoadIfCached(); } catch { }
+            _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+        }
+
+        RefreshPermissionsAndMemory();
+
+        if (_state.IsWakeListeningEnabled)
+            StartWakeListenerSafe();
+
+        _tray.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled, _state.IsSessionAwake);
+        _tray.RefreshMenuLabels();
+        SyncLiveVisionBuffer();
+        _memoryPollTimer.Start();
+
+        if (!_state.HasAnyPrimaryKey)
+        {
+            _firstRunTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Normal, _dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(250)
+            };
+            _firstRunTimer.Tick += (_, _) =>
+            {
+                _firstRunTimer.Stop();
+                _firstRunTimer = null;
+                if (!_disposed && !_state.HasAnyPrimaryKey)
+                    ShowSettingsWindow();
+            };
+            _firstRunTimer.Start();
+        }
+    }
+
+    private void WireEvents()
+    {
+        _state.RegionLuminanceSampler = rect => _vision.RegionLuminance(rect);
+        _state.ReplySpeakRequested += OnReplySpeakRequested;
+        _state.VoiceReplyDisabled += OnVoiceReplyDisabled;
+        _state.PropertyChanged += OnAppStatePropertyChanged;
+
+        // WakeAndSttController hooks & events
+        _wakeStt.IsTtsSpeaking = () => _tts.IsSpeaking;
+        _wakeStt.StopTtsRequested = _tts.Stop;
+        _wakeStt.LiveDictationAcceptCheck = _ =>
+        {
+            if (_ax.IsSecureInputEnabled()) return false;
+            var front = _ax.GetFrontmostApp();
+            if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid) ||
+                PrivacyAppPolicy.IsSystemSecurityOrSelf(front.AppName, front.Pid) ||
+                PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, _state.ExcludedAppNameSet()))
+            {
+                return false;
+            }
+            return !SafetyGate.TerminalAndScriptingApps.Contains(PrivacyAppPolicy.NormalizeProcessName(front.AppName))
+                   && !SafetyGate.TerminalAndScriptingApps.Contains(PrivacyAppPolicy.NormalizeProcessName(front.ProcessName));
+        };
+
+        _wakeStt.CommandCommitted += OnCommandCommitted;
+        _wakeStt.SteeringNoteReceived += OnSteeringNoteReceived;
+        _wakeStt.EmergencyStopRequested += OnVoiceEmergencyStop;
+        _wakeStt.SleepRequested += OnVoiceSleepRequested;
+        _wakeStt.ConfirmationResolved += OnVoiceConfirmationResolved;
+        _wakeStt.WakeDetected += OnWakeDetected;
+        _wakeStt.SpeculativeTargetDetected += OnSpeculativeTargetDetected;
+        _wakeStt.PerceptionWarmupRequested += OnPerceptionWarmupRequested;
+        _wakeStt.SpeculativeDraftRequested += OnSpeculativeDraftRequested;
+        _wakeStt.SpeculativeDraftCancelled += OnSpeculativeDraftCancelled;
+        _wakeStt.LiveScrollDetected += OnLiveScrollDetected;
+        _wakeStt.LiveDictationStarted += OnLiveDictationStarted;
+        _wakeStt.LiveDictationDelta += OnLiveDictationDelta;
+        _wakeStt.LiveDictationFinished += OnLiveDictationFinished;
+        _wakeStt.SmartDictationCommitted += OnSmartDictationCommitted;
+        _wakeStt.SessionSlept += OnSessionSlept;
+        _wakeStt.SpeechOnsetPrewarm += OnSpeechOnsetPrewarm;
+
+        // IInputInjector events
+        _input.DoubleEscapeAbort += OnDoubleEscapeAbort;
+        _input.ManualWakeHotkey += OnManualWakeHotkey;
+        _input.HumanMouseOverride += OnHumanMouseOverride;
+        _input.CursorGlideFrame += OnCursorGlideFrame;
+        _input.PushToTalkDown += OnPushToTalkDown;
+        _input.PushToTalkUp += OnPushToTalkUp;
+        _input.UserClickObserved += OnUserClickObserved;
+
+        // Local watcher & display configuration changes
+        _watcher.TriggeredCommandWithTrust += OnWatcherTriggeredCommandWithTrust;
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+    }
+
+    private void UnwireEvents()
+    {
+        _state.RegionLuminanceSampler = null;
+        _state.ReplySpeakRequested -= OnReplySpeakRequested;
+        _state.VoiceReplyDisabled -= OnVoiceReplyDisabled;
+        _state.PropertyChanged -= OnAppStatePropertyChanged;
+
+        _wakeStt.IsTtsSpeaking = null;
+        _wakeStt.StopTtsRequested = null;
+        _wakeStt.LiveDictationAcceptCheck = null;
+
+        _wakeStt.CommandCommitted -= OnCommandCommitted;
+        _wakeStt.SteeringNoteReceived -= OnSteeringNoteReceived;
+        _wakeStt.EmergencyStopRequested -= OnVoiceEmergencyStop;
+        _wakeStt.SleepRequested -= OnVoiceSleepRequested;
+        _wakeStt.ConfirmationResolved -= OnVoiceConfirmationResolved;
+        _wakeStt.WakeDetected -= OnWakeDetected;
+        _wakeStt.SpeculativeTargetDetected -= OnSpeculativeTargetDetected;
+        _wakeStt.PerceptionWarmupRequested -= OnPerceptionWarmupRequested;
+        _wakeStt.SpeculativeDraftRequested -= OnSpeculativeDraftRequested;
+        _wakeStt.SpeculativeDraftCancelled -= OnSpeculativeDraftCancelled;
+        _wakeStt.LiveScrollDetected -= OnLiveScrollDetected;
+        _wakeStt.LiveDictationStarted -= OnLiveDictationStarted;
+        _wakeStt.LiveDictationDelta -= OnLiveDictationDelta;
+        _wakeStt.LiveDictationFinished -= OnLiveDictationFinished;
+        _wakeStt.SmartDictationCommitted -= OnSmartDictationCommitted;
+        _wakeStt.SessionSlept -= OnSessionSlept;
+        _wakeStt.SpeechOnsetPrewarm -= OnSpeechOnsetPrewarm;
+
+        _input.DoubleEscapeAbort -= OnDoubleEscapeAbort;
+        _input.ManualWakeHotkey -= OnManualWakeHotkey;
+        _input.HumanMouseOverride -= OnHumanMouseOverride;
+        _input.CursorGlideFrame -= OnCursorGlideFrame;
+        _input.PushToTalkDown -= OnPushToTalkDown;
+        _input.PushToTalkUp -= OnPushToTalkUp;
+        _input.UserClickObserved -= OnUserClickObserved;
+
+        _watcher.TriggeredCommandWithTrust -= OnWatcherTriggeredCommandWithTrust;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+    }
+
+    // WakeAndSttController handlers
+    private void OnCommandCommitted(string command, bool fromOpenSession) => _orchestrator.HandleUserCommand(command, fromOpenSession);
+    private void OnSteeringNoteReceived(string note, bool fromOpenSession) => _orchestrator.InjectSteeringNote(note, fromOpenSession);
+    private void OnVoiceEmergencyStop() => _orchestrator.EmergencyStop();
+    private void OnVoiceSleepRequested() => _orchestrator.SleepListening();
+    private void OnVoiceConfirmationResolved(bool approved) => _safety.ResolveConfirmation(approved, allowSession: false, p => _state.PendingConfirmation = p, _tts.Stop);
+    private void OnWakeDetected() => SyncStatusPillNow();
+    private void OnSpeculativeTargetDetected(SpeculativeTarget target) => _orchestrator.HandleSpeculativeTarget(target);
+    private void OnPerceptionWarmupRequested(string partial) => _orchestrator.WarmTurn1Perception(partial);
+    private void OnSpeculativeDraftRequested(string draft, bool fromOpenSession) => _orchestrator.StartSpeculativeDraft(draft, fromOpenSession);
+    private void OnSpeculativeDraftCancelled() => _orchestrator.CancelSpeculativeDraft();
+    private void OnLiveScrollDetected(LiveScrollCommand cmd) => _orchestrator.PerformLiveScroll(cmd);
+    private void OnLiveDictationStarted(string? targetBox) => _orchestrator.StartLiveDictation(targetBox);
+    private void OnLiveDictationDelta(string delta) => _orchestrator.AppendLiveDictationDelta(delta);
+    private void OnLiveDictationFinished() => _orchestrator.FinishLiveDictation();
+    private void OnSmartDictationCommitted(string cleaned) => _orchestrator.HandleSmartDictation(cleaned);
+    private void OnSpeechOnsetPrewarm() => _orchestrator.PrewarmActiveProvider();
+
+    private void OnSessionSlept()
+    {
+        _vision.PurgeSystemAudio();
+        _vision.StopLiveBuffer();
+        _lastLiveBufferKey = string.Empty;
+        SyncParakeetResidency();
+        SyncStatusPillNow();
+    }
+
+    // IInputInjector handlers
+    private void OnDoubleEscapeAbort()
+    {
+        _commandBar.HideBar(restoreFocus: false);
+        _orchestrator.EmergencyStop();
+    }
+
+    private void OnManualWakeHotkey() => _commandBar.Toggle();
+    private void OnHumanMouseOverride() => _orchestrator.EmergencyStop();
+    private void OnCursorGlideFrame(PointD pt) => _state.ShowAgentCursor(pt, autoHideAfter: 0.70);
+    private void OnPushToTalkDown() => _wakeStt.BeginPushToTalkCapture();
+    private void OnPushToTalkUp() => _wakeStt.EndPushToTalkCapture();
+    private void OnUserClickObserved(PointD pt) => _guide.HandleUserClick(pt);
+
+    // AppState / Watcher / System handlers
+    private void OnReplySpeakRequested(string text, bool allowBargeIn)
+    {
+        var voice = _state.VoiceReplyChoice;
+        if (voice == DarianVoiceChoice.Off) return;
+        _tts.Speak(text, voice, allowBargeIn, _wakeStt.SetOutputSpeechMuted, _wakeStt.SetTtsBargeInActive);
+    }
+
+    private void OnVoiceReplyDisabled() => _tts.Stop();
+
+    private void OnWatcherTriggeredCommandWithTrust(string cmd, bool fromUntrustedPlan)
+    {
+        _wakeStt.CancelPendingCaptureForExternalCommand();
+        _orchestrator.HandleWatcherTriggeredCommand(cmd, fromUntrustedPlan);
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        _hud.RebuildOverlays();
+        _statusPill.SyncNow();
+    }
+
+    private void OnAppStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(AppState.Phase):
+                _vision.SetActingHighFps(_state.Phase == JarvisPhase.Acting);
+                _tray.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled, _state.IsSessionAwake);
+                break;
+
+            case nameof(AppState.IsWakeListeningEnabled):
+                _tray.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled, _state.IsSessionAwake);
+                break;
+
+            case nameof(AppState.IsSessionAwake):
+                _tray.UpdatePhase(_state.Phase, _state.IsWakeListeningEnabled, _state.IsSessionAwake);
+                SyncLiveVisionBuffer();
+                SyncParakeetResidency();
+                break;
+
+            case nameof(AppState.EnablePrivacyShield):
+            case nameof(AppState.ExcludedPrivacyApps):
+            {
+                var excluded = _state.ExcludedAppNameSet();
+                _vision.UpdateExcludedApps(excluded);
+                ((WindowsAccessibilityEngine)_ax).UpdateExcludedApps(excluded);
+                SyncLiveVisionBuffer();
+                break;
+            }
+
+            case nameof(AppState.EnableSystemAudioEar):
+            case nameof(AppState.SystemAudioBufferSeconds):
+                if (!_state.EnableSystemAudioEar)
+                    _vision.PurgeSystemAudio();
+                SyncLiveVisionBuffer();
+                break;
+
+            case nameof(AppState.UseSileroVad):
+                _silero.SetEnabled(_state.UseSileroVad);
+                if (_state.UseSileroVad) _silero.WarmLoadIfCached();
+                _state.IsSileroVadInstalled = _silero.IsModelCachedOnDisk;
+                _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+                break;
+
+            case nameof(AppState.CommandBarHotkey):
+            case nameof(AppState.AbortHotkey):
+            case nameof(AppState.PushToTalkTrigger):
+                _input.UpdateHotkeys(_state.CommandBarHotkey, _state.AbortHotkey, _state.PushToTalkTrigger);
+                _tray.RefreshMenuLabels();
+                break;
+
+            case nameof(AppState.SttMode):
+                if (_state.SttMode != STTProviderMode.Earlybird)
+                {
+                    _ = _earlybird.UnloadFromMemoryAsync().ContinueWith(_ =>
+                        _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam);
+                }
+                _wakeStt.SyncSttMode();
+                SyncParakeetResidency();
+                break;
+        }
+    }
+
+    private void SyncLiveVisionBuffer()
+    {
+        if (!_state.IsSessionAwake)
+        {
+            if (_lastLiveBufferKey.Length > 0)
+            {
+                _lastLiveBufferKey = string.Empty;
+                _vision.StopLiveBuffer();
+            }
+            return;
+        }
+
+        string key = $"{(_state.EnableSystemAudioEar ? 1 : 0)}|{_state.SystemAudioBufferSeconds}|{(_state.EnablePrivacyShield ? _state.ExcludedPrivacyApps : string.Empty)}";
+        if (_lastLiveBufferKey == key) return;
+        _lastLiveBufferKey = key;
+
+        try
+        {
+            _vision.StartLiveBuffer(_state.EnableSystemAudioEar, _state.SystemAudioBufferSeconds, _state.ExcludedAppNameSet());
+        }
+        catch (Exception ex)
+        {
+            _state.AppendLog($"Live buffer error: {ex.Message}");
+        }
+    }
+
+    private void SyncParakeetResidency()
+    {
+        bool shouldLoad = _state.IsSessionAwake
+                          && _state.SttMode is STTProviderMode.Parakeet or STTProviderMode.Earlybird
+                          && _parakeet.IsModelDownloaded;
+        if (shouldLoad == _lastParakeetShouldLoad) return;
+        _lastParakeetShouldLoad = shouldLoad;
+
+        if (shouldLoad)
+        {
+            _ = _parakeet.WarmLoadIfInstalledAsync().ContinueWith(_ =>
+                _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam);
+        }
+        else
+        {
+            _ = _parakeet.UnloadFromMemoryAsync().ContinueWith(_ =>
+                _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam);
+        }
+    }
+
+    private void StartWakeListenerSafe()
+    {
+        try
+        {
+            _wakeStt.Start();
+            _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam;
+            _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+        }
+        catch (Exception ex)
+        {
+            _state.AppendLog($"Audio capture start failed: {ex.Message}");
+        }
+    }
+
+    private void RefreshPermissionsAndMemory()
+    {
+        try
+        {
+            var perms = _tools.CheckPermissions();
+            _state.Permissions = perms with
+            {
+                Accessibility = _ax.HasPermission && perms.Accessibility,
+                ScreenRecording = _vision.HasPermission && perms.ScreenRecording
+            };
+        }
+        catch
+        {
+            _state.Permissions = new PermissionStatus(
+                Microphone: true,
+                SpeechRecognition: true,
+                Accessibility: _ax.HasPermission,
+                ScreenRecording: _vision.HasPermission);
+        }
+
+        _state.IsEarlybirdAvailable = EarlybirdLocalStt.IsAvailableOnDisk();
+        _state.IsEarlybirdLoadedInRam = _earlybird.IsLoadedInRam;
+        _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
+        _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
+        _state.IsSileroVadInstalled = _silero.IsModelCachedOnDisk;
+        _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+        SampleWorkingSetMb();
+    }
+
+    private void SampleWorkingSetMb()
+    {
+        try
+        {
+            using var proc = Process.GetCurrentProcess();
+            _state.PopoverMetrics.MemoryMb = (int)(proc.WorkingSet64 / (1024L * 1024L));
+        }
+        catch { }
+    }
+
+    private async Task StopScreenRecordingAsync()
+    {
+        try
+        {
+            var path = await _recorder.StopRecordingAsync().ConfigureAwait(false);
+            _state.IsScreenRecording = false;
+            _state.ScreenRecordingCountdown = null;
+            if (!string.IsNullOrEmpty(path))
+                _state.ShowReply($"Saved recording: {System.IO.Path.GetFileName(path)}", autoHideAfter: 3.5);
+            SyncStatusPillNow();
+        }
+        catch (Exception ex)
+        {
+            _state.AppendLog($"Stop recording error: {ex.Message}");
+        }
+    }
+
+    private async Task DownloadParakeetAsync()
+    {
+        if (_state.IsParakeetDownloading) return;
+        _state.IsParakeetDownloading = true;
+        _state.ParakeetStatusNote = "Downloading Parakeet accuracy pack\u2026";
+        try
+        {
+            var progress = new Progress<string>(msg => _state.ParakeetStatusNote = msg);
+            bool ok = await _parakeet.DownloadModelAsync(progress).ConfigureAwait(false);
+            _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
+            _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
+            _state.ParakeetStatusNote = ok ? "Parakeet installed ($0 offline)." : "Parakeet download failed.";
+            if (ok) SyncParakeetResidency();
+        }
+        catch (Exception ex)
+        {
+            _state.ParakeetStatusNote = $"Download failed: {ex.Message}";
+        }
+        finally
+        {
+            _state.IsParakeetDownloading = false;
+        }
+    }
+
+    private async Task RemoveParakeetAsync()
+    {
+        try
+        {
+            await _parakeet.UnloadFromMemoryAsync().ConfigureAwait(false);
+            _parakeet.RemoveDownloadedModel();
+            _lastParakeetShouldLoad = false;
+            _state.IsParakeetInstalled = false;
+            _state.IsParakeetLoadedInRam = false;
+            _state.ParakeetStatusNote = "Parakeet model removed.";
+        }
+        catch (Exception ex)
+        {
+            _state.ParakeetStatusNote = $"Remove failed: {ex.Message}";
+        }
+    }
+
+    private async Task DownloadSileroVadAsync()
+    {
+        if (_state.IsSileroVadDownloading) return;
+        _state.IsSileroVadDownloading = true;
+        try
+        {
+            var progress = new Progress<string>(msg => _state.AppendLog($"Silero VAD: {msg}"));
+            bool ok = await _silero.DownloadAndLoadAsync(progress).ConfigureAwait(false);
+            _state.IsSileroVadInstalled = _silero.IsModelCachedOnDisk;
+            _state.IsSileroVadLoaded = _silero.IsReadyForAudioTap;
+            _state.AppendLog(ok ? "Silero VAD ready." : "Silero VAD download failed.");
+        }
+        catch (Exception ex)
+        {
+            _state.AppendLog($"Silero VAD download failed: {ex.Message}");
+        }
+        finally
+        {
+            _state.IsSileroVadDownloading = false;
+        }
+    }
+
+    // MARK: - IOverlayHost
+
+    public void CloseSettingsPopover() => _settings.HideWindow();
+
+    public void RecordCommandHistory(string command) => _commandBar.RecordHistory(command);
+
+    public Task<T> WithStatusPillDodgeAsync<T>(PointD globalPoint, Func<Task<T>> action) =>
+        _statusPill.WithTemporaryDodgeAsync(globalPoint, action);
+
+    public void SyncStatusPillNow() => _statusPill.SyncNow();
+
+    public void RunOnUiThread(Action action)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
+        if (_dispatcher.CheckAccess()) action();
+        else _dispatcher.BeginInvoke(action);
+    }
+
+    public void ShowSettingsWindow() => _settings.ShowWindow();
+
+    public void ToggleCommandBar() => _commandBar.Toggle();
+
+    public void RequestQuit() => RunOnUiThread(Shutdown);
+
+    // MARK: - Shutdown & Disposal
+
+    public void Shutdown()
+    {
+        if (Interlocked.Exchange(ref _shutdownStarted, 1) != 0) return;
+
+        CleanupResources();
+
+        try
+        {
+            if (!_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+            {
+                if (_dispatcher.CheckAccess()) _app.Shutdown(0);
+                else _dispatcher.BeginInvoke(new Action(() => _app.Shutdown(0)));
+            }
+        }
+        catch { }
+    }
+
+    private void CleanupResources()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        try { _memoryPollTimer.Stop(); } catch { }
+        try { _firstRunTimer?.Stop(); _firstRunTimer = null; } catch { }
+        UnwireEvents();
+
+        try { _tts.Stop(); } catch { }
+        try { _watcher.StopWatcher(silent: true); } catch { }
+        try { _guide.Stop(completed: false); } catch { }
+        if (_recorder.IsRecording || _recorder.CountdownSeconds is > 0)
+        {
+            try { _recorder.StopRecordingAsync().Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
+        try { _wakeStt.Stop(); } catch { }
+        try { _input.StopHardwareMonitor(); } catch { }
+        try { _vision.PurgeSystemAudio(); _vision.StopLiveBuffer(); } catch { }
+        try { _earlybird.StopAndSuppress(); _ = _earlybird.UnloadFromMemoryAsync(); } catch { }
+        try { _ = _parakeet.UnloadFromMemoryAsync(); } catch { }
+
+        try { _tray.Dispose(); } catch { }
+        try { _commandBar.Dispose(); } catch { }
+        try { _statusPill.HideImmediately(); _statusPill.Dispose(); } catch { }
+        try { _hud.Dispose(); } catch { }
+        try { _settings.Dispose(); } catch { }
+
+        try { _orchestrator.Dispose(); } catch { }
+        try { _wakeStt.Dispose(); } catch { }
+        try { _guide.Dispose(); } catch { }
+        try { _watcher.Dispose(); } catch { }
+        try { _silero.Dispose(); } catch { }
+        try { _parakeet.Dispose(); } catch { }
+        try { _windowsSpeech.Dispose(); } catch { }
+        try { _tts.Dispose(); } catch { }
+        try { _cues.Dispose(); } catch { }
+        try { _capture.Dispose(); } catch { }
+        try { (_recorder as IDisposable)?.Dispose(); } catch { }
+        try { (_tools as IDisposable)?.Dispose(); } catch { }
+        try { _vision.Dispose(); } catch { }
+        try { _input.Dispose(); } catch { }
+
+        try { _state.FlushLogNow(); } catch { }
+    }
+
+    public void Dispose()
+    {
+        CleanupResources();
+    }
+}

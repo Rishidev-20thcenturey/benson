@@ -1,0 +1,2273 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Benson.Core.Abstractions;
+using Benson.Core.Brain;
+using Benson.Core.MCP;
+using Benson.Core.Models;
+using Benson.Core.Security;
+using Benson.Core.State;
+using Benson.Windows.Hands;
+using Wpf = System.Windows;
+using WpfControls = System.Windows.Controls;
+using WpfData = System.Windows.Data;
+using WpfInput = System.Windows.Input;
+using WpfMedia = System.Windows.Media;
+using WpfPrimitives = System.Windows.Controls.Primitives;
+using WpfShapes = System.Windows.Shapes;
+using WpfThreading = System.Windows.Threading;
+
+namespace Benson.Windows.UI;
+
+/// <summary>
+/// Sleek dark 444×600 borderless rounded Settings popover window docked above the Windows taskbar.
+/// Mirrors SettingsView.swift cards and reports visibility/frame into AppState.PopoverMetrics.
+/// </summary>
+public sealed class SettingsWindow : Wpf.Window, IDisposable
+{
+    private const double PopoverWidth = 444.0;
+    private const double PopoverHeight = 600.0;
+    private const int MaxOllamaResponseBytes = 1024 * 1024;
+    private const string OllamaBaseUrl = "http://127.0.0.1:11434/v1";
+    private const string OllamaTagsUrl = "http://127.0.0.1:11434/api/tags";
+
+    private static readonly HttpClient OllamaHttp = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseProxy = false,
+        ConnectTimeout = TimeSpan.FromSeconds(2)
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(5)
+    };
+
+    private readonly AppState _appState;
+    private readonly ISecretStore _secrets;
+    private readonly JarvisMemoryStore _memory;
+    private readonly ISystemToolsEngine _tools;
+    private readonly ITtsPlayer _tts;
+    private readonly IScreenVisionEngine _vision;
+    private readonly Func<bool> _isEarlybirdAvailable;
+    private readonly Action _onOpenCommandBar;
+    private readonly Action<bool> _onToggleWakeListening;
+    private readonly Action _onNewSession;
+    private readonly Action<string> _onRunCommand;
+    private readonly Action _onEmergencyStop;
+    private readonly Action _onDownloadParakeet;
+    private readonly Action _onRemoveParakeet;
+    private readonly Action _onDownloadSileroVad;
+    private readonly Action _onRefreshPermissions;
+    private readonly Action _onQuit;
+
+    // Header
+    private readonly WpfShapes.Ellipse _statusDot;
+    private readonly WpfControls.Border _usageCapsule;
+    private readonly WpfControls.TextBlock _usageCapsuleText;
+    private readonly WpfControls.TextBlock _subtitleText;
+    private readonly WpfControls.CheckBox _wakeToggle;
+    private readonly WpfControls.Button _cmdBarButton;
+
+    // Session bar
+    private readonly WpfControls.TextBlock _sessionIcon;
+    private readonly WpfControls.TextBlock _sessionLabel;
+    private readonly WpfControls.Button _clearDrawingsBtn;
+    private readonly WpfControls.Button _newSessionBtn;
+
+    // API Keys card
+    private readonly Dictionary<LLMProviderChoice, WpfControls.Button> _providerButtons = [];
+    private readonly WpfControls.Border _modelBadge;
+    private readonly WpfControls.TextBlock _modelBadgeText;
+    private readonly KeyRowControls _anthropicKeyRow;
+    private readonly KeyRowControls _openAIKeyRow;
+    private readonly WpfControls.StackPanel _customKeyCardPanel;
+    private readonly KeyRowControls _customKeyCardRow;
+    private readonly WpfControls.TextBlock _keyStatusNote;
+    private readonly Dictionary<ReasoningEffortLevel, WpfControls.Button> _effortButtons = [];
+
+    // Listening & Privacy card
+    private readonly WpfControls.TextBox _wakeWordBox;
+    private readonly WpfControls.ProgressBar _micBar;
+    private readonly WpfControls.TextBlock _micIcon;
+    private readonly WpfControls.TextBlock _lastHeardText;
+    private readonly WpfControls.TextBlock _localVoiceStatusText;
+    private readonly WpfControls.Button _addParakeetBtn;
+    private readonly WpfControls.Button _removeParakeetBtn;
+    private readonly WpfControls.TextBlock _parakeetNoteText;
+    private readonly Dictionary<DarianVoiceChoice, WpfControls.Button> _voiceButtons = [];
+    private readonly WpfControls.Button _voicePreviewBtn;
+    private readonly WpfControls.TextBlock _voiceNoteText;
+    private readonly WpfControls.CheckBox _backgroundModeToggle;
+    private readonly WpfControls.CheckBox _privacyShieldToggle;
+    private readonly WpfControls.TextBlock _privacySubtitleText;
+    private readonly WpfControls.StackPanel _blockedAppsSection;
+    private readonly WpfControls.WrapPanel _blockedAppsWrap;
+    private readonly WpfControls.TextBox _addBlockedAppBox;
+    private string _lastBlockedAppsCsv = "\0";
+
+    // Permissions & Quick Command card
+    private readonly PermPillControls _permMic;
+    private readonly PermPillControls _permSpeech;
+    private readonly PermPillControls _permAx;
+    private readonly PermPillControls _permScreen;
+    private readonly WpfControls.TextBox _manualCmdBox;
+    private readonly WpfControls.TextBlock _manualCmdPlaceholder;
+    private readonly WpfControls.Button _stopCmdBtn;
+    private readonly WpfControls.TextBlock _hotkeyHintText;
+
+    // Advanced Expander
+    private readonly WpfControls.CheckBox _useCustomEndpointToggle;
+    private readonly WpfControls.StackPanel _customEndpointPanel;
+    private readonly WpfControls.Button _presetOllamaBtn;
+    private readonly WpfControls.Button _presetLmStudioBtn;
+    private readonly WpfControls.Button _presetOpenRouterBtn;
+    private readonly WpfControls.Button _detectOllamaBtn;
+    private readonly WpfControls.WrapPanel _ollamaModelsWrap;
+    private readonly WpfControls.TextBlock _ollamaStatusText;
+    private readonly WpfControls.TextBox _customBaseUrlBox;
+    private readonly WpfControls.TextBox _customModelIdBox;
+    private readonly KeyRowControls _customKeyAdvRow;
+    private readonly KeyRowControls _geminiKeyRow;
+    private readonly WpfControls.TextBlock _geminiNoteText;
+    private readonly KeyRowControls _jevKeyRow;
+    private readonly WpfControls.TextBlock _jevNoteText;
+    private readonly WpfControls.CheckBox _autoEffortToggle;
+    private readonly WpfControls.CheckBox _chimesToggle;
+    private readonly WpfControls.Grid _bargeInRow;
+    private readonly WpfControls.CheckBox _bargeInToggle;
+    private readonly WpfControls.CheckBox _sileroToggle;
+    private readonly WpfControls.TextBlock _sileroSubtitleText;
+    private readonly WpfControls.Button _downloadSileroBtn;
+    private readonly WpfControls.ComboBox _pttTriggerCombo;
+    private readonly WpfControls.Grid _pttModeRow;
+    private readonly WpfControls.ComboBox _pttModeCombo;
+    private readonly WpfControls.CheckBox _activeWindowCropToggle;
+    private readonly WpfControls.TextBlock _historyTurnsLabel;
+    private readonly WpfControls.CheckBox _shellScriptsToggle;
+    private readonly WpfControls.CheckBox _browserCdpToggle;
+    private readonly WpfControls.TextBox _cdpPortBox;
+    private readonly WpfControls.CheckBox _confirmRiskyToggle;
+    private readonly WpfControls.CheckBox _stealthToggle;
+    private readonly WpfControls.ComboBox _cmdBarHotkeyCombo;
+    private readonly WpfControls.ComboBox _abortHotkeyCombo;
+    private readonly WpfControls.CheckBox _systemAudioEarToggle;
+    private readonly WpfControls.Grid _systemAudioBufferRow;
+    private readonly Dictionary<int, WpfControls.Button> _bufferButtons = [];
+    private readonly WpfControls.TextBlock _memorySubtitleText;
+    private readonly WpfControls.Button _copyMcpBtn;
+    private readonly WpfControls.TextBlock _footerInfoText;
+    private readonly WpfControls.Button _reset30dBtn;
+    private readonly WpfControls.Button _clearLogBtn;
+    private readonly WpfControls.Border _logBoxBorder;
+    private readonly WpfControls.TextBlock _logBoxText;
+
+    private readonly string _versionString;
+    private readonly string _defaultBrowser;
+    private bool _isSyncing;
+    private bool _suppressDeactivateHide;
+    private bool _hasBeenPositioned;
+    private bool _isDetectingOllama;
+    private bool _disposed;
+
+    public SettingsWindow(
+        AppState appState,
+        ISecretStore secrets,
+        JarvisMemoryStore memory,
+        ISystemToolsEngine tools,
+        ITtsPlayer tts,
+        IScreenVisionEngine vision,
+        Func<bool> isEarlybirdAvailable,
+        Action onOpenCommandBar,
+        Action<bool> onToggleWakeListening,
+        Action onNewSession,
+        Action<string> onRunCommand,
+        Action onEmergencyStop,
+        Action onDownloadParakeet,
+        Action onRemoveParakeet,
+        Action onDownloadSileroVad,
+        Action onRefreshPermissions,
+        Action onQuit)
+    {
+        _appState = appState;
+        _secrets = secrets;
+        _memory = memory;
+        _tools = tools;
+        _tts = tts;
+        _vision = vision;
+        _isEarlybirdAvailable = isEarlybirdAvailable;
+        _onOpenCommandBar = onOpenCommandBar;
+        _onToggleWakeListening = onToggleWakeListening;
+        _onNewSession = onNewSession;
+        _onRunCommand = onRunCommand;
+        _onEmergencyStop = onEmergencyStop;
+        _onDownloadParakeet = onDownloadParakeet;
+        _onRemoveParakeet = onRemoveParakeet;
+        _onDownloadSileroVad = onDownloadSileroVad;
+        _onRefreshPermissions = onRefreshPermissions;
+        _onQuit = onQuit;
+
+        var ver = Assembly.GetExecutingAssembly().GetName().Version;
+        _versionString = ver is not null ? $"v{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "v0.5.0";
+        _defaultBrowser = SafeDefaultBrowser();
+
+        Title = "Benson Settings";
+        Width = PopoverWidth;
+        Height = PopoverHeight;
+        AllowsTransparency = true;
+        WindowStyle = Wpf.WindowStyle.None;
+        Background = WpfHelpers.TransparentBrush;
+        Topmost = true;
+        ShowInTaskbar = false;
+        ResizeMode = Wpf.ResizeMode.NoResize;
+        FontFamily = WpfHelpers.UiFont;
+        Foreground = WpfHelpers.TextPrimaryBrush;
+
+        WpfHelpers.ApplyOverlayWindowStyles(this, clickThrough: false, noActivate: false);
+        WpfHelpers.SetStealthExcludeFromCapture(this, true);
+
+        var contentStack = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Vertical,
+            Margin = new Wpf.Thickness(15, 14, 15, 16)
+        };
+
+        // 1. Header
+        var header = BuildHeader(out _statusDot, out _usageCapsule, out _usageCapsuleText, out _subtitleText, out _cmdBarButton, out _wakeToggle);
+        header.Margin = new Wpf.Thickness(0, 0, 0, 10);
+        contentStack.Children.Add(header);
+
+        // 2. Session bar
+        var sessionBar = BuildSessionBar(out _sessionIcon, out _sessionLabel, out _clearDrawingsBtn, out _newSessionBtn);
+        sessionBar.Margin = new Wpf.Thickness(0, 0, 0, 10);
+        contentStack.Children.Add(sessionBar);
+
+        // 3. API Keys card
+        var apiCard = BuildApiCard(out _modelBadge, out _modelBadgeText, out _anthropicKeyRow, out _openAIKeyRow, out _customKeyCardPanel, out _customKeyCardRow, out _keyStatusNote);
+        apiCard.Margin = new Wpf.Thickness(0, 0, 0, 10);
+        contentStack.Children.Add(apiCard);
+
+        // 4. Listening & Privacy card
+        var listeningCard = BuildListeningAndPrivacyCard(
+            out _wakeWordBox, out _micIcon, out _micBar, out _lastHeardText,
+            out _localVoiceStatusText, out _addParakeetBtn, out _removeParakeetBtn, out _parakeetNoteText,
+            out _voicePreviewBtn, out _voiceNoteText,
+            out _backgroundModeToggle, out _privacyShieldToggle, out _privacySubtitleText,
+            out _blockedAppsSection, out _blockedAppsWrap, out _addBlockedAppBox);
+        listeningCard.Margin = new Wpf.Thickness(0, 0, 0, 10);
+        contentStack.Children.Add(listeningCard);
+
+        // 5. Permissions & Quick Command card
+        var permCard = BuildPermissionsAndCommandCard(
+            out _permMic, out _permSpeech, out _permAx, out _permScreen,
+            out _manualCmdBox, out _manualCmdPlaceholder, out _stopCmdBtn, out _hotkeyHintText);
+        permCard.Margin = new Wpf.Thickness(0, 0, 0, 10);
+        contentStack.Children.Add(permCard);
+
+        // 6. Collapsible Advanced & Activity Log Expander
+        var advanced = BuildAdvancedExpander(
+            out _useCustomEndpointToggle, out _customEndpointPanel,
+            out _presetOllamaBtn, out _presetLmStudioBtn, out _presetOpenRouterBtn,
+            out _detectOllamaBtn, out _ollamaModelsWrap, out _ollamaStatusText,
+            out _customBaseUrlBox, out _customModelIdBox, out _customKeyAdvRow,
+            out _geminiKeyRow, out _geminiNoteText, out _jevKeyRow, out _jevNoteText,
+            out _autoEffortToggle, out _chimesToggle, out _bargeInRow, out _bargeInToggle,
+            out _sileroToggle, out _sileroSubtitleText, out _downloadSileroBtn,
+            out _pttTriggerCombo, out _pttModeRow, out _pttModeCombo,
+            out _activeWindowCropToggle, out _historyTurnsLabel, out _shellScriptsToggle,
+            out _browserCdpToggle, out _cdpPortBox, out _confirmRiskyToggle, out _stealthToggle,
+            out _cmdBarHotkeyCombo, out _abortHotkeyCombo,
+            out _systemAudioEarToggle, out _systemAudioBufferRow,
+            out _memorySubtitleText, out _copyMcpBtn,
+            out _footerInfoText, out _reset30dBtn, out _clearLogBtn,
+            out _logBoxBorder, out _logBoxText);
+        contentStack.Children.Add(advanced);
+
+        var scroll = new WpfControls.ScrollViewer
+        {
+            Content = contentStack,
+            VerticalScrollBarVisibility = WpfControls.ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = WpfControls.ScrollBarVisibility.Disabled,
+            PanningMode = WpfControls.PanningMode.VerticalOnly,
+            CanContentScroll = false
+        };
+
+        var outer = new WpfControls.Border
+        {
+            Background = WpfHelpers.HexBrush("#F714161B"),
+            BorderBrush = WpfHelpers.HexBrush("#2AFFFFFF"),
+            BorderThickness = new Wpf.Thickness(1),
+            CornerRadius = new Wpf.CornerRadius(14),
+            SnapsToDevicePixels = true,
+            Child = scroll
+        };
+
+        // Keep window draggable from the header area without blocking buttons/toggles
+        header.Background = WpfHelpers.TransparentBrush;
+        header.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ButtonState == WpfInput.MouseButtonState.Pressed)
+            {
+                try { DragMove(); } catch { }
+            }
+        };
+
+        Content = outer;
+
+        LocationChanged += (_, _) =>
+        {
+            if (IsVisible) _appState.PopoverMetrics.SetPopoverVisible(true, CurrentDipFrame());
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (IsVisible)
+            {
+                _appState.PopoverMetrics.SetPopoverVisible(true, CurrentDipFrame());
+            }
+            else
+            {
+                _appState.PopoverMetrics.SetPopoverVisible(false, null);
+            }
+        };
+        Deactivated += (_, _) =>
+        {
+            if (!_suppressDeactivateHide && IsVisible)
+                HideWindow();
+        };
+        Closing += (_, e) =>
+        {
+            if (!_disposed)
+            {
+                e.Cancel = true;
+                HideWindow();
+            }
+        };
+
+        _appState.PropertyChanged += OnAppStatePropertyChanged;
+        _appState.DrawingsChanged += OnDrawingsChanged;
+        _appState.LogChanged += OnLogChanged;
+        _appState.PopoverMetrics.PropertyChanged += OnPopoverMetricsChanged;
+
+        WpfHelpers.EnsureWindowHandle(this);
+        SyncAllFromState();
+        SyncMetricsFromState();
+        SyncLogFromState();
+    }
+
+    public void ToggleWindow()
+    {
+        RunOnUi(() =>
+        {
+            if (IsVisible) HideWindow();
+            else ShowWindow();
+        });
+    }
+
+    public void ShowWindow()
+    {
+        RunOnUi(() =>
+        {
+            if (_disposed) return;
+
+            _appState.RefreshSecretStatus();
+            _appState.IsEarlybirdAvailable = _isEarlybirdAvailable();
+            _onRefreshPermissions();
+            SyncAllFromState();
+            SyncMetricsFromState();
+            SyncLogFromState();
+
+            if (!_hasBeenPositioned || !IsPositionOnAnyScreen())
+            {
+                DockNearBottomRight();
+                _hasBeenPositioned = true;
+            }
+
+            _suppressDeactivateHide = true;
+            try
+            {
+                Show();
+                WpfHelpers.SetStealthExcludeFromCapture(this, true);
+                Topmost = true;
+                Activate();
+                _appState.PopoverMetrics.SetPopoverVisible(true, CurrentDipFrame());
+            }
+            finally
+            {
+                Dispatcher.BeginInvoke(WpfThreading.DispatcherPriority.Background, new Action(() =>
+                {
+                    _suppressDeactivateHide = false;
+                }));
+            }
+        });
+    }
+
+    public void HideWindow()
+    {
+        RunOnUi(() =>
+        {
+            if (_disposed) return;
+            ClearAllPasswordBoxes();
+            if (IsVisible) Hide();
+            _appState.PopoverMetrics.SetPopoverVisible(false, null);
+        });
+    }
+
+    protected override void OnDpiChanged(Wpf.DpiScale oldDpi, Wpf.DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (!_disposed)
+            WpfHelpers.SetStealthExcludeFromCapture(this, true);
+    }
+
+    private void ClearAllPasswordBoxes()
+    {
+        _anthropicKeyRow.Box.Clear();
+        _openAIKeyRow.Box.Clear();
+        _customKeyCardRow.Box.Clear();
+        _customKeyAdvRow.Box.Clear();
+        _geminiKeyRow.Box.Clear();
+        _jevKeyRow.Box.Clear();
+    }
+
+    private void DockNearBottomRight()
+    {
+        var primary = WpfHelpers.GetPrimaryScreenInfo();
+        var wa = primary.DipWorkArea;
+        Left = Math.Max(wa.Left + 8, wa.Right - PopoverWidth - 12);
+        Top = Math.Max(wa.Top + 8, wa.Bottom - PopoverHeight - 12);
+    }
+
+    private bool IsPositionOnAnyScreen()
+    {
+        var pt = new PointD(Left + PopoverWidth * 0.5, Top + 40);
+        return WpfHelpers.GetAllScreensDipBounds().Any(b => b.Contains(pt));
+    }
+
+    private RectD CurrentDipFrame() => WpfHelpers.GetWindowPhysicalBounds(this);
+
+    private string SafeDefaultBrowser()
+    {
+        try
+        {
+            var b = _tools.DefaultBrowserName();
+            return string.IsNullOrWhiteSpace(b) ? "Default" : b;
+        }
+        catch { return "Default"; }
+    }
+
+    // MARK: - Event Listeners
+
+    private void OnAppStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(AppState.GetRecentLog)) return;
+        RunOnUi(SyncAllFromState);
+    }
+
+    private void OnDrawingsChanged() => RunOnUi(SyncAllFromState);
+    private void OnLogChanged() => RunOnUi(SyncLogFromState);
+
+    private void OnPopoverMetricsChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        RunOnUi(SyncMetricsFromState);
+    }
+
+    // MARK: - Sync From State
+
+    private void SyncAllFromState()
+    {
+        if (_disposed) return;
+        _isSyncing = true;
+        try
+        {
+            // Header
+            var dotColor = ResolveStatusColor();
+            _statusDot.Fill = WpfHelpers.BrushOf(dotColor);
+            _statusDot.Effect = WpfHelpers.MakeShadow(blurRadius: 8, shadowDepth: 0, opacity: 0.7, color: dotColor);
+
+            var monthly = _appState.MonthlyUsageStats;
+            bool hasMonthly = monthly.TotalInputTokens > 0 || monthly.TotalCachedReadTokens > 0 || monthly.TotalEstimatedUsd > 0;
+            _usageCapsule.Visibility = hasMonthly ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            if (hasMonthly)
+            {
+                _usageCapsuleText.Text = $"{monthly.FormattedCost} / 30d \u00B7 {monthly.CacheHitPercent}% cached";
+                _usageCapsule.ToolTip = $"Last 30 days: {monthly.FormattedCost} \u00B7 Session: {_appState.UsageStats.FormattedCost} \u00B7 {monthly.CacheHitPercent}% cached";
+            }
+
+            _cmdBarButton.ToolTip = $"Open Command Bar ({_appState.CommandBarHotkey.DisplayName()})";
+            _wakeToggle.IsChecked = _appState.IsWakeListeningEnabled;
+            SyncSubtitle();
+
+            // Session bar
+            int turns = Math.Max(1, _appState.SessionTurnCount / 2);
+            bool hasHistory = _appState.SessionTurnCount > 0;
+            _sessionIcon.Text = hasHistory ? "\uD83D\uDCAC" : "\u2726";
+            _sessionIcon.Foreground = hasHistory ? WpfHelpers.AccentBlueBrush : WpfHelpers.TextSecondaryBrush;
+            _sessionLabel.Text = hasHistory ? $"Session active \u00B7 {turns} {(turns == 1 ? "turn" : "turns")}" : "Fresh session ready";
+            _sessionLabel.Foreground = hasHistory ? WpfHelpers.TextPrimaryBrush : WpfHelpers.TextSecondaryBrush;
+            _clearDrawingsBtn.Visibility = _appState.Drawings.Count > 0 ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _newSessionBtn.Background = hasHistory ? WpfHelpers.AccentBlueBrush : WpfHelpers.HexBrush("#1CFFFFFF");
+
+            // Provider selector
+            var provider = _appState.ProviderChoice == LLMProviderChoice.Auto ? LLMProviderChoice.Anthropic : _appState.ProviderChoice;
+            foreach (var (choice, btn) in _providerButtons)
+                ApplySegmentStyle(btn, choice == provider);
+
+            _anthropicKeyRow.Row.Visibility = provider == LLMProviderChoice.Anthropic ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _openAIKeyRow.Row.Visibility = provider == LLMProviderChoice.OpenAI ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _customKeyCardPanel.Visibility = provider == LLMProviderChoice.Custom ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+
+            if (provider == LLMProviderChoice.Anthropic)
+            {
+                _modelBadgeText.Text = "Claude Haiku 5.5";
+                _modelBadge.Background = WpfHelpers.HexBrush("#243A9BFF");
+            }
+            else if (provider == LLMProviderChoice.OpenAI)
+            {
+                _modelBadgeText.Text = "GPT-6.1 Luna";
+                _modelBadge.Background = WpfHelpers.HexBrush("#18FFFFFF");
+            }
+            else
+            {
+                _modelBadgeText.Text = string.IsNullOrWhiteSpace(_appState.CustomModelId) ? _appState.CustomBaseUrl : _appState.CustomModelId;
+                _modelBadge.Background = WpfHelpers.HexBrush("#18FFFFFF");
+            }
+
+            UpdateKeyRow(_anthropicKeyRow, _appState.HasAnthropicKey, "sk-ant-...");
+            UpdateKeyRow(_openAIKeyRow, _appState.HasOpenAIKey, "sk-...");
+            UpdateKeyRow(_customKeyCardRow, _appState.HasCustomKey, "Optional for localhost Ollama");
+            UpdateKeyRow(_customKeyAdvRow, _appState.HasCustomKey, "Optional for localhost Ollama");
+            UpdateKeyRow(_geminiKeyRow, _appState.HasGeminiDecisionKey, "Optional Google AI Studio key");
+            UpdateKeyRow(_jevKeyRow, _appState.HasJevKey, "Optional Jev API key");
+
+            foreach (var (level, btn) in _effortButtons)
+                ApplySegmentStyle(btn, level == _appState.ReasoningEffort);
+
+            // Listening & Privacy
+            if (!_wakeWordBox.IsKeyboardFocusWithin && _wakeWordBox.Text != _appState.WakeWord)
+                _wakeWordBox.Text = _appState.WakeWord;
+
+            if (!_appState.IsEarlybirdAvailable)
+            {
+                _localVoiceStatusText.Text = "Windows Speech fallback (Earlybird weights missing)";
+                _localVoiceStatusText.Foreground = WpfHelpers.AccentAmberBrush;
+            }
+            else if (_appState.IsParakeetDownloading)
+            {
+                _localVoiceStatusText.Text = string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote)
+                    ? "Installing Parakeet accuracy pack\u2026"
+                    : _appState.ParakeetStatusNote;
+                _localVoiceStatusText.Foreground = WpfHelpers.TextSecondaryBrush;
+            }
+            else if (_appState.IsParakeetInstalled)
+            {
+                _localVoiceStatusText.Text = _appState.IsParakeetLoadedInRam
+                    ? "Earlybird-29M + Parakeet Loaded ($0 offline)"
+                    : "Earlybird-29M + Parakeet Ready ($0 offline)";
+                _localVoiceStatusText.Foreground = WpfHelpers.AccentGreenBrush;
+            }
+            else
+            {
+                _localVoiceStatusText.Text = "Earlybird-29M Ready ($0 offline)";
+                _localVoiceStatusText.Foreground = WpfHelpers.AccentBlueBrush;
+            }
+
+            _addParakeetBtn.Visibility = !_appState.IsParakeetInstalled ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _addParakeetBtn.IsEnabled = !_appState.IsParakeetDownloading;
+            _removeParakeetBtn.Visibility = _appState.IsParakeetInstalled && !_appState.IsParakeetDownloading ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _parakeetNoteText.Visibility = !string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote) ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _parakeetNoteText.Text = _appState.ParakeetStatusNote;
+
+            var voice = _appState.VoiceReplyChoice;
+            foreach (var (choice, btn) in _voiceButtons)
+                ApplySegmentStyle(btn, choice == voice);
+            _voicePreviewBtn.Visibility = voice != DarianVoiceChoice.Off ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            if (voice != DarianVoiceChoice.Off && !_tts.IsDarianBinaryAvailable(voice))
+            {
+                _voiceNoteText.Text = $"Using Windows SAPI fallback (place {voice.HelperBinaryName()} in Helpers\\ for Darian {voice.DisplayName()}).";
+                _voiceNoteText.Visibility = Wpf.Visibility.Visible;
+            }
+            else
+            {
+                _voiceNoteText.Visibility = Wpf.Visibility.Collapsed;
+            }
+
+            _backgroundModeToggle.IsChecked = _appState.BackgroundModeEnabled;
+            _privacyShieldToggle.IsChecked = _appState.EnablePrivacyShield;
+            var redNote = _appState.LastRedactionCount > 0 ? $" \u00B7 Redacted {_appState.LastRedactionCount} item(s) last shot" : string.Empty;
+            _privacySubtitleText.Text = $"Hides blocked apps & masks keys, cards & passwords locally{redNote}";
+            _blockedAppsSection.Visibility = _appState.EnablePrivacyShield ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            if (_lastBlockedAppsCsv != _appState.ExcludedPrivacyApps)
+            {
+                _lastBlockedAppsCsv = _appState.ExcludedPrivacyApps;
+                RebuildBlockedAppsChips();
+            }
+
+            // Permissions & Quick Command
+            var perms = _appState.Permissions;
+            UpdatePermPill(_permMic, perms.Microphone, perms.Microphone ? "Microphone access ready" : "Click to open Windows Microphone Privacy");
+            UpdatePermPill(_permSpeech, perms.SpeechRecognition, "Windows Speech ready");
+            UpdatePermPill(_permAx, perms.Accessibility, "Windows UI Automation ready");
+            UpdatePermPill(_permScreen, perms.ScreenRecording, "Windows Screen Capture ready");
+
+            _manualCmdPlaceholder.Text = $"Command (or press {_appState.CommandBarHotkey.DisplayName()} anywhere)";
+            _hotkeyHintText.Text = $"{_appState.CommandBarHotkey.DisplayName()}: Command bar \u00B7 {_appState.AbortHotkey.DisplayName()}: halt";
+            _stopCmdBtn.Visibility = _appState.Phase is JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming
+                ? Wpf.Visibility.Visible
+                : Wpf.Visibility.Collapsed;
+
+            // Advanced
+            bool isCustom = provider == LLMProviderChoice.Custom;
+            _useCustomEndpointToggle.IsChecked = isCustom;
+            _customEndpointPanel.Visibility = isCustom ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            var curUrl = (_appState.CustomBaseUrl ?? string.Empty).Trim();
+            ApplyPresetStyle(_presetOllamaBtn, curUrl == OllamaBaseUrl);
+            ApplyPresetStyle(_presetLmStudioBtn, curUrl == "http://localhost:1234/v1");
+            ApplyPresetStyle(_presetOpenRouterBtn, curUrl == "https://openrouter.ai/api/v1");
+            if (!_customBaseUrlBox.IsKeyboardFocusWithin && _customBaseUrlBox.Text != _appState.CustomBaseUrl)
+                _customBaseUrlBox.Text = _appState.CustomBaseUrl;
+            if (!_customModelIdBox.IsKeyboardFocusWithin && _customModelIdBox.Text != _appState.CustomModelId)
+                _customModelIdBox.Text = _appState.CustomModelId;
+
+            _geminiNoteText.Text = _appState.HasGeminiDecisionKey
+                ? "Active \u00B7 ~140ms chatter filter, AX picker & injection shield" + (_appState.GeminiDecisionCallsCount > 0 ? $" ({_appState.GeminiDecisionCallsCount} calls)" : "")
+                : "Optional \u00B7 Google AI Studio key for chatter filter, AX picker & injection guard";
+            _jevNoteText.Text = _appState.HasJevKey
+                ? "Active \u00B7 ~90ms visual icon grounding, chatter filter & injection shield" + (_appState.JevCallsCount > 0 ? $" ({_appState.JevCallsCount} calls)" : "")
+                : "Optional \u00B7 Jev key for visual icon grounding, chatter filter & injection guard";
+
+            _autoEffortToggle.IsChecked = _appState.AutoEffortBump;
+            _chimesToggle.IsChecked = _appState.EnableChimes;
+            _bargeInRow.Visibility = voice != DarianVoiceChoice.Off ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _bargeInToggle.IsChecked = _appState.EnableTtsBargeIn;
+            _sileroToggle.IsChecked = _appState.UseSileroVad;
+            _sileroSubtitleText.Text = !_appState.UseSileroVad
+                ? "Off \u00B7 using local RMS speech detector"
+                : _appState.IsSileroVadLoaded
+                    ? "Active on ONNX Runtime (rejects clicks & room noise)"
+                    : _appState.IsSileroVadInstalled
+                        ? "Cached locally \u00B7 warms automatically on listen"
+                        : "Not cached yet \u00B7 using local RMS VAD fallback";
+            _downloadSileroBtn.Visibility = _appState.UseSileroVad && !_appState.IsSileroVadInstalled ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _downloadSileroBtn.IsEnabled = !_appState.IsSileroVadDownloading;
+            _downloadSileroBtn.Content = _appState.IsSileroVadDownloading ? "Downloading\u2026" : "Download (~2 MB)";
+
+            SelectComboByTag(_pttTriggerCombo, _appState.PushToTalkTrigger);
+            _pttModeRow.Visibility = _appState.PushToTalkTrigger != PushToTalkTrigger.Off ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            SelectComboByTag(_pttModeCombo, _appState.PushToTalkMode);
+
+            _activeWindowCropToggle.IsChecked = _appState.PreferActiveWindowCrop;
+            int n = _appState.ScreenshotHistoryTurns;
+            _historyTurnsLabel.Text = $"Keep last {n} screenshot{(n == 1 ? "" : "s")} in context";
+            _shellScriptsToggle.IsChecked = _appState.EnableShellAndScripts;
+            _browserCdpToggle.IsChecked = _appState.EnableBrowserCdp;
+            if (!_cdpPortBox.IsKeyboardFocusWithin)
+                _cdpPortBox.Text = _appState.CdpPort.ToString(CultureInfo.InvariantCulture);
+            _confirmRiskyToggle.IsChecked = _appState.RequireVoiceConfirmation;
+            _stealthToggle.IsChecked = _appState.StealthOnScreenShare;
+            SelectComboByTag(_cmdBarHotkeyCombo, _appState.CommandBarHotkey);
+            SelectComboByTag(_abortHotkeyCombo, _appState.AbortHotkey);
+
+            _systemAudioEarToggle.IsChecked = _appState.EnableSystemAudioEar;
+            _systemAudioBufferRow.Visibility = _appState.EnableSystemAudioEar ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            foreach (var (secs, btn) in _bufferButtons)
+                ApplySegmentStyle(btn, secs == _appState.SystemAudioBufferSeconds);
+
+            _footerInfoText.Text = $"Browser: {_defaultBrowser} \u00B7 Msgs: {_appState.SessionTurnCount}";
+            _reset30dBtn.Visibility = hasMonthly ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        }
+        finally
+        {
+            _isSyncing = false;
+        }
+    }
+
+    private void SyncMetricsFromState()
+    {
+        if (_disposed) return;
+        float lvl = Math.Clamp(_appState.PopoverMetrics.MicLevel, 0f, 1f);
+        _micBar.Value = lvl;
+        _micIcon.Foreground = lvl > 0.05f ? WpfHelpers.AccentGreenBrush : WpfHelpers.TextSecondaryBrush;
+
+        var heard = _appState.PopoverMetrics.LastHeardPreview;
+        _lastHeardText.Text = string.IsNullOrWhiteSpace(heard) ? "Listening for speech\u2026" : $"\"{heard}\"";
+        SyncSubtitle();
+    }
+
+    private void SyncSubtitle()
+    {
+        var mode = _appState.IsSessionAwake ? "Active Session" : "Standby";
+        var mb = _appState.PopoverMetrics.MemoryMb;
+        _subtitleText.Text = mb > 0 ? $"{mode} \u00B7 {mb} MB RAM \u00B7 {_versionString}" : $"{mode} \u00B7 {_versionString}";
+    }
+
+    private void SyncLogFromState()
+    {
+        if (_disposed) return;
+        var lines = _appState.GetRecentLog();
+        bool hasLog = lines.Count > 0;
+        _clearLogBtn.Visibility = hasLog ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        _logBoxBorder.Visibility = hasLog ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        if (hasLog)
+        {
+            int skip = Math.Max(0, lines.Count - 8);
+            _logBoxText.Text = string.Join("\n", lines.Skip(skip));
+        }
+        else
+        {
+            _logBoxText.Text = string.Empty;
+        }
+    }
+
+    private WpfMedia.Color ResolveStatusColor()
+    {
+        if (!_appState.IsWakeListeningEnabled) return WpfMedia.Color.FromRgb(142, 142, 147);
+        return _appState.Phase switch
+        {
+            JarvisPhase.Sleeping => WpfMedia.Color.FromRgb(48, 209, 88),
+            JarvisPhase.Listening => WpfMedia.Color.FromRgb(58, 199, 255),
+            JarvisPhase.Thinking => WpfMedia.Color.FromRgb(189, 143, 255),
+            JarvisPhase.Acting => WpfMedia.Color.FromRgb(58, 155, 255),
+            JarvisPhase.Confirming => WpfMedia.Color.FromRgb(255, 179, 64),
+            JarvisPhase.Error => WpfMedia.Color.FromRgb(255, 90, 95),
+            _ => WpfMedia.Color.FromRgb(48, 209, 88)
+        };
+    }
+
+    // MARK: - Section Builders
+
+    private WpfControls.Grid BuildHeader(
+        out WpfShapes.Ellipse statusDot,
+        out WpfControls.Border usageCapsule,
+        out WpfControls.TextBlock usageText,
+        out WpfControls.TextBlock subtitle,
+        out WpfControls.Button cmdBarBtn,
+        out WpfControls.CheckBox wakeToggle)
+    {
+        var grid = new WpfControls.Grid();
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        statusDot = new WpfShapes.Ellipse
+        {
+            Width = 9,
+            Height = 9,
+            Fill = WpfHelpers.AccentGreenBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 9, 0)
+        };
+        WpfControls.Grid.SetColumn(statusDot, 0);
+
+        var titleStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, VerticalAlignment = Wpf.VerticalAlignment.Center };
+        var titleRow = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal, VerticalAlignment = Wpf.VerticalAlignment.Center };
+        titleRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Benson",
+            FontFamily = WpfHelpers.DisplayFont,
+            FontSize = 17,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.WhiteBrush
+        });
+        usageText = new WpfControls.TextBlock
+        {
+            FontFamily = WpfHelpers.MonoFont,
+            FontSize = 10,
+            Foreground = WpfHelpers.TextSecondaryBrush
+        };
+        usageCapsule = WpfHelpers.MakeRoundedBorder(
+            child: usageText,
+            cornerRadius: 8,
+            background: WpfHelpers.HexBrush("#16FFFFFF"),
+            padding: new Wpf.Thickness(6, 2, 6, 2));
+        usageCapsule.Margin = new Wpf.Thickness(7, 1, 0, 0);
+        usageCapsule.VerticalAlignment = Wpf.VerticalAlignment.Center;
+        usageCapsule.Visibility = Wpf.Visibility.Collapsed;
+        titleRow.Children.Add(usageCapsule);
+
+        subtitle = new WpfControls.TextBlock
+        {
+            FontSize = 11,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            Margin = new Wpf.Thickness(0, 1, 0, 0)
+        };
+        titleStack.Children.Add(titleRow);
+        titleStack.Children.Add(subtitle);
+        WpfControls.Grid.SetColumn(titleStack, 1);
+
+        cmdBarBtn = WpfHelpers.MakeModernButton(
+            content: "\u2318",
+            onClick: () => { HideWindow(); _onOpenCommandBar(); },
+            cornerRadius: 7,
+            padding: new Wpf.Thickness(7, 4, 7, 4),
+            background: WpfHelpers.HexBrush("#12FFFFFF"),
+            hoverBackground: WpfHelpers.HexBrush("#26FFFFFF"),
+            foreground: WpfHelpers.TextSecondaryBrush,
+            fontSize: 12,
+            toolTip: "Open Command Bar");
+        cmdBarBtn.Margin = new Wpf.Thickness(0, 0, 8, 0);
+        WpfControls.Grid.SetColumn(cmdBarBtn, 2);
+
+        wakeToggle = WpfHelpers.MakeDarkToggle(
+            _appState.IsWakeListeningEnabled,
+            on =>
+            {
+                if (_isSyncing) return;
+                _appState.IsWakeListeningEnabled = on;
+                _onToggleWakeListening(on);
+            },
+            toolTip: "Toggle wake word listening");
+        wakeToggle.Margin = new Wpf.Thickness(0, 0, 8, 0);
+        WpfControls.Grid.SetColumn(wakeToggle, 3);
+
+        var quitBtn = WpfHelpers.MakeModernButton(
+            content: "Quit",
+            onClick: _onQuit,
+            cornerRadius: 7,
+            padding: new Wpf.Thickness(9, 4, 9, 4),
+            fontSize: 11.5,
+            toolTip: "Quit Benson completely");
+        WpfControls.Grid.SetColumn(quitBtn, 4);
+
+        grid.Children.Add(statusDot);
+        grid.Children.Add(titleStack);
+        grid.Children.Add(cmdBarBtn);
+        grid.Children.Add(wakeToggle);
+        grid.Children.Add(quitBtn);
+        return grid;
+    }
+
+    private WpfControls.Border BuildSessionBar(
+        out WpfControls.TextBlock icon,
+        out WpfControls.TextBlock label,
+        out WpfControls.Button clearDrawingsBtn,
+        out WpfControls.Button newSessionBtn)
+    {
+        var grid = new WpfControls.Grid();
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        icon = new WpfControls.TextBlock
+        {
+            Text = "\u2726",
+            FontSize = 12,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 7, 0)
+        };
+        label = new WpfControls.TextBlock
+        {
+            Text = "Fresh session ready",
+            FontSize = 11.5,
+            FontWeight = Wpf.FontWeights.Medium,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis
+        };
+        clearDrawingsBtn = WpfHelpers.MakeModernButton(
+            content: "Clear Drawings",
+            onClick: () => _appState.ClearDrawings(),
+            cornerRadius: 7,
+            padding: new Wpf.Thickness(8, 3.5, 8, 3.5),
+            fontSize: 11,
+            toolTip: "Clear on-screen drawings");
+        clearDrawingsBtn.Margin = new Wpf.Thickness(6, 0, 6, 0);
+        clearDrawingsBtn.Visibility = Wpf.Visibility.Collapsed;
+
+        newSessionBtn = WpfHelpers.MakeModernButton(
+            content: "\u21BA New Session",
+            onClick: _onNewSession,
+            cornerRadius: 7,
+            padding: new Wpf.Thickness(9, 3.5, 9, 3.5),
+            fontSize: 11,
+            toolTip: "Clear conversation context and start fresh");
+
+        WpfControls.Grid.SetColumn(icon, 0);
+        WpfControls.Grid.SetColumn(label, 1);
+        WpfControls.Grid.SetColumn(clearDrawingsBtn, 2);
+        WpfControls.Grid.SetColumn(newSessionBtn, 3);
+        grid.Children.Add(icon);
+        grid.Children.Add(label);
+        grid.Children.Add(clearDrawingsBtn);
+        grid.Children.Add(newSessionBtn);
+
+        return WpfHelpers.MakeRoundedBorder(
+            child: grid,
+            cornerRadius: 10,
+            background: WpfHelpers.HexBrush("#0DFFFFFF"),
+            borderBrush: WpfHelpers.HexBrush("#16FFFFFF"),
+            borderThickness: 0.75,
+            padding: new Wpf.Thickness(11, 7, 10, 7));
+    }
+
+    private WpfControls.Border BuildApiCard(
+        out WpfControls.Border modelBadge,
+        out WpfControls.TextBlock modelBadgeText,
+        out KeyRowControls anthropicRow,
+        out KeyRowControls openAIRow,
+        out WpfControls.StackPanel customPanel,
+        out KeyRowControls customRow,
+        out WpfControls.TextBlock keyNote)
+    {
+        var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+
+        // Provider segmented selector
+        var segWrap = MakeSegmentedContainer();
+        var segGrid = (WpfControls.Grid)segWrap.Child;
+        var providers = new[]
+        {
+            (LLMProviderChoice.Anthropic, "Anthropic"),
+            (LLMProviderChoice.OpenAI, "OpenAI"),
+            (LLMProviderChoice.Custom, "Custom")
+        };
+        for (int i = 0; i < providers.Length; i++)
+        {
+            segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+            var (choice, label) = providers[i];
+            var btn = MakeSegmentButton(label, () => _appState.ProviderChoice = choice);
+            WpfControls.Grid.SetColumn(btn, i);
+            segGrid.Children.Add(btn);
+            _providerButtons[choice] = btn;
+        }
+        segWrap.Margin = new Wpf.Thickness(0, 0, 0, 8);
+        stack.Children.Add(segWrap);
+
+        // Model pill
+        var modelRow = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 7) };
+        modelRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Model",
+            FontSize = 11,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 7, 0)
+        });
+        modelBadgeText = new WpfControls.TextBlock
+        {
+            Text = "Claude Haiku 5.5",
+            FontSize = 11,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.TextPrimaryBrush,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            MaxWidth = 310
+        };
+        modelBadge = WpfHelpers.MakeRoundedBorder(
+            child: modelBadgeText,
+            cornerRadius: 8,
+            background: WpfHelpers.HexBrush("#243A9BFF"),
+            padding: new Wpf.Thickness(7, 2, 7, 2));
+        modelRow.Children.Add(modelBadge);
+        stack.Children.Add(modelRow);
+
+        anthropicRow = BuildKeyRow("Anthropic", SecretAccount.Anthropic, "Anthropic");
+        openAIRow = BuildKeyRow("OpenAI", SecretAccount.OpenAI, "OpenAI");
+        customRow = BuildKeyRow("Custom", SecretAccount.Custom, "Custom");
+
+        customPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        customPanel.Children.Add(customRow.Row);
+        customPanel.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Configure Base URL, Model ID, presets & Ollama detection in Advanced below.",
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            Margin = new Wpf.Thickness(0, 4, 0, 0)
+        });
+
+        stack.Children.Add(anthropicRow.Row);
+        stack.Children.Add(openAIRow.Row);
+        stack.Children.Add(customPanel);
+
+        keyNote = new WpfControls.TextBlock
+        {
+            FontSize = 10.5,
+            Foreground = WpfHelpers.AccentGreenBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(0, 5, 0, 0),
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        stack.Children.Add(keyNote);
+
+        stack.Children.Add(WpfHelpers.MakeDivider(8));
+
+        // Reasoning effort segmented picker
+        var effortRow = new WpfControls.Grid();
+        effortRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(68) });
+        effortRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        effortRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Effort",
+            FontSize = 12,
+            Foreground = WpfHelpers.TextPrimaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        var effWrap = MakeSegmentedContainer();
+        var effGrid = (WpfControls.Grid)effWrap.Child;
+        var levels = Enum.GetValues<ReasoningEffortLevel>();
+        for (int i = 0; i < levels.Length; i++)
+        {
+            effGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+            var lv = levels[i];
+            var btn = MakeSegmentButton(lv.ShortLabel(), () => _appState.ReasoningEffort = lv, fontSize: 10.8);
+            WpfControls.Grid.SetColumn(btn, i);
+            effGrid.Children.Add(btn);
+            _effortButtons[lv] = btn;
+        }
+        WpfControls.Grid.SetColumn(effWrap, 1);
+        effortRow.Children.Add(effWrap);
+        effortRow.ToolTip = "Reasoning effort (Lowest is fastest & cheapest; also controllable by voice)";
+        stack.Children.Add(effortRow);
+
+        return WpfHelpers.MakeSectionCard("Model & API Key (Credential Manager)", stack);
+    }
+
+    private WpfControls.Border BuildListeningAndPrivacyCard(
+        out WpfControls.TextBox wakeWordBox,
+        out WpfControls.TextBlock micIcon,
+        out WpfControls.ProgressBar micBar,
+        out WpfControls.TextBlock lastHeard,
+        out WpfControls.TextBlock localVoiceStatus,
+        out WpfControls.Button addParakeetBtn,
+        out WpfControls.Button removeParakeetBtn,
+        out WpfControls.TextBlock parakeetNote,
+        out WpfControls.Button voicePreviewBtn,
+        out WpfControls.TextBlock voiceNote,
+        out WpfControls.CheckBox bgToggle,
+        out WpfControls.CheckBox privacyToggle,
+        out WpfControls.TextBlock privacySubtitle,
+        out WpfControls.StackPanel blockedSection,
+        out WpfControls.WrapPanel blockedWrap,
+        out WpfControls.TextBox addBlockedBox)
+    {
+        var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+
+        // Wake word
+        var wakeRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 7) };
+        wakeRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        wakeRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        wakeRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Wake Word",
+            FontSize = 12,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        var (wakeContainer, wakeTb, _) = WpfHelpers.MakeDarkTextBox("benson", _appState.WakeWord, width: 124);
+        wakeWordBox = wakeTb;
+        wakeTb.LostKeyboardFocus += (_, _) => CommitWakeWord();
+        wakeTb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { CommitWakeWord(); e.Handled = true; } };
+        WpfControls.Grid.SetColumn(wakeContainer, 1);
+        wakeRow.Children.Add(wakeContainer);
+        stack.Children.Add(wakeRow);
+
+        // Live mic meter + last heard
+        var micRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 8) };
+        micRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        micRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(72) });
+        micRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+
+        micIcon = new WpfControls.TextBlock
+        {
+            Text = "\uD83C\uDF99",
+            FontSize = 11,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 7, 0)
+        };
+        micBar = new WpfControls.ProgressBar
+        {
+            Minimum = 0,
+            Maximum = 1,
+            Value = 0,
+            Height = 6,
+            Background = WpfHelpers.HexBrush("#18FFFFFF"),
+            Foreground = WpfHelpers.AccentGreenBrush,
+            BorderThickness = new Wpf.Thickness(0),
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        lastHeard = new WpfControls.TextBlock
+        {
+            Text = "Listening for speech\u2026",
+            FontSize = 11,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            Margin = new Wpf.Thickness(9, 0, 0, 0)
+        };
+        WpfControls.Grid.SetColumn(micIcon, 0);
+        WpfControls.Grid.SetColumn(micBar, 1);
+        WpfControls.Grid.SetColumn(lastHeard, 2);
+        micRow.Children.Add(micIcon);
+        micRow.Children.Add(micBar);
+        micRow.Children.Add(lastHeard);
+        stack.Children.Add(micRow);
+
+        // Local voice status + Parakeet button
+        var lvRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 2) };
+        lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(68) });
+        lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        lvRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Local Voice",
+            FontSize = 11.5,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        localVoiceStatus = new WpfControls.TextBlock
+        {
+            FontSize = 11,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            Margin = new Wpf.Thickness(0, 0, 6, 0)
+        };
+        var parakeetBtns = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
+        addParakeetBtn = WpfHelpers.MakeModernButton("Add Parakeet", _onDownloadParakeet, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10.5);
+        removeParakeetBtn = WpfHelpers.MakeModernButton("Remove Parakeet", _onRemoveParakeet, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10.5, isDestructive: true);
+        parakeetBtns.Children.Add(addParakeetBtn);
+        parakeetBtns.Children.Add(removeParakeetBtn);
+        WpfControls.Grid.SetColumn(localVoiceStatus, 1);
+        WpfControls.Grid.SetColumn(parakeetBtns, 2);
+        lvRow.Children.Add(localVoiceStatus);
+        lvRow.Children.Add(parakeetBtns);
+        stack.Children.Add(lvRow);
+
+        parakeetNote = new WpfControls.TextBlock
+        {
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            Margin = new Wpf.Thickness(68, 0, 0, 4),
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        stack.Children.Add(parakeetNote);
+
+        // Voice reply picker
+        var vrRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 6, 0, 2) };
+        vrRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(68) });
+        vrRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        vrRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        vrRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Voice Reply",
+            FontSize = 11.5,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        var voiceWrap = MakeSegmentedContainer();
+        var voiceGrid = (WpfControls.Grid)voiceWrap.Child;
+        var voices = Enum.GetValues<DarianVoiceChoice>();
+        for (int i = 0; i < voices.Length; i++)
+        {
+            voiceGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+            var vc = voices[i];
+            var btn = MakeSegmentButton(vc.DisplayName(), () => _appState.VoiceReplyChoice = vc, fontSize: 11);
+            WpfControls.Grid.SetColumn(btn, i);
+            voiceGrid.Children.Add(btn);
+            _voiceButtons[vc] = btn;
+        }
+        WpfControls.Grid.SetColumn(voiceWrap, 1);
+        vrRow.Children.Add(voiceWrap);
+
+        voicePreviewBtn = WpfHelpers.MakeModernButton(
+            content: "\uD83D\uDD0A",
+            onClick: () =>
+            {
+                if (_appState.VoiceReplyChoice != DarianVoiceChoice.Off)
+                    _tts.Speak("Ready whenever you need me.", _appState.VoiceReplyChoice);
+            },
+            cornerRadius: 7,
+            padding: new Wpf.Thickness(7, 3.5, 7, 3.5),
+            fontSize: 11.5,
+            toolTip: "Preview selected voice");
+        voicePreviewBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
+        WpfControls.Grid.SetColumn(voicePreviewBtn, 2);
+        vrRow.Children.Add(voicePreviewBtn);
+        stack.Children.Add(vrRow);
+
+        voiceNote = new WpfControls.TextBlock
+        {
+            FontSize = 10,
+            Foreground = WpfHelpers.AccentAmberBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(68, 2, 0, 2),
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        stack.Children.Add(voiceNote);
+
+        // Background mode toggle
+        var (bgRow, bgCb, _) = MakeToggleRow(
+            "Background Mode",
+            "Prefer background UIA/scripts & restore your mouse cursor after clicks",
+            _appState.BackgroundModeEnabled,
+            on => { if (!_isSyncing) _appState.BackgroundModeEnabled = on; });
+        bgToggle = bgCb;
+        bgRow.Margin = new Wpf.Thickness(0, 7, 0, 4);
+        stack.Children.Add(bgRow);
+
+        stack.Children.Add(WpfHelpers.MakeDivider(5));
+
+        // Local Privacy Shield
+        var (privRow, privCb, privSub) = MakeToggleRow(
+            "Local Privacy Shield",
+            "Hides blocked apps & masks keys, cards & passwords locally",
+            _appState.EnablePrivacyShield,
+            on =>
+            {
+                if (_isSyncing) return;
+                _appState.EnablePrivacyShield = on;
+                _vision.UpdateExcludedApps(_appState.ExcludedAppNameSet());
+            });
+        privacyToggle = privCb;
+        privacySubtitle = privSub!;
+        privRow.Margin = new Wpf.Thickness(0, 2, 0, 4);
+        stack.Children.Add(privRow);
+
+        blockedSection = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 4, 0, 0) };
+        blockedWrap = new WpfControls.WrapPanel { Orientation = WpfControls.Orientation.Horizontal };
+        blockedSection.Children.Add(blockedWrap);
+
+        var addRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 6, 0, 0) };
+        addRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        addRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var (addCont, addTb, _) = WpfHelpers.MakeDarkTextBox("Add app to hide (e.g. Banking, WhatsApp)", fontSize: 11, height: 25);
+        addBlockedBox = addTb;
+        addTb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { AddBlockedApp(); e.Handled = true; } };
+        var addBtn = WpfHelpers.MakeModernButton("+", AddBlockedApp, cornerRadius: 6, padding: new Wpf.Thickness(10, 2, 10, 2), fontSize: 13, fontWeight: Wpf.FontWeights.Bold, toolTip: "Hide app from Benson");
+        addBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
+        WpfControls.Grid.SetColumn(addCont, 0);
+        WpfControls.Grid.SetColumn(addBtn, 1);
+        addRow.Children.Add(addCont);
+        addRow.Children.Add(addBtn);
+        blockedSection.Children.Add(addRow);
+        stack.Children.Add(blockedSection);
+
+        return WpfHelpers.MakeSectionCard("Listening & Privacy", stack);
+    }
+
+    private WpfControls.Border BuildPermissionsAndCommandCard(
+        out PermPillControls mic,
+        out PermPillControls speech,
+        out PermPillControls ax,
+        out PermPillControls screen,
+        out WpfControls.TextBox cmdBox,
+        out WpfControls.TextBlock cmdPlaceholder,
+        out WpfControls.Button stopBtn,
+        out WpfControls.TextBlock hotkeyHint)
+    {
+        var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+
+        var pills = new WpfControls.WrapPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 4) };
+        mic = BuildPermPill("Mic", OpenMicrophonePrivacySettings);
+        speech = BuildPermPill("Speech", _onRefreshPermissions);
+        ax = BuildPermPill("Accessibility", _onRefreshPermissions);
+        screen = BuildPermPill("Screen", _onRefreshPermissions);
+        pills.Children.Add(mic.Button);
+        pills.Children.Add(speech.Button);
+        pills.Children.Add(ax.Button);
+        pills.Children.Add(screen.Button);
+        stack.Children.Add(pills);
+
+        stack.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Windows enables UI Automation & Screen Capture automatically; click Mic for Windows Privacy.",
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(0, 0, 0, 8)
+        });
+
+        var cmdRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 4) };
+        cmdRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        cmdRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        cmdRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        var (cmdCont, tb, ph) = WpfHelpers.MakeDarkTextBox($"Command (or press {_appState.CommandBarHotkey.DisplayName()} anywhere)", fontSize: 11.5);
+        cmdBox = tb;
+        cmdPlaceholder = ph;
+        tb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { RunManualCommand(); e.Handled = true; } };
+
+        var runBtn = WpfHelpers.MakeModernButton("Run", RunManualCommand, cornerRadius: 7, padding: new Wpf.Thickness(10, 4, 10, 4), isPrimary: true);
+        runBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
+
+        stopBtn = WpfHelpers.MakeModernButton("Stop", _onEmergencyStop, cornerRadius: 7, padding: new Wpf.Thickness(9, 4, 9, 4), isDestructive: true);
+        stopBtn.Margin = new Wpf.Thickness(5, 0, 0, 0);
+        stopBtn.Visibility = Wpf.Visibility.Collapsed;
+
+        WpfControls.Grid.SetColumn(cmdCont, 0);
+        WpfControls.Grid.SetColumn(runBtn, 1);
+        WpfControls.Grid.SetColumn(stopBtn, 2);
+        cmdRow.Children.Add(cmdCont);
+        cmdRow.Children.Add(runBtn);
+        cmdRow.Children.Add(stopBtn);
+        stack.Children.Add(cmdRow);
+
+        hotkeyHint = new WpfControls.TextBlock
+        {
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush
+        };
+        stack.Children.Add(hotkeyHint);
+
+        return WpfHelpers.MakeSectionCard("Permissions & Quick Command", stack);
+    }
+
+    private WpfControls.Border BuildAdvancedExpander(
+        out WpfControls.CheckBox useCustomToggle,
+        out WpfControls.StackPanel customPanel,
+        out WpfControls.Button presetOllama,
+        out WpfControls.Button presetLmStudio,
+        out WpfControls.Button presetOpenRouter,
+        out WpfControls.Button detectOllamaBtn,
+        out WpfControls.WrapPanel ollamaWrap,
+        out WpfControls.TextBlock ollamaStatus,
+        out WpfControls.TextBox baseUrlBox,
+        out WpfControls.TextBox modelIdBox,
+        out KeyRowControls customKeyAdvRow,
+        out KeyRowControls geminiRow,
+        out WpfControls.TextBlock geminiNote,
+        out KeyRowControls jevRow,
+        out WpfControls.TextBlock jevNote,
+        out WpfControls.CheckBox autoEffortToggle,
+        out WpfControls.CheckBox chimesToggle,
+        out WpfControls.Grid bargeInRow,
+        out WpfControls.CheckBox bargeInToggle,
+        out WpfControls.CheckBox sileroToggle,
+        out WpfControls.TextBlock sileroSubtitle,
+        out WpfControls.Button downloadSileroBtn,
+        out WpfControls.ComboBox pttTriggerCombo,
+        out WpfControls.Grid pttModeRow,
+        out WpfControls.ComboBox pttModeCombo,
+        out WpfControls.CheckBox cropToggle,
+        out WpfControls.TextBlock historyTurnsLabel,
+        out WpfControls.CheckBox shellToggle,
+        out WpfControls.CheckBox cdpToggle,
+        out WpfControls.TextBox cdpPortBox,
+        out WpfControls.CheckBox confirmToggle,
+        out WpfControls.CheckBox stealthToggle,
+        out WpfControls.ComboBox cmdBarHkCombo,
+        out WpfControls.ComboBox abortHkCombo,
+        out WpfControls.CheckBox sysAudioToggle,
+        out WpfControls.Grid sysAudioBufRow,
+        out WpfControls.TextBlock memorySubtitle,
+        out WpfControls.Button copyMcpBtn,
+        out WpfControls.TextBlock footerInfo,
+        out WpfControls.Button reset30dBtn,
+        out WpfControls.Button clearLogBtn,
+        out WpfControls.Border logBorder,
+        out WpfControls.TextBlock logText)
+    {
+        var body = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 8, 0, 0) };
+
+        // Custom endpoint
+        var (ucRow, ucCb, _) = MakeToggleRow(
+            "Use Local / Custom Endpoint (Ollama, LM Studio, OpenRouter)",
+            null,
+            _appState.ProviderChoice == LLMProviderChoice.Custom,
+            on => { if (!_isSyncing) _appState.ProviderChoice = on ? LLMProviderChoice.Custom : LLMProviderChoice.Anthropic; });
+        useCustomToggle = ucCb;
+        body.Children.Add(ucRow);
+
+        customPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 7, 0, 0) };
+        var presetsWrap = new WpfControls.WrapPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        presetOllama = MakePresetChip("Ollama", OllamaBaseUrl, "qwen2.5vl:7b");
+        presetLmStudio = MakePresetChip("LM Studio", "http://localhost:1234/v1", "local-model");
+        presetOpenRouter = MakePresetChip("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-haiku-5-5");
+        detectOllamaBtn = WpfHelpers.MakeModernButton("Detect Ollama", DetectOllamaModels, cornerRadius: 6, padding: new Wpf.Thickness(8, 2.5, 8, 2.5), fontSize: 10.5);
+        detectOllamaBtn.Margin = new Wpf.Thickness(0, 0, 4, 4);
+        presetsWrap.Children.Add(presetOllama);
+        presetsWrap.Children.Add(presetLmStudio);
+        presetsWrap.Children.Add(presetOpenRouter);
+        presetsWrap.Children.Add(detectOllamaBtn);
+        customPanel.Children.Add(presetsWrap);
+
+        ollamaWrap = new WpfControls.WrapPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 4), Visibility = Wpf.Visibility.Collapsed };
+        ollamaStatus = new WpfControls.TextBlock { FontSize = 10, Foreground = WpfHelpers.TextSecondaryBrush, Margin = new Wpf.Thickness(0, 0, 0, 5), Visibility = Wpf.Visibility.Collapsed };
+        customPanel.Children.Add(ollamaWrap);
+        customPanel.Children.Add(ollamaStatus);
+
+        var (urlRow, urlTb) = MakeLabeledTextField("Base URL", OllamaBaseUrl, _appState.CustomBaseUrl, v => { if (!_isSyncing) _appState.CustomBaseUrl = v; });
+        var (modRow, modTb) = MakeLabeledTextField("Model ID", "qwen2.5vl:7b", _appState.CustomModelId, v => { if (!_isSyncing) _appState.CustomModelId = v; });
+        baseUrlBox = urlTb;
+        modelIdBox = modTb;
+        urlRow.Margin = new Wpf.Thickness(0, 0, 0, 5);
+        modRow.Margin = new Wpf.Thickness(0, 0, 0, 5);
+        customPanel.Children.Add(urlRow);
+        customPanel.Children.Add(modRow);
+
+        customKeyAdvRow = BuildKeyRow("API Key", SecretAccount.Custom, "Custom");
+        customPanel.Children.Add(customKeyAdvRow.Row);
+        body.Children.Add(customPanel);
+
+        body.Children.Add(WpfHelpers.MakeDivider(8));
+
+        // Optional fast decision keys
+        body.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Optional Fast Decision Models",
+            FontSize = 11,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            Margin = new Wpf.Thickness(0, 0, 0, 6)
+        });
+        geminiRow = BuildKeyRow("Gemini Dec 2", SecretAccount.GeminiDecision, "Gemini Decision 2");
+        geminiNote = new WpfControls.TextBlock { FontSize = 10, Foreground = WpfHelpers.TextMutedBrush, Margin = new Wpf.Thickness(0, 2, 0, 6), TextWrapping = Wpf.TextWrapping.Wrap };
+        jevRow = BuildKeyRow("Jev Turbo", SecretAccount.Jev, "Jev Turbo");
+        jevNote = new WpfControls.TextBlock { FontSize = 10, Foreground = WpfHelpers.TextMutedBrush, Margin = new Wpf.Thickness(0, 2, 0, 6), TextWrapping = Wpf.TextWrapping.Wrap };
+        body.Children.Add(geminiRow.Row);
+        body.Children.Add(geminiNote);
+        body.Children.Add(jevRow.Row);
+        body.Children.Add(jevNote);
+
+        var (aeRow, aeCb, _) = MakeToggleRow("Auto Effort Bump", "Auto 1-turn effort bump on repetition recovery", _appState.AutoEffortBump, on => { if (!_isSyncing) _appState.AutoEffortBump = on; });
+        autoEffortToggle = aeCb;
+        body.Children.Add(aeRow);
+
+        body.Children.Add(WpfHelpers.MakeDivider(8));
+
+        // Audio, VAD & Push-to-Talk
+        var (chRow, chCb, _) = MakeToggleRow("Chimes", "Subtle audio cues on wake, confirm, done & stop", _appState.EnableChimes, on => { if (!_isSyncing) _appState.EnableChimes = on; });
+        chimesToggle = chCb;
+        chRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(chRow);
+
+        var (biRow, biCb, _) = MakeToggleRow("TTS Barge-In", "Interrupt Benson voice reply mid-sentence", _appState.EnableTtsBargeIn, on => { if (!_isSyncing) _appState.EnableTtsBargeIn = on; });
+        bargeInRow = biRow;
+        bargeInToggle = biCb;
+        biRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(biRow);
+
+        var sileroOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        sileroOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        sileroOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var (silRow, silCb, silSub) = MakeToggleRow("Silero VAD", "Local neural voice activity detection", _appState.UseSileroVad, on => { if (!_isSyncing) _appState.UseSileroVad = on; });
+        sileroToggle = silCb;
+        sileroSubtitle = silSub!;
+        downloadSileroBtn = WpfHelpers.MakeModernButton("Download (~2 MB)", _onDownloadSileroVad, cornerRadius: 6, padding: new Wpf.Thickness(8, 3, 8, 3), fontSize: 10.5);
+        downloadSileroBtn.Margin = new Wpf.Thickness(8, 0, 0, 0);
+        WpfControls.Grid.SetColumn(silRow, 0);
+        WpfControls.Grid.SetColumn(downloadSileroBtn, 1);
+        sileroOuter.Children.Add(silRow);
+        sileroOuter.Children.Add(downloadSileroBtn);
+        body.Children.Add(sileroOuter);
+
+        var (pttRow, pttCb) = MakeLabeledCombo("Push-to-Talk", Enum.GetValues<PushToTalkTrigger>().Select(t => ((object)t, t.DisplayName())), v => { if (!_isSyncing) _appState.PushToTalkTrigger = (PushToTalkTrigger)v; });
+        pttTriggerCombo = pttCb;
+        pttRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(pttRow);
+
+        var (ptmRow, ptmCb) = MakeLabeledCombo("PTT Mode", Enum.GetValues<PushToTalkMode>().Select(m => ((object)m, m.DisplayName())), v => { if (!_isSyncing) _appState.PushToTalkMode = (PushToTalkMode)v; });
+        pttModeRow = ptmRow;
+        pttModeCombo = ptmCb;
+        ptmRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(ptmRow);
+
+        body.Children.Add(WpfHelpers.MakeDivider(8));
+
+        // Vision & hands
+        var (crRow, crCb, _) = MakeToggleRow("Prefer Active Window Crop", "Faster & ~40% cheaper vision tokens (off = full display)", _appState.PreferActiveWindowCrop, on => { if (!_isSyncing) _appState.PreferActiveWindowCrop = on; });
+        cropToggle = crCb;
+        crRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(crRow);
+
+        // Screenshot history turns stepper
+        var histRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        histRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        histRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        historyTurnsLabel = new WpfControls.TextBlock { FontSize = 11.5, VerticalAlignment = Wpf.VerticalAlignment.Center };
+        var stepBtns = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
+        var minusBtn = WpfHelpers.MakeModernButton("\u2212", () => _appState.ScreenshotHistoryTurns = Math.Max(1, _appState.ScreenshotHistoryTurns - 1), cornerRadius: 6, padding: new Wpf.Thickness(8, 1.5, 8, 1.5), fontSize: 12);
+        var plusBtn = WpfHelpers.MakeModernButton("+", () => _appState.ScreenshotHistoryTurns = Math.Min(10, _appState.ScreenshotHistoryTurns + 1), cornerRadius: 6, padding: new Wpf.Thickness(8, 1.5, 8, 1.5), fontSize: 12);
+        plusBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+        stepBtns.Children.Add(minusBtn);
+        stepBtns.Children.Add(plusBtn);
+        WpfControls.Grid.SetColumn(historyTurnsLabel, 0);
+        WpfControls.Grid.SetColumn(stepBtns, 1);
+        histRow.Children.Add(historyTurnsLabel);
+        histRow.Children.Add(stepBtns);
+        body.Children.Add(histRow);
+
+        var (shRow, shCb, _) = MakeToggleRow("Instant App & Tab Shortcuts (Shell/Scripts)", "Allow sandboxed PowerShell & browser tab reuse helpers", _appState.EnableShellAndScripts, on => { if (!_isSyncing) _appState.EnableShellAndScripts = on; });
+        shellToggle = shCb;
+        shRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(shRow);
+
+        // Browser CDP + port
+        var cdpOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var (cdpRow, cdpCb, _) = MakeToggleRow("Browser CDP", "Chrome / Edge / Brave DevTools bridge (opt-in)", _appState.EnableBrowserCdp, on => { if (!_isSyncing) _appState.EnableBrowserCdp = on; });
+        cdpToggle = cdpCb;
+        var (portCont, portTb, _) = WpfHelpers.MakeDarkTextBox("9222", _appState.CdpPort.ToString(CultureInfo.InvariantCulture), width: 62, fontSize: 11.5, height: 25);
+        cdpPortBox = portTb;
+        portTb.LostKeyboardFocus += (_, _) => CommitCdpPort();
+        portTb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { CommitCdpPort(); e.Handled = true; } };
+        portCont.Margin = new Wpf.Thickness(8, 0, 0, 0);
+        WpfControls.Grid.SetColumn(cdpRow, 0);
+        WpfControls.Grid.SetColumn(portCont, 1);
+        cdpOuter.Children.Add(cdpRow);
+        cdpOuter.Children.Add(portCont);
+        body.Children.Add(cdpOuter);
+
+        var (cfRow, cfCb, _) = MakeToggleRow("Confirm Before Risky Actions", "Require explicit approval for destructive or outbound actions", _appState.RequireVoiceConfirmation, on => { if (!_isSyncing) _appState.RequireVoiceConfirmation = on; });
+        confirmToggle = cfCb;
+        cfRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(cfRow);
+
+        var (stRow, stCb, _) = MakeToggleRow("Stealth on Screen Share", "Hide orb, status pill & HUD overlays during screen shares", _appState.StealthOnScreenShare, on => { if (!_isSyncing) _appState.StealthOnScreenShare = on; });
+        stealthToggle = stCb;
+        stRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(stRow);
+
+        var (cbHkRow, cbHk) = MakeLabeledCombo("Command Bar", Enum.GetValues<CommandBarHotkey>().Select(h => ((object)h, h.DisplayName())), v => { if (!_isSyncing) _appState.CommandBarHotkey = (CommandBarHotkey)v; });
+        cmdBarHkCombo = cbHk;
+        cbHkRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(cbHkRow);
+
+        var (abHkRow, abHk) = MakeLabeledCombo("Abort Hotkey", Enum.GetValues<AbortHotkey>().Select(h => ((object)h, h.DisplayName())), v => { if (!_isSyncing) _appState.AbortHotkey = (AbortHotkey)v; });
+        abortHkCombo = abHk;
+        abHkRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        body.Children.Add(abHkRow);
+
+        // System Audio Ear
+        var (saRow, saCb, _) = MakeToggleRow("System Audio Ear (RAM-only)", "Rolling loopback buffer (purged on sleep; transcribed only when asked)", _appState.EnableSystemAudioEar, on => { if (!_isSyncing) _appState.EnableSystemAudioEar = on; });
+        sysAudioToggle = saCb;
+        saRow.Margin = new Wpf.Thickness(0, 0, 0, 5);
+        body.Children.Add(saRow);
+
+        sysAudioBufRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        sysAudioBufRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(56) });
+        sysAudioBufRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        sysAudioBufRow.Children.Add(new WpfControls.TextBlock { Text = "Buffer", FontSize = 11, Foreground = WpfHelpers.TextSecondaryBrush, VerticalAlignment = Wpf.VerticalAlignment.Center });
+        var bufWrap = MakeSegmentedContainer();
+        var bufGrid = (WpfControls.Grid)bufWrap.Child;
+        int[] bufOptions = [30, 60, 90, 120, 180];
+        for (int i = 0; i < bufOptions.Length; i++)
+        {
+            bufGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+            int secs = bufOptions[i];
+            var btn = MakeSegmentButton($"{secs}s", () => _appState.SystemAudioBufferSeconds = secs, fontSize: 10.5);
+            WpfControls.Grid.SetColumn(btn, i);
+            bufGrid.Children.Add(btn);
+            _bufferButtons[secs] = btn;
+        }
+        WpfControls.Grid.SetColumn(bufWrap, 1);
+        sysAudioBufRow.Children.Add(bufWrap);
+        body.Children.Add(sysAudioBufRow);
+
+        body.Children.Add(WpfHelpers.MakeDivider(8));
+
+        // Personal memory
+        var memRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 8) };
+        memRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        memRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        memRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var memTextStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        memTextStack.Children.Add(new WpfControls.TextBlock { Text = "Personal Memory (memory.md)", FontSize = 12 });
+        memorySubtitle = new WpfControls.TextBlock { Text = "Say \"Benson, remember that\u2026\" \u00B7 0 tokens when empty", FontSize = 10, Foreground = WpfHelpers.TextMutedBrush };
+        memTextStack.Children.Add(memorySubtitle);
+        var openMemBtn = WpfHelpers.MakeModernButton("Open", () => _memory.OpenInDefaultEditor(_tools), cornerRadius: 6, padding: new Wpf.Thickness(8, 3, 8, 3), fontSize: 11);
+        openMemBtn.Margin = new Wpf.Thickness(6, 0, 4, 0);
+        var capturedMemSub = memorySubtitle;
+        var clearMemBtn = WpfHelpers.MakeModernButton("Clear", () =>
+        {
+            _memory.Clear();
+            capturedMemSub.Text = "Memory cleared.";
+            FlashLater(2000, () => capturedMemSub.Text = "Say \"Benson, remember that\u2026\" \u00B7 0 tokens when empty");
+        }, cornerRadius: 6, padding: new Wpf.Thickness(8, 3, 8, 3), fontSize: 11, isDestructive: true);
+        WpfControls.Grid.SetColumn(memTextStack, 0);
+        WpfControls.Grid.SetColumn(openMemBtn, 1);
+        WpfControls.Grid.SetColumn(clearMemBtn, 2);
+        memRow.Children.Add(memTextStack);
+        memRow.Children.Add(openMemBtn);
+        memRow.Children.Add(clearMemBtn);
+        body.Children.Add(memRow);
+
+        // MCP Server
+        var mcpRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 8) };
+        mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var mcpTextStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        mcpTextStack.Children.Add(new WpfControls.TextBlock { Text = "MCP Server (Benson.exe --mcp)", FontSize = 12 });
+        mcpTextStack.Children.Add(new WpfControls.TextBlock { Text = "Drive Benson safely from Claude Code, Cursor, or Codex", FontSize = 10, Foreground = WpfHelpers.TextMutedBrush });
+        WpfControls.Button? localCopyBtn = null;
+        copyMcpBtn = WpfHelpers.MakeModernButton("Copy Config", () =>
+        {
+            var snippet = JarvisMcpServer.McpConfigSnippet();
+            try { Wpf.Clipboard.SetText(snippet); }
+            catch { _tools.SetClipboard(snippet); }
+            if (localCopyBtn is not null)
+            {
+                localCopyBtn.Content = "Copied!";
+                FlashLater(1800, () => localCopyBtn.Content = "Copy Config");
+            }
+        }, cornerRadius: 6, padding: new Wpf.Thickness(8, 3, 8, 3), fontSize: 11);
+        localCopyBtn = copyMcpBtn;
+        copyMcpBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
+        WpfControls.Grid.SetColumn(mcpTextStack, 0);
+        WpfControls.Grid.SetColumn(copyMcpBtn, 1);
+        mcpRow.Children.Add(mcpTextStack);
+        mcpRow.Children.Add(copyMcpBtn);
+        body.Children.Add(mcpRow);
+
+        body.Children.Add(WpfHelpers.MakeDivider(6));
+
+        // Footer
+        var footRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 2, 0, 6) };
+        footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        footRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        footerInfo = new WpfControls.TextBlock { FontSize = 10.5, Foreground = WpfHelpers.TextSecondaryBrush, VerticalAlignment = Wpf.VerticalAlignment.Center, TextTrimming = Wpf.TextTrimming.CharacterEllipsis };
+        reset30dBtn = WpfHelpers.MakeModernButton("Reset 30d", () => _appState.ResetMonthlyUsage(), cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10);
+        reset30dBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+        clearLogBtn = WpfHelpers.MakeModernButton("Clear Log", () =>
+        {
+            _logBoxText.Text = string.Empty;
+            _appState.ClearLog();
+        }, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10);
+        clearLogBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+        var refreshBtn = WpfHelpers.MakeModernButton("Refresh", _onRefreshPermissions, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10);
+        refreshBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+
+        WpfControls.Grid.SetColumn(footerInfo, 0);
+        WpfControls.Grid.SetColumn(reset30dBtn, 1);
+        WpfControls.Grid.SetColumn(clearLogBtn, 2);
+        WpfControls.Grid.SetColumn(refreshBtn, 3);
+        footRow.Children.Add(footerInfo);
+        footRow.Children.Add(reset30dBtn);
+        footRow.Children.Add(clearLogBtn);
+        footRow.Children.Add(refreshBtn);
+        body.Children.Add(footRow);
+
+        // Recent log box (last 8 lines)
+        logText = new WpfControls.TextBlock
+        {
+            FontFamily = WpfHelpers.MonoFont,
+            FontSize = 10,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap
+        };
+        logBorder = WpfHelpers.MakeRoundedBorder(
+            child: logText,
+            cornerRadius: 8,
+            background: WpfHelpers.HexBrush("#4D000000"),
+            borderBrush: WpfHelpers.HexBrush("#14FFFFFF"),
+            borderThickness: 0.75,
+            padding: new Wpf.Thickness(8, 6, 8, 6));
+        logBorder.Visibility = Wpf.Visibility.Collapsed;
+        body.Children.Add(logBorder);
+
+        var expander = MakeDarkExpander("Advanced & Activity Log", body);
+        return WpfHelpers.MakeRoundedBorder(
+            child: expander,
+            cornerRadius: 12,
+            background: WpfHelpers.SurfaceCardBrush,
+            borderBrush: WpfHelpers.HexBrush("#16FFFFFF"),
+            borderThickness: 0.75,
+            padding: new Wpf.Thickness(12, 9, 12, 9));
+    }
+
+    // MARK: - Actions
+
+    private void CommitWakeWord()
+    {
+        var v = (_wakeWordBox.Text ?? string.Empty).Trim();
+        _appState.WakeWord = string.IsNullOrEmpty(v) ? "benson" : v;
+        if (_wakeWordBox.Text != _appState.WakeWord)
+            _wakeWordBox.Text = _appState.WakeWord;
+    }
+
+    private void CommitCdpPort()
+    {
+        if (int.TryParse(_cdpPortBox.Text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var port))
+            _appState.CdpPort = Math.Clamp(port, 1024, 65535);
+        _cdpPortBox.Text = _appState.CdpPort.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private void RunManualCommand()
+    {
+        var cmd = (_manualCmdBox.Text ?? string.Empty).Trim();
+        if (cmd.Length == 0) return;
+        _manualCmdBox.Text = string.Empty;
+        HideWindow();
+        _onRunCommand(cmd);
+    }
+
+    private List<string> ParseBlockedAppList()
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in (_appState.ExcludedPrivacyApps ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var t = part.Trim();
+            if (t.Length > 0 && seen.Add(t)) list.Add(t);
+        }
+        return list;
+    }
+
+    private void AddBlockedApp()
+    {
+        var name = (_addBlockedAppBox.Text ?? string.Empty).Trim();
+        if (name.Length == 0) return;
+        var list = ParseBlockedAppList();
+        if (!list.Any(x => x.Equals(name, StringComparison.OrdinalIgnoreCase)))
+        {
+            list.Add(name);
+            _appState.ExcludedPrivacyApps = string.Join(", ", list);
+            _vision.UpdateExcludedApps(_appState.ExcludedAppNameSet());
+        }
+        _addBlockedAppBox.Text = string.Empty;
+    }
+
+    private void RemoveBlockedApp(string name)
+    {
+        var list = ParseBlockedAppList();
+        list.RemoveAll(x => x.Equals(name, StringComparison.OrdinalIgnoreCase));
+        _appState.ExcludedPrivacyApps = string.Join(", ", list);
+        _vision.UpdateExcludedApps(_appState.ExcludedAppNameSet());
+    }
+
+    private void RebuildBlockedAppsChips()
+    {
+        _blockedAppsWrap.Children.Clear();
+        foreach (var app in ParseBlockedAppList())
+        {
+            var captured = app;
+            var row = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal, VerticalAlignment = Wpf.VerticalAlignment.Center };
+            row.Children.Add(new WpfControls.TextBlock
+            {
+                Text = captured,
+                FontSize = 10.5,
+                FontWeight = Wpf.FontWeights.Medium,
+                Foreground = WpfHelpers.TextPrimaryBrush,
+                VerticalAlignment = Wpf.VerticalAlignment.Center
+            });
+            var rmBtn = WpfHelpers.MakeModernButton(
+                content: "\u00D7",
+                onClick: () => RemoveBlockedApp(captured),
+                cornerRadius: 6,
+                padding: new Wpf.Thickness(4, 0, 2, 0),
+                background: WpfHelpers.TransparentBrush,
+                hoverBackground: WpfHelpers.HexBrush("#26FFFFFF"),
+                foreground: WpfHelpers.TextSecondaryBrush,
+                borderBrush: WpfHelpers.TransparentBrush,
+                fontSize: 12);
+            row.Children.Add(rmBtn);
+
+            var chip = WpfHelpers.MakeRoundedBorder(
+                child: row,
+                cornerRadius: 9,
+                background: WpfHelpers.HexBrush("#18FFFFFF"),
+                padding: new Wpf.Thickness(7, 2, 4, 2));
+            chip.Margin = new Wpf.Thickness(0, 0, 5, 5);
+            _blockedAppsWrap.Children.Add(chip);
+        }
+    }
+
+    private void OpenMicrophonePrivacySettings()
+    {
+        if (_tools is WindowsSystemToolsEngine winTools)
+        {
+            try { winTools.OpenWindowsMicrophonePrivacySettings(); } catch { }
+            return;
+        }
+
+        try
+        {
+            using var _ = Process.Start(new ProcessStartInfo("ms-settings:privacy-microphone") { UseShellExecute = true });
+        }
+        catch
+        {
+        }
+    }
+
+    private async void DetectOllamaModels()
+    {
+        if (_isDetectingOllama || _disposed) return;
+        _isDetectingOllama = true;
+        _detectOllamaBtn.IsEnabled = false;
+        _detectOllamaBtn.Content = "Detecting\u2026";
+        _ollamaModelsWrap.Children.Clear();
+        _ollamaModelsWrap.Visibility = Wpf.Visibility.Collapsed;
+        _ollamaStatusText.Visibility = Wpf.Visibility.Collapsed;
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var resp = await OllamaHttp.GetAsync(OllamaTagsUrl, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            if (_disposed) return;
+            if (!resp.IsSuccessStatusCode)
+            {
+                SetOllamaStatus("Ollama not reachable at 127.0.0.1:11434");
+                return;
+            }
+            if (resp.Content.Headers.ContentLength is > MaxOllamaResponseBytes)
+            {
+                SetOllamaStatus("Ollama response exceeded 1 MB limit");
+                return;
+            }
+            var json = await ReadResponseStringCappedAsync(resp.Content, MaxOllamaResponseBytes, cts.Token);
+            if (_disposed) return;
+            if (json is null)
+            {
+                SetOllamaStatus("Ollama response exceeded 1 MB limit");
+                return;
+            }
+            var names = new List<string>();
+            using (var doc = JsonDocument.Parse(json))
+            {
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("models", out var arr) &&
+                    arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray())
+                    {
+                        if (el.ValueKind == JsonValueKind.Object &&
+                            el.TryGetProperty("name", out var n) &&
+                            n.ValueKind == JsonValueKind.String &&
+                            n.GetString() is { Length: > 0 } name)
+                            names.Add(name);
+                    }
+                }
+            }
+
+            if (names.Count == 0)
+            {
+                SetOllamaStatus("Ollama running, but no models pulled yet");
+                return;
+            }
+
+            _appState.CustomBaseUrl = OllamaBaseUrl;
+            if (string.IsNullOrWhiteSpace(_appState.CustomModelId))
+                _appState.CustomModelId = names[0];
+
+            foreach (var model in names)
+            {
+                var captured = model;
+                var chip = WpfHelpers.MakeModernButton(captured, () =>
+                {
+                    _appState.CustomBaseUrl = OllamaBaseUrl;
+                    _appState.CustomModelId = captured;
+                    SetOllamaStatus($"Selected Ollama model: {captured}");
+                }, cornerRadius: 6, padding: new Wpf.Thickness(7, 2, 7, 2), fontSize: 10);
+                chip.Margin = new Wpf.Thickness(0, 0, 4, 4);
+                _ollamaModelsWrap.Children.Add(chip);
+            }
+            _ollamaModelsWrap.Visibility = Wpf.Visibility.Visible;
+            SetOllamaStatus($"Found {names.Count} Ollama model(s)");
+        }
+        catch
+        {
+            if (!_disposed)
+                SetOllamaStatus("Ollama not running on 127.0.0.1:11434");
+        }
+        finally
+        {
+            if (!_disposed)
+            {
+                _isDetectingOllama = false;
+                _detectOllamaBtn.IsEnabled = true;
+                _detectOllamaBtn.Content = "Detect Ollama";
+            }
+        }
+    }
+
+    private static async Task<string?> ReadResponseStringCappedAsync(HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[16_384];
+        int total = 0;
+        int read;
+        while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            total += read;
+            if (total > maxBytes) return null;
+            ms.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    private void SetOllamaStatus(string text)
+    {
+        _ollamaStatusText.Text = text;
+        _ollamaStatusText.Visibility = string.IsNullOrEmpty(text) ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
+    }
+
+    private void ShowKeyStatus(string message, bool isError = false)
+    {
+        _keyStatusNote.Text = message;
+        _keyStatusNote.Foreground = isError ? WpfHelpers.AccentRedBrush : WpfHelpers.AccentGreenBrush;
+        _keyStatusNote.Visibility = Wpf.Visibility.Visible;
+    }
+
+    // MARK: - Small Widget Builders
+
+    private sealed record KeyRowControls(
+        WpfControls.Grid Row,
+        WpfControls.PasswordBox Box,
+        WpfControls.TextBlock Placeholder,
+        WpfControls.Button SaveBtn,
+        WpfControls.Button ClearBtn);
+
+    private KeyRowControls BuildKeyRow(string label, SecretAccount account, string friendlyName)
+    {
+        var grid = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 1, 0, 1) };
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(78) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        var lbl = new WpfControls.TextBlock
+        {
+            Text = label,
+            FontSize = 11.5,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        var (pbCont, pb, ph) = WpfHelpers.MakeDarkPasswordBox("Enter key\u2026", fontSize: 11.5);
+
+        void DoSave()
+        {
+            var raw = (pb.Password ?? string.Empty).Trim();
+            if (raw.Length == 0) return;
+            if (_secrets.Save(raw, account))
+            {
+                pb.Clear();
+                _appState.RefreshSecretStatus();
+                ShowKeyStatus($"{friendlyName} key saved.");
+            }
+            else
+            {
+                ClearAllPasswordBoxes();
+                _appState.RefreshSecretStatus();
+                ShowKeyStatus($"Failed to save {friendlyName} key to Windows Credential Manager.", isError: true);
+            }
+        }
+
+        void DoClear()
+        {
+            bool ok = _secrets.Delete(account);
+            pb.Clear();
+            _appState.RefreshSecretStatus();
+            ShowKeyStatus(
+                ok ? $"{friendlyName} key removed." : $"Failed to remove {friendlyName} key from Windows Credential Manager.",
+                isError: !ok);
+        }
+
+        var saveBtn = WpfHelpers.MakeModernButton("Save", DoSave, cornerRadius: 6, padding: new Wpf.Thickness(8, 3.5, 8, 3.5), fontSize: 11, isPrimary: true);
+        saveBtn.Margin = new Wpf.Thickness(5, 0, 0, 0);
+        saveBtn.IsEnabled = false;
+
+        var clearBtn = WpfHelpers.MakeModernButton("Clear", DoClear, cornerRadius: 6, padding: new Wpf.Thickness(8, 3.5, 8, 3.5), fontSize: 11, isDestructive: true);
+        clearBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+
+        pb.PasswordChanged += (_, _) => saveBtn.IsEnabled = !string.IsNullOrWhiteSpace(pb.Password);
+        pb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { DoSave(); e.Handled = true; } };
+
+        WpfControls.Grid.SetColumn(lbl, 0);
+        WpfControls.Grid.SetColumn(pbCont, 1);
+        WpfControls.Grid.SetColumn(saveBtn, 2);
+        WpfControls.Grid.SetColumn(clearBtn, 3);
+        grid.Children.Add(lbl);
+        grid.Children.Add(pbCont);
+        grid.Children.Add(saveBtn);
+        grid.Children.Add(clearBtn);
+
+        return new KeyRowControls(grid, pb, ph, saveBtn, clearBtn);
+    }
+
+    private static void UpdateKeyRow(KeyRowControls row, bool isSaved, string unsavedPlaceholder)
+    {
+        row.Placeholder.Text = isSaved ? "Saved \u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : unsavedPlaceholder;
+        row.Placeholder.Foreground = isSaved ? WpfHelpers.AccentGreenBrush : WpfHelpers.TextMutedBrush;
+        row.ClearBtn.Visibility = isSaved ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+    }
+
+    private sealed record PermPillControls(WpfControls.Button Button, WpfShapes.Ellipse Dot);
+
+    private static PermPillControls BuildPermPill(string title, Action onClick)
+    {
+        var row = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal, VerticalAlignment = Wpf.VerticalAlignment.Center };
+        var dot = new WpfShapes.Ellipse
+        {
+            Width = 7,
+            Height = 7,
+            Fill = WpfHelpers.AccentGreenBrush,
+            Margin = new Wpf.Thickness(0, 0, 5, 0),
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        row.Children.Add(dot);
+        row.Children.Add(new WpfControls.TextBlock
+        {
+            Text = title,
+            FontSize = 11,
+            FontWeight = Wpf.FontWeights.Medium,
+            Foreground = WpfHelpers.TextPrimaryBrush
+        });
+        var btn = WpfHelpers.MakeModernButton(row, onClick, cornerRadius: 11, padding: new Wpf.Thickness(9, 4, 9, 4), background: WpfHelpers.HexBrush("#16FFFFFF"), hoverBackground: WpfHelpers.HexBrush("#26FFFFFF"));
+        btn.Margin = new Wpf.Thickness(0, 0, 6, 5);
+        return new PermPillControls(btn, dot);
+    }
+
+    private static void UpdatePermPill(PermPillControls pill, bool ok, string tip)
+    {
+        pill.Dot.Fill = ok ? WpfHelpers.AccentGreenBrush : WpfHelpers.AccentAmberBrush;
+        pill.Button.ToolTip = tip;
+    }
+
+    private static WpfControls.Border MakeSegmentedContainer()
+    {
+        return new WpfControls.Border
+        {
+            CornerRadius = new Wpf.CornerRadius(8),
+            Background = WpfHelpers.HexBrush("#FF191C23"),
+            BorderBrush = WpfHelpers.HexBrush("#18FFFFFF"),
+            BorderThickness = new Wpf.Thickness(0.75),
+            Padding = new Wpf.Thickness(2),
+            Child = new WpfControls.Grid()
+        };
+    }
+
+    private static WpfControls.Button MakeSegmentButton(string text, Action onClick, double fontSize = 11.2)
+    {
+        return WpfHelpers.MakeModernButton(
+            content: text,
+            onClick: onClick,
+            cornerRadius: 6,
+            padding: new Wpf.Thickness(4, 3.5, 4, 3.5),
+            background: WpfHelpers.TransparentBrush,
+            hoverBackground: WpfHelpers.HexBrush("#18FFFFFF"),
+            pressedBackground: WpfHelpers.HexBrush("#28FFFFFF"),
+            foreground: WpfHelpers.TextSecondaryBrush,
+            borderBrush: WpfHelpers.TransparentBrush,
+            borderThickness: 0,
+            fontSize: fontSize,
+            fontWeight: Wpf.FontWeights.Medium);
+    }
+
+    private static void ApplySegmentStyle(WpfControls.Button btn, bool selected)
+    {
+        btn.Background = selected ? WpfHelpers.AccentBlueBrush : WpfHelpers.TransparentBrush;
+        btn.Foreground = selected ? WpfHelpers.WhiteBrush : WpfHelpers.TextSecondaryBrush;
+        btn.FontWeight = selected ? Wpf.FontWeights.SemiBold : Wpf.FontWeights.Medium;
+    }
+
+    private WpfControls.Button MakePresetChip(string title, string url, string model)
+    {
+        var btn = WpfHelpers.MakeModernButton(title, () =>
+        {
+            _appState.CustomBaseUrl = url;
+            _appState.CustomModelId = model;
+            SetOllamaStatus(string.Empty);
+        }, cornerRadius: 6, padding: new Wpf.Thickness(8, 2.5, 8, 2.5), fontSize: 10.5);
+        btn.Margin = new Wpf.Thickness(0, 0, 4, 4);
+        return btn;
+    }
+
+    private static void ApplyPresetStyle(WpfControls.Button btn, bool selected)
+    {
+        btn.Background = selected ? WpfHelpers.AccentBlueTintBrush : WpfHelpers.HexBrush("#1CFFFFFF");
+        btn.Foreground = selected ? WpfHelpers.HexBrush("#FF80CCFF") : WpfHelpers.TextPrimaryBrush;
+    }
+
+    private static (WpfControls.Grid Row, WpfControls.CheckBox Toggle, WpfControls.TextBlock? Subtitle) MakeToggleRow(
+        string title,
+        string? subtitle,
+        bool initial,
+        Action<bool> onChanged)
+    {
+        var grid = new WpfControls.Grid();
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        WpfControls.TextBlock? subTb = null;
+        if (!string.IsNullOrEmpty(subtitle))
+        {
+            var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, VerticalAlignment = Wpf.VerticalAlignment.Center, Margin = new Wpf.Thickness(0, 0, 10, 0) };
+            stack.Children.Add(new WpfControls.TextBlock { Text = title, FontSize = 11.8, TextWrapping = Wpf.TextWrapping.Wrap });
+            subTb = new WpfControls.TextBlock { Text = subtitle, FontSize = 10, Foreground = WpfHelpers.TextMutedBrush, TextWrapping = Wpf.TextWrapping.Wrap, Margin = new Wpf.Thickness(0, 1, 0, 0) };
+            stack.Children.Add(subTb);
+            WpfControls.Grid.SetColumn(stack, 0);
+            grid.Children.Add(stack);
+        }
+        else
+        {
+            var tb = new WpfControls.TextBlock { Text = title, FontSize = 11.8, VerticalAlignment = Wpf.VerticalAlignment.Center, TextWrapping = Wpf.TextWrapping.Wrap, Margin = new Wpf.Thickness(0, 0, 10, 0) };
+            WpfControls.Grid.SetColumn(tb, 0);
+            grid.Children.Add(tb);
+        }
+
+        var toggle = WpfHelpers.MakeDarkToggle(initial, onChanged);
+        WpfControls.Grid.SetColumn(toggle, 1);
+        grid.Children.Add(toggle);
+        return (grid, toggle, subTb);
+    }
+
+    private static (WpfControls.Grid Row, WpfControls.TextBox Box) MakeLabeledTextField(
+        string label,
+        string placeholder,
+        string initial,
+        Action<string> onCommit)
+    {
+        var grid = new WpfControls.Grid();
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(78) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        grid.Children.Add(new WpfControls.TextBlock { Text = label, FontSize = 11.5, VerticalAlignment = Wpf.VerticalAlignment.Center });
+        var (cont, tb, _) = WpfHelpers.MakeDarkTextBox(placeholder, initial, fontSize: 11.5);
+        tb.LostKeyboardFocus += (_, _) => onCommit((tb.Text ?? string.Empty).Trim());
+        tb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { onCommit((tb.Text ?? string.Empty).Trim()); e.Handled = true; } };
+        WpfControls.Grid.SetColumn(cont, 1);
+        grid.Children.Add(cont);
+        return (grid, tb);
+    }
+
+    private static (WpfControls.Grid Row, WpfControls.ComboBox Combo) MakeLabeledCombo(
+        string label,
+        IEnumerable<(object Value, string Display)> items,
+        Action<object> onSelected)
+    {
+        var grid = new WpfControls.Grid();
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(88) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        grid.Children.Add(new WpfControls.TextBlock { Text = label, FontSize = 11.5, VerticalAlignment = Wpf.VerticalAlignment.Center });
+        var combo = WpfHelpers.MakeDarkComboBox();
+        foreach (var (val, display) in items)
+            combo.Items.Add(new WpfControls.ComboBoxItem { Content = display, Tag = val });
+        combo.SelectionChanged += (_, _) =>
+        {
+            if (combo.SelectedItem is WpfControls.ComboBoxItem { Tag: { } tag })
+                onSelected(tag);
+        };
+        WpfControls.Grid.SetColumn(combo, 1);
+        grid.Children.Add(combo);
+        return (grid, combo);
+    }
+
+    private static void SelectComboByTag(WpfControls.ComboBox combo, object value)
+    {
+        for (int i = 0; i < combo.Items.Count; i++)
+        {
+            if (combo.Items[i] is WpfControls.ComboBoxItem item && Equals(item.Tag, value))
+            {
+                if (combo.SelectedIndex != i) combo.SelectedIndex = i;
+                return;
+            }
+        }
+    }
+
+    private static WpfControls.Expander MakeDarkExpander(string headerText, Wpf.UIElement content)
+    {
+        var chevron = new WpfControls.TextBlock
+        {
+            Text = "\u25B8",
+            FontSize = 11,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            Margin = new Wpf.Thickness(0, 0, 6, 0),
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        var title = new WpfControls.TextBlock
+        {
+            Text = headerText,
+            FontSize = 12,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        var headerRow = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
+        headerRow.Children.Add(chevron);
+        headerRow.Children.Add(title);
+
+        var toggleTemplate = new WpfControls.ControlTemplate(typeof(WpfPrimitives.ToggleButton));
+        var cp = new Wpf.FrameworkElementFactory(typeof(WpfControls.ContentPresenter));
+        cp.SetValue(Wpf.FrameworkElement.HorizontalAlignmentProperty, Wpf.HorizontalAlignment.Left);
+        cp.SetValue(Wpf.FrameworkElement.VerticalAlignmentProperty, Wpf.VerticalAlignment.Center);
+        var headerWrap = new Wpf.FrameworkElementFactory(typeof(WpfControls.Border));
+        headerWrap.SetValue(WpfControls.Border.BackgroundProperty, WpfHelpers.TransparentBrush);
+        headerWrap.SetValue(WpfControls.Border.PaddingProperty, new Wpf.Thickness(0, 2, 0, 2));
+        headerWrap.AppendChild(cp);
+        toggleTemplate.VisualTree = headerWrap;
+
+        var expTemplate = new WpfControls.ControlTemplate(typeof(WpfControls.Expander));
+        var stack = new Wpf.FrameworkElementFactory(typeof(WpfControls.StackPanel));
+        var headerToggle = new Wpf.FrameworkElementFactory(typeof(WpfPrimitives.ToggleButton));
+        headerToggle.SetValue(WpfControls.Control.TemplateProperty, toggleTemplate);
+        headerToggle.SetValue(Wpf.FrameworkElement.CursorProperty, WpfInput.Cursors.Hand);
+        headerToggle.SetValue(Wpf.UIElement.FocusableProperty, false);
+        headerToggle.SetValue(WpfControls.ContentControl.ContentProperty, new Wpf.TemplateBindingExtension(WpfControls.HeaderedContentControl.HeaderProperty));
+        headerToggle.SetBinding(WpfPrimitives.ToggleButton.IsCheckedProperty, new WpfData.Binding("IsExpanded")
+        {
+            Mode = WpfData.BindingMode.TwoWay,
+            RelativeSource = WpfData.RelativeSource.TemplatedParent
+        });
+        var bodySite = new Wpf.FrameworkElementFactory(typeof(WpfControls.ContentPresenter)) { Name = "ExpandSite" };
+        bodySite.SetValue(Wpf.UIElement.VisibilityProperty, Wpf.Visibility.Collapsed);
+        stack.AppendChild(headerToggle);
+        stack.AppendChild(bodySite);
+        expTemplate.VisualTree = stack;
+
+        var expandedTrigger = new Wpf.Trigger { Property = WpfControls.Expander.IsExpandedProperty, Value = true };
+        expandedTrigger.Setters.Add(new Wpf.Setter(Wpf.UIElement.VisibilityProperty, Wpf.Visibility.Visible, "ExpandSite"));
+        expTemplate.Triggers.Add(expandedTrigger);
+
+        var exp = new WpfControls.Expander
+        {
+            Header = headerRow,
+            Content = content,
+            Template = expTemplate,
+            IsExpanded = false
+        };
+        exp.Expanded += (_, _) => chevron.Text = "\u25BE";
+        exp.Collapsed += (_, _) => chevron.Text = "\u25B8";
+        return exp;
+    }
+
+    private void FlashLater(int ms, Action action)
+    {
+        var timer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Normal, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(ms)
+        };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (!_disposed) action();
+        };
+        timer.Start();
+    }
+
+    private void RunOnUi(Action action)
+    {
+        if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        if (Dispatcher.CheckAccess()) action();
+        else Dispatcher.BeginInvoke(action);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _appState.PropertyChanged -= OnAppStatePropertyChanged;
+        _appState.DrawingsChanged -= OnDrawingsChanged;
+        _appState.LogChanged -= OnLogChanged;
+        _appState.PopoverMetrics.PropertyChanged -= OnPopoverMetricsChanged;
+        _appState.PopoverMetrics.SetPopoverVisible(false, null);
+
+        if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+        {
+            void Cleanup()
+            {
+                try { ClearAllPasswordBoxes(); } catch { }
+                try { Close(); } catch { }
+            }
+            if (Dispatcher.CheckAccess()) Cleanup();
+            else Dispatcher.BeginInvoke(Cleanup);
+        }
+    }
+}

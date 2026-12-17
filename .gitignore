@@ -1,0 +1,26 @@
+# .NET build artifacts
+bin/
+obj/
+publish/
+build/
+dist/
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+TestResults/
+coverage*.xml
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Optional compiled Darian Windows helpers (built via scripts/build_darian.ps1 or CI)
+resources/Darian/*.exe
+
+# Optional runtime-downloaded models (stored in %LOCALAPPDATA%\Benson\Models, never committed)
+models/
+*.onnx
+*.tar.bz2

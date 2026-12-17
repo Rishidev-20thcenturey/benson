@@ -1,0 +1,76 @@
+<p align="center">
+  <img src="docs/icon.png" width="96" height="96" alt="Benson app icon" />
+</p>
+
+<h1 align="center">Benson for Windows</h1>
+
+<p align="center">
+  A native Windows 10/11 (x64 &amp; ARM64) voice and vision desktop agent built in C# / .NET 9 (WPF + Win32 + WinRT).<br/>
+  Watches your screen when needed, listens 100% locally ($0 voice API fees), and controls your PC with your own API keys (BYOK).
+</p>
+
+<p align="center">
+  <img src="docs/hud-states.png" width="560" alt="Benson Listening, Thinking, and Working status pills" />
+</p>
+
+> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`2e2119f`) as a standalone Windows-native repository.
+
+## Features
+
+- **Fast & low cost (BYOK):** Anthropic Messages API (`claude-haiku-5-5` recommended) and OpenAI Responses API (`gpt-6.1-luna`) with SSE streaming tool-call execution, prompt caching, reasoning effort controls, and optional OpenAI-compatible endpoints (**Ollama**, **LM Studio**, **OpenRouter**). Optional **Gemini Decision 2** (with multimodal WAV audio triage) and **TypeSafe Jev** turbo accelerators.
+- **Hands-free local voice ($0):**
+  - **Earlybird-29M** bundled directly (`resources/Earlybird/`, ~17 MB, MIT) with a native C# SIMD Group-128 Q4/Q8 streaming decoder — zero Python required.
+  - **Optional Parakeet TDT & Silero VAD** powered by **sherpa-onnx** (1-click opt-in downloads in Settings to `%LOCALAPPDATA%\Benson\Models`; nothing downloaded silently).
+  - **Windows Speech** fallback when Earlybird assets are absent, plus optional OpenAI `gpt-4o-mini-transcribe` cloud refine.
+  - **Local voice replies:** Supports bundled native `darian-{pico,nano,clear}.exe` helpers (via `scripts/build_darian.ps1`) with automatic fallback to Windows OneCore / SAPI TTS.
+- **Instant local commands ($0):** Open and close apps or websites (reusing existing browser tabs via CDP / UI Automation), live voice scrolling, live dictation, push-to-talk smart dictation, YouTube seeking, in-page find, window tiling (left/right/maximize with DWM border compensation), dark mode toggle, media/volume/brightness keys, zero-token local screen watchers, screen recording (`.mp4` via `ffmpeg` if available, `.avi` MJPEG fallback), personal memory (`memory.md`), and multi-step undo.
+- **Native Windows UI:**
+  - Floating top-center non-activating status pill with animated orb, live narration, Guide Mode controls, 4s Undo chip, Background CDP Mini-PiP preview, confirmation popover, and temporary click-dodge.
+  - Per-monitor click-through transparent HUD overlay with hand-drawn annotations, interactive step-by-step Guide Mode, Pre-Flight amber spotlight, custom lockstep cursor, and adaptive light/dark typewriter reply cards.
+  - Pure-black Dynamic Island Command Bar (`Alt + Space`, always hidden from screen shares via `WDA_EXCLUDEFROMCAPTURE`) with mid-task steering mode and 30-entry `↑`/`↓` history.
+  - System tray icon + docked dark Settings popover (`444×600`).
+- **Private & secure by default:**
+  - **Local Privacy Shield** hides Benson overlays (`WDA_EXCLUDEFROMCAPTURE` toggle) and masks password managers (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`, `Dashlane`, `LastPass`, `Proton Pass`, `Signal`, `Windows Security`) and custom blocked apps, plus password fields and OCR-detected API keys, JWTs, PEM keys, SSNs, and Luhn credit cards locally before upload.
+  - API keys are stored only in **Windows Credential Manager** (`CRED_TYPE_GENERIC` under `com.kenveroworks.benson.byok/*`).
+  - OS-layer **SafetyGate** hard-blocks credential/DPAPI/SAM/SSH/AWS/self-tampering commands and UAC dialogs, confirms destructive actions (voice or button, 15s timeout, session allowlist), and includes instant kill-switches (`"STOP"`, `Alt + Esc`, `Esc × 2`, or moving your mouse).
+- **Built-in MCP server (`Benson.exe --mcp`):** Drive Windows safely over JSON-RPC 2.0 stdio (`2024-11-05`, `benson-windows`) from Claude Code, Cursor, or Codex.
+
+## Keyboard Shortcuts (Windows)
+
+| Action | Default | Configurable in Settings |
+|---|---|---|
+| Command Bar (type / steer) | `Alt + Space` | `Alt + Space`, `Ctrl + Shift + Space`, `Ctrl + Space`, `Alt + J` |
+| Emergency Stop / Abort | `Alt + Esc` or `Esc × 2` | `Alt + Esc`, `Ctrl + Esc`, `Esc × 2 only` |
+| Push-to-Talk | `Off` | `Right Ctrl + Alt`, `Right Alt`, `F13 / Copilot Key` |
+
+## Build & Run (Windows 10/11)
+
+Requires [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows 10 (19041+) or Windows 11.
+
+```powershell
+# Run core unit tests (also runs on macOS/Linux)
+dotnet test src/Benson.Tests/Benson.Tests.csproj
+
+# Optional: compile native Darian TTS helpers at a pinned 40-char commit SHA (requires C++17 toolchain or CMake)
+./scripts/build_darian.ps1 -CommitSha <40-char-commit-sha>
+
+# Build single-file self-contained Benson.exe (win-x64 or win-arm64)
+./scripts/build.ps1 -Runtime win-x64
+
+# Run
+.\dist\Benson-win-x64\Benson.exe
+```
+
+## Architecture
+
+- `src/Benson.Core` (`net9.0`) — Cross-platform core: Earlybird-29M SIMD streaming decoder, Wake/STT controller, Privacy Shield, SafetyGate, Anthropic/OpenAI/Custom/Jev/Gemini Decision clients, SSE streaming action scanner, SSRF-hardened web search, 30-turn orchestrator, Tier-0 local commands, ActionJournal, memory store, watcher, Guide Mode, and MCP server.
+- `src/Benson.Windows` (`net9.0-windows10.0.19041.0`) — Native Windows backend & programmatic WPF UI: Win32 P/Invoke, Credential Manager, UI Automation, `SendInput` + `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks, dynamic-FPS screen capture + `Windows.Media.Ocr` + WASAPI loopback audio ear, screen recorder, PowerShell/CDP/UIA browser tools, WASAPI capture, `sherpa-onnx` Parakeet + Silero VAD, Darian/OneCore/SAPI TTS, and all floating overlays.
+- `src/Benson.Tests` (`net9.0`) — NUnit test suite covering security, privacy redaction, LLM clients, streaming scanners, Earlybird-29M real-weight smoke test, wake word & voice parsers, vision math, browser helpers, orchestrator logic, and MCP protocol.
+
+## License
+
+- **Benson:** [MIT License](LICENSE)
+- **Earlybird-29M / Moonshine:** MIT License (`resources/LICENSES/EARLYBIRD-LICENSE.txt`)
+- **Darian Voice / CMU Dict:** MIT + BSD-2-Clause (`resources/LICENSES/DARIAN-LICENSE.txt`)
+- **sherpa-onnx:** Apache License 2.0 (`resources/LICENSES/SHERPA-ONNX-LICENSE.txt`)
+- **NAudio:** MIT License (`resources/LICENSES/NAUDIO-LICENSE.txt`)

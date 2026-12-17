@@ -1,0 +1,1136 @@
+using System.ComponentModel;
+using Benson.Core.Brain;
+using Benson.Core.Models;
+using Benson.Core.State;
+using Wpf = System.Windows;
+using WpfAnim = System.Windows.Media.Animation;
+using WpfControls = System.Windows.Controls;
+using WpfEffects = System.Windows.Media.Effects;
+using WpfInput = System.Windows.Input;
+using WpfMedia = System.Windows.Media;
+using WpfShapes = System.Windows.Shapes;
+using WpfThreading = System.Windows.Threading;
+
+namespace Benson.Windows.UI;
+
+/// <summary>
+/// Top-center non-activating floating status pill:
+/// - Luminous 5-lobe rotating blue glass orb (paused when hidden for 0% idle GPU)
+/// - Frosted dark narrating pill + white circular [■] stop button
+/// - Interactive Guide Mode pill (Step k/N, Next, Done)
+/// - Undo chip (↩ Undo · summary)
+/// - Clickable Background Browser Mini-PiP card (192×100)
+/// - SafetyGate confirmation popover (width 344) with Cancel / This session / Confirm
+/// - 220 ms hide debounce, live StealthOnScreenShare exclusion, and temporary click dodge
+/// </summary>
+public sealed class StatusPillWindow : Wpf.Window, IDisposable
+{
+    public const double PillWindowWidth = 368.0;
+
+    private readonly AppState _appState;
+    private readonly GuideModeController _guide;
+    private readonly Func<bool> _hasRunningTask;
+    private readonly Action _onEmergencyStop;
+    private readonly Action _onStopRecording;
+    private readonly Action _onUndoLastTask;
+    private readonly Action<string?> _onFocusPipTab;
+    private readonly Action<bool, bool> _onResolveConfirmation;
+
+    private readonly WpfThreading.DispatcherTimer _hideDebounceTimer;
+
+    // Visual containers
+    private readonly WpfControls.StackPanel _rootStack;
+    private readonly WpfControls.Grid _orbHost;
+    private readonly WpfShapes.Ellipse _orbGlow;
+    private readonly WpfControls.Grid _orbLobesHost;
+    private readonly WpfShapes.Ellipse[] _orbLobes = new WpfShapes.Ellipse[5];
+    private readonly WpfShapes.Ellipse _orbCore;
+    private readonly WpfMedia.RotateTransform _orbitRotate;
+    private readonly WpfMedia.ScaleTransform _breatheScale;
+    private readonly WpfShapes.Path _waveformEmblem;
+    private readonly WpfShapes.Path _pointerEmblem;
+
+    private readonly WpfControls.Border _statusPill;
+    private readonly WpfShapes.Ellipse _recDot;
+    private readonly WpfControls.TextBlock _statusText;
+    private readonly WpfControls.Button _stopButton;
+
+    private readonly WpfControls.Border _guidePill;
+    private readonly WpfControls.TextBlock _guideStepText;
+
+    private readonly WpfControls.Button _undoChipButton;
+    private readonly WpfControls.TextBlock _undoDotText;
+    private readonly WpfControls.TextBlock _undoSummaryText;
+
+    private readonly WpfControls.Button _pipCardButton;
+    private readonly WpfControls.TextBlock _pipTitleText;
+    private readonly WpfControls.Image _pipImage;
+
+    private readonly WpfControls.Border _confirmCard;
+    private readonly WpfControls.TextBlock _confirmSummaryText;
+    private readonly WpfControls.TextBlock _confirmReasonText;
+    private readonly WpfControls.Border _confirmPreviewBorder;
+    private readonly WpfControls.TextBlock _confirmPreviewText;
+
+    private static readonly TimeSpan ConfirmationClickCooldown = TimeSpan.FromMilliseconds(300);
+
+    private bool _isOrbAnimating;
+    private int _dodgeDepth;
+    private RectD _dodgedFrame;
+    private PendingConfirmation? _lastConfirmation;
+    private DateTime _confirmShownAtUtc;
+    private bool _disposed;
+    private string _lastOrbPaletteKey = string.Empty;
+    private byte[]? _lastPipBytes;
+    private string? _activePipTabId;
+
+    public StatusPillWindow(
+        AppState appState,
+        GuideModeController guide,
+        Func<bool> hasRunningTask,
+        Action onEmergencyStop,
+        Action onStopRecording,
+        Action onUndoLastTask,
+        Action<string?> onFocusPipTab,
+        Action<bool, bool> onResolveConfirmation)
+    {
+        _appState = appState;
+        _guide = guide;
+        _hasRunningTask = hasRunningTask;
+        _onEmergencyStop = onEmergencyStop;
+        _onStopRecording = onStopRecording;
+        _onUndoLastTask = onUndoLastTask;
+        _onFocusPipTab = onFocusPipTab;
+        _onResolveConfirmation = onResolveConfirmation;
+
+        Title = "Benson Status";
+        Width = PillWindowWidth;
+        SizeToContent = Wpf.SizeToContent.Height;
+        AllowsTransparency = true;
+        WindowStyle = Wpf.WindowStyle.None;
+        Background = WpfHelpers.TransparentBrush;
+        Topmost = true;
+        ShowInTaskbar = false;
+        ShowActivated = false;
+        ResizeMode = Wpf.ResizeMode.NoResize;
+        Focusable = false;
+
+        WpfHelpers.ApplyOverlayWindowStyles(this, clickThrough: false, noActivate: true);
+        WpfHelpers.SetStealthExcludeFromCapture(this, _appState.StealthOnScreenShare);
+
+        // 1. Orb
+        (_orbHost, _orbGlow, _orbLobesHost, _orbCore, _orbitRotate, _breatheScale, _waveformEmblem, _pointerEmblem) = BuildOrb();
+
+        // 2. Narrating status pill
+        (_statusPill, _recDot, _statusText, _stopButton) = BuildStatusPill();
+
+        // 3. Guide mode pill
+        (_guidePill, _guideStepText) = BuildGuidePill();
+
+        // 4. Undo chip
+        (_undoChipButton, _undoDotText, _undoSummaryText) = BuildUndoChip();
+
+        // 5. Mini-PiP card
+        (_pipCardButton, _pipTitleText, _pipImage) = BuildPipCard();
+
+        // 6. Confirm popover card
+        (_confirmCard, _confirmSummaryText, _confirmReasonText, _confirmPreviewBorder, _confirmPreviewText) = BuildConfirmCard();
+
+        _rootStack = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Vertical,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            Margin = new Wpf.Thickness(10, 4, 10, 14)
+        };
+        _rootStack.Children.Add(_orbHost);
+        _rootStack.Children.Add(_statusPill);
+        _rootStack.Children.Add(_guidePill);
+        _rootStack.Children.Add(_undoChipButton);
+        _rootStack.Children.Add(_confirmCard);
+        _rootStack.Children.Add(_pipCardButton);
+
+        Content = _rootStack;
+
+        _hideDebounceTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Normal, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(220)
+        };
+        _hideDebounceTimer.Tick += (_, _) =>
+        {
+            _hideDebounceTimer.Stop();
+            if (_disposed) return;
+            if (!IsActiveState())
+            {
+                SetOrbAnimating(false);
+                if (IsVisible) Hide();
+            }
+        };
+
+        _appState.PropertyChanged += OnAppStatePropertyChanged;
+        _guide.StateChanged += OnGuideStateChanged;
+
+        // Pre-warm HWND for 0 ms wake reveal while keeping window hidden
+        PositionOnPrimaryTopCenter();
+        WpfHelpers.EnsureWindowHandle(this);
+        SyncOnUiThread();
+    }
+
+    public void SyncNow()
+    {
+        if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        if (Dispatcher.CheckAccess())
+            SyncOnUiThread();
+        else
+            Dispatcher.BeginInvoke(SyncOnUiThread);
+    }
+
+    public void HideImmediately()
+    {
+        if (_disposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        void DoHide()
+        {
+            _hideDebounceTimer.Stop();
+            _dodgeDepth = 0;
+            _lastConfirmation = null;
+            WpfHelpers.ApplyOverlayWindowStyles(this, clickThrough: false, noActivate: true);
+            SetOrbAnimating(false);
+            if (IsVisible) Hide();
+        }
+        if (Dispatcher.CheckAccess()) DoHide();
+        else Dispatcher.BeginInvoke(DoHide);
+    }
+
+    protected override void OnDpiChanged(Wpf.DpiScale oldDpi, Wpf.DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (!_disposed)
+            WpfHelpers.SetStealthExcludeFromCapture(this, _appState.StealthOnScreenShare);
+    }
+
+    public async Task<T> WithTemporaryDodgeAsync<T>(PointD globalPoint, Func<Task<T>> action)
+    {
+        if (_disposed)
+            return await action().ConfigureAwait(false);
+
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+            if (_appState.PendingConfirmation is not null)
+                throw new InvalidOperationException("Blocked click on active confirmation dialog");
+            return await action().ConfigureAwait(false);
+        }
+
+        (bool blocked, bool dodged) = await Dispatcher.InvokeAsync(() =>
+        {
+            if (_disposed)
+                return (false, false);
+
+            double scale = WpfHelpers.GetDpiScale(this);
+            if (_appState.PendingConfirmation is not null)
+            {
+                double confirmPad = Math.Max(12.0, 12.0 * scale);
+                if (IsVisible)
+                {
+                    var confirmFrame = WpfHelpers.GetWindowPhysicalBounds(this);
+                    if (confirmFrame.InsetBy(-confirmPad, -confirmPad).Contains(globalPoint))
+                        return (true, false);
+                }
+                else if (_dodgeDepth > 0 && _dodgedFrame.InsetBy(-confirmPad, -confirmPad).Contains(globalPoint))
+                {
+                    return (true, false);
+                }
+                return (false, false);
+            }
+
+            if (!IsVisible && _dodgeDepth == 0)
+                return (false, false);
+
+            var frame = _dodgeDepth > 0 ? _dodgedFrame : WpfHelpers.GetWindowPhysicalBounds(this);
+            double pad = 36.0 * scale;
+            if (!frame.InsetBy(-pad, -pad).Contains(globalPoint))
+                return (false, false);
+
+            if (_dodgeDepth == 0)
+            {
+                _dodgedFrame = frame;
+                WpfHelpers.ApplyOverlayWindowStyles(this, clickThrough: true, noActivate: true);
+                Hide();
+            }
+            _dodgeDepth++;
+            return (false, true);
+        });
+
+        if (blocked)
+            throw new InvalidOperationException("Blocked click on active confirmation dialog");
+
+        if (!dodged)
+            return await action().ConfigureAwait(false);
+
+        try
+        {
+            await Task.Delay(25).ConfigureAwait(false);
+            return await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!_disposed && !Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (_disposed) return;
+                    if (_dodgeDepth > 0) _dodgeDepth--;
+                    if (_dodgeDepth == 0)
+                    {
+                        WpfHelpers.ApplyOverlayWindowStyles(this, clickThrough: false, noActivate: true);
+                        if (IsActiveState()) SyncOnUiThread();
+                    }
+                });
+            }
+        }
+    }
+
+    private void OnAppStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(AppState.Phase):
+            case nameof(AppState.PendingConfirmation):
+            case nameof(AppState.CanUndoLastTask):
+            case nameof(AppState.LastTaskUndoSummary):
+            case nameof(AppState.BackgroundPipThumbnail):
+            case nameof(AppState.BackgroundPipTabTitle):
+            case nameof(AppState.BackgroundPipTabId):
+            case nameof(AppState.IsScreenRecording):
+            case nameof(AppState.ScreenRecordingCountdown):
+            case nameof(AppState.LiveStatusText):
+            case nameof(AppState.StealthOnScreenShare):
+                SyncNow();
+                break;
+        }
+    }
+
+    private void OnGuideStateChanged() => SyncNow();
+
+    private bool IsActiveState()
+    {
+        return _appState.Phase is JarvisPhase.Listening or JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming
+               || _appState.PendingConfirmation is not null
+               || _appState.IsScreenRecording
+               || (_appState.ScreenRecordingCountdown ?? 0) > 0
+               || _appState.CanUndoLastTask
+               || _guide.IsActive;
+    }
+
+    private void SyncOnUiThread()
+    {
+        if (_disposed) return;
+
+        WpfHelpers.SetStealthExcludeFromCapture(this, _appState.StealthOnScreenShare);
+
+        if (!IsActiveState())
+        {
+            _lastConfirmation = null;
+            if (IsVisible && !_hideDebounceTimer.IsEnabled)
+                _hideDebounceTimer.Start();
+            else if (!IsVisible)
+                SetOrbAnimating(false);
+            return;
+        }
+
+        _hideDebounceTimer.Stop();
+        bool wasConfirmVisible = IsVisible && _confirmCard.Visibility == Wpf.Visibility.Visible;
+
+        var phase = _appState.Phase;
+        var pending = _appState.PendingConfirmation;
+        var isRec = _appState.IsScreenRecording;
+        var countdown = _appState.ScreenRecordingCountdown;
+        var isRecActive = isRec || (countdown ?? 0) > 0;
+        var guideActive = _guide.IsActive;
+        var canUndo = _appState.CanUndoLastTask;
+
+        bool isUndoChipOnly = canUndo
+                              && phase == JarvisPhase.Sleeping
+                              && pending is null
+                              && !isRecActive
+                              && !guideActive;
+
+        // Orb
+        _orbHost.Visibility = isUndoChipOnly ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
+        if (!isUndoChipOnly)
+        {
+            UpdateOrbAppearance(phase, isRecActive);
+            bool showWave = phase == JarvisPhase.Listening && !isRecActive;
+            _waveformEmblem.Visibility = showWave ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _pointerEmblem.Visibility = showWave ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
+        }
+
+        // Undo chip
+        if (isUndoChipOnly)
+        {
+            _undoChipButton.Visibility = Wpf.Visibility.Visible;
+            var summary = _appState.LastTaskUndoSummary;
+            bool hasSummary = !string.IsNullOrWhiteSpace(summary);
+            _undoDotText.Visibility = hasSummary ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _undoSummaryText.Visibility = hasSummary ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _undoSummaryText.Text = summary;
+        }
+        else
+        {
+            _undoChipButton.Visibility = Wpf.Visibility.Collapsed;
+        }
+
+        // Confirm / Guide / Status pill
+        if (isUndoChipOnly)
+        {
+            _confirmCard.Visibility = Wpf.Visibility.Collapsed;
+            _guidePill.Visibility = Wpf.Visibility.Collapsed;
+            _statusPill.Visibility = Wpf.Visibility.Collapsed;
+        }
+        else if (pending is not null)
+        {
+            _confirmCard.Visibility = Wpf.Visibility.Visible;
+            _guidePill.Visibility = Wpf.Visibility.Collapsed;
+            _statusPill.Visibility = Wpf.Visibility.Collapsed;
+
+            _confirmSummaryText.Text = pending.Summary;
+            bool hasReason = !string.IsNullOrWhiteSpace(pending.Reason);
+            _confirmReasonText.Visibility = hasReason ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _confirmReasonText.Text = pending.Reason;
+
+            bool hasPreview = !string.IsNullOrWhiteSpace(pending.CommandPreview);
+            _confirmPreviewBorder.Visibility = hasPreview ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _confirmPreviewText.Text = pending.CommandPreview;
+        }
+        else if (guideActive && phase == JarvisPhase.Sleeping && !isRecActive)
+        {
+            _confirmCard.Visibility = Wpf.Visibility.Collapsed;
+            _guidePill.Visibility = Wpf.Visibility.Visible;
+            _statusPill.Visibility = Wpf.Visibility.Collapsed;
+            _guideStepText.Text = $"Step {_guide.StepProgressLabel}";
+        }
+        else
+        {
+            _confirmCard.Visibility = Wpf.Visibility.Collapsed;
+            _guidePill.Visibility = Wpf.Visibility.Collapsed;
+            _statusPill.Visibility = Wpf.Visibility.Visible;
+            _recDot.Visibility = isRecActive ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _statusText.Text = ResolveStatusTitle(phase, isRec, countdown, guideActive);
+            _stopButton.ToolTip = isRecActive ? "Stop screen recording" : "Stop Benson immediately";
+        }
+
+        // Background Mini-PiP card
+        var pipBytes = _appState.BackgroundPipThumbnail;
+        if (!isUndoChipOnly && pending is null && pipBytes is { Length: > 0 })
+        {
+            if (!ReferenceEquals(pipBytes, _lastPipBytes))
+            {
+                _lastPipBytes = pipBytes;
+                _pipImage.Source = WpfHelpers.DecodeImageFromBytes(pipBytes);
+            }
+            var title = _appState.BackgroundPipTabTitle;
+            _pipTitleText.Text = string.IsNullOrWhiteSpace(title) ? "Background Tab" : title;
+            _activePipTabId = _appState.BackgroundPipTabId;
+            _pipCardButton.Visibility = _pipImage.Source is not null ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        }
+        else
+        {
+            _pipCardButton.Visibility = Wpf.Visibility.Collapsed;
+        }
+
+        PositionOnPrimaryTopCenter();
+
+        if (!IsVisible && _dodgeDepth == 0)
+        {
+            Show();
+            WpfHelpers.SetStealthExcludeFromCapture(this, _appState.StealthOnScreenShare);
+            Topmost = true;
+        }
+
+        bool isConfirmVisible = IsVisible && _confirmCard.Visibility == Wpf.Visibility.Visible && pending is not null && !isUndoChipOnly;
+        if (isConfirmVisible)
+        {
+            if (!wasConfirmVisible || !ReferenceEquals(pending, _lastConfirmation))
+            {
+                _lastConfirmation = pending;
+                _confirmShownAtUtc = DateTime.UtcNow;
+            }
+        }
+        else if (pending is null || isUndoChipOnly)
+        {
+            _lastConfirmation = null;
+        }
+
+        SetOrbAnimating(IsVisible && _dodgeDepth == 0 && !isUndoChipOnly);
+    }
+
+    private string ResolveStatusTitle(JarvisPhase phase, bool isRec, int? countdown, bool guideActive)
+    {
+        if (countdown is > 0) return $"Recording in {countdown.Value}\u2026";
+        var live = (_appState.LiveStatusText ?? string.Empty).Trim();
+        if (isRec && (phase == JarvisPhase.Sleeping || live.Length == 0)) return "Recording";
+        return phase switch
+        {
+            JarvisPhase.Listening => live.Length > 0 ? live : "Listening",
+            JarvisPhase.Thinking => live.Length > 0 ? live : "Thinking",
+            JarvisPhase.Acting => live.Length > 0 ? live : "Working",
+            JarvisPhase.Confirming => "Confirm action",
+            JarvisPhase.Error => "Error",
+            JarvisPhase.Sleeping => guideActive ? $"Guide {_guide.StepProgressLabel}" : "Working",
+            _ => "Working"
+        };
+    }
+
+    private void PositionOnPrimaryTopCenter()
+    {
+        var primary = WpfHelpers.GetPrimaryScreenDipBounds();
+        double targetLeft = primary.X + (primary.Width - PillWindowWidth) * 0.5;
+        double targetTop = primary.Y + 6.0;
+        if (Math.Abs(Left - targetLeft) > 0.5) Left = targetLeft;
+        if (Math.Abs(Top - targetTop) > 0.5) Top = targetTop;
+    }
+
+    private void UpdateOrbAppearance(JarvisPhase phase, bool isRecActive)
+    {
+        string key = isRecActive ? "rec" : phase.ToString();
+        if (_lastOrbPaletteKey == key) return;
+        _lastOrbPaletteKey = key;
+
+        (WpfMedia.Color outer, WpfMedia.Color core, WpfMedia.Color rim) = isRecActive
+            ? (WpfHelpers.RgbF(1.0, 0.36, 0.38), WpfHelpers.RgbF(0.90, 0.16, 0.22), WpfHelpers.RgbF(1.0, 0.80, 0.82))
+            : phase switch
+            {
+                JarvisPhase.Listening => (WpfHelpers.RgbF(0.36, 0.78, 1.0), WpfHelpers.RgbF(0.16, 0.56, 0.98), WpfHelpers.RgbF(0.78, 0.94, 1.0)),
+                JarvisPhase.Thinking => (WpfHelpers.RgbF(0.48, 0.70, 1.0), WpfHelpers.RgbF(0.34, 0.52, 0.98), WpfHelpers.RgbF(0.84, 0.90, 1.0)),
+                JarvisPhase.Acting => (WpfHelpers.RgbF(0.34, 0.76, 1.0), WpfHelpers.RgbF(0.14, 0.54, 0.98), WpfHelpers.RgbF(0.80, 0.95, 1.0)),
+                JarvisPhase.Confirming => (WpfHelpers.RgbF(1.0, 0.72, 0.32), WpfHelpers.RgbF(0.95, 0.52, 0.14), WpfHelpers.RgbF(1.0, 0.92, 0.76)),
+                _ => (WpfHelpers.RgbF(0.40, 0.76, 1.0), WpfHelpers.RgbF(0.20, 0.55, 0.96), WpfHelpers.RgbF(0.82, 0.94, 1.0))
+            };
+
+        _orbGlow.Fill = WpfHelpers.BrushOf(outer, 0.38);
+
+        var lobeGrad = new WpfMedia.RadialGradientBrush
+        {
+            Center = new Wpf.Point(0.5, 0.5),
+            GradientOrigin = new Wpf.Point(0.5, 0.5),
+            RadiusX = 0.68,
+            RadiusY = 0.68
+        };
+        lobeGrad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.Rgba(rim.R, rim.G, rim.B, 0.92), 0.1));
+        lobeGrad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.Rgba(outer.R, outer.G, outer.B, 0.88), 0.55));
+        lobeGrad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.Rgba(core.R, core.G, core.B, 0.75), 1.0));
+        WpfHelpers.Freeze(lobeGrad);
+
+        for (int i = 0; i < _orbLobes.Length; i++)
+            _orbLobes[i].Fill = lobeGrad;
+
+        var coreGrad = new WpfMedia.RadialGradientBrush
+        {
+            Center = new Wpf.Point(0.32, 0.28),
+            GradientOrigin = new Wpf.Point(0.26, 0.22),
+            RadiusX = 0.78,
+            RadiusY = 0.78
+        };
+        coreGrad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.Rgba(rim.R, rim.G, rim.B, 0.95), 0.08));
+        coreGrad.GradientStops.Add(new WpfMedia.GradientStop(WpfHelpers.Rgba(outer.R, outer.G, outer.B, 0.92), 0.52));
+        coreGrad.GradientStops.Add(new WpfMedia.GradientStop(core, 1.0));
+        WpfHelpers.Freeze(coreGrad);
+        _orbCore.Fill = coreGrad;
+
+        _orbLobesHost.Effect = WpfHelpers.MakeShadow(blurRadius: 12, shadowDepth: 3, opacity: 0.35, color: core);
+    }
+
+    private void SetOrbAnimating(bool active)
+    {
+        if (active == _isOrbAnimating) return;
+        _isOrbAnimating = active;
+        if (active)
+        {
+            var rotateAnim = new WpfAnim.DoubleAnimation(0, 360, new Wpf.Duration(TimeSpan.FromSeconds(9.0)))
+            {
+                RepeatBehavior = WpfAnim.RepeatBehavior.Forever
+            };
+            _orbitRotate.BeginAnimation(WpfMedia.RotateTransform.AngleProperty, rotateAnim);
+
+            var ease = new WpfAnim.SineEase { EasingMode = WpfAnim.EasingMode.EaseInOut };
+            var scaleXAnim = new WpfAnim.DoubleAnimation(1.0, 1.06, new Wpf.Duration(TimeSpan.FromSeconds(1.5)))
+            {
+                AutoReverse = true,
+                RepeatBehavior = WpfAnim.RepeatBehavior.Forever,
+                EasingFunction = ease
+            };
+            var scaleYAnim = new WpfAnim.DoubleAnimation(1.0, 1.06, new Wpf.Duration(TimeSpan.FromSeconds(1.5)))
+            {
+                AutoReverse = true,
+                RepeatBehavior = WpfAnim.RepeatBehavior.Forever,
+                EasingFunction = ease
+            };
+            _breatheScale.BeginAnimation(WpfMedia.ScaleTransform.ScaleXProperty, scaleXAnim);
+            _breatheScale.BeginAnimation(WpfMedia.ScaleTransform.ScaleYProperty, scaleYAnim);
+        }
+        else
+        {
+            _orbitRotate.BeginAnimation(WpfMedia.RotateTransform.AngleProperty, null);
+            _orbitRotate.Angle = 0;
+            _breatheScale.BeginAnimation(WpfMedia.ScaleTransform.ScaleXProperty, null);
+            _breatheScale.BeginAnimation(WpfMedia.ScaleTransform.ScaleYProperty, null);
+            _breatheScale.ScaleX = 1.0;
+            _breatheScale.ScaleY = 1.0;
+        }
+    }
+
+    // MARK: - Subtree Builders
+
+    private (WpfControls.Grid, WpfShapes.Ellipse, WpfControls.Grid, WpfShapes.Ellipse,
+        WpfMedia.RotateTransform, WpfMedia.ScaleTransform, WpfShapes.Path, WpfShapes.Path) BuildOrb()
+    {
+        var host = new WpfControls.Grid
+        {
+            Width = 52,
+            Height = 46,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 0, 3),
+            IsHitTestVisible = false
+        };
+
+        var glow = new WpfShapes.Ellipse
+        {
+            Width = 48,
+            Height = 48,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Effect = WpfHelpers.Freeze(new WpfEffects.BlurEffect { Radius = 12, RenderingBias = WpfEffects.RenderingBias.Performance })
+        };
+        host.Children.Add(glow);
+
+        var orbitRotate = new WpfMedia.RotateTransform(0);
+        var breatheScale = new WpfMedia.ScaleTransform(1.0, 1.0);
+        var txGroup = new WpfMedia.TransformGroup();
+        txGroup.Children.Add(orbitRotate);
+        txGroup.Children.Add(breatheScale);
+
+        var lobesHost = new WpfControls.Grid
+        {
+            Width = 48,
+            Height = 48,
+            RenderTransformOrigin = new Wpf.Point(0.5, 0.5),
+            RenderTransform = txGroup,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+
+        for (int i = 0; i < 5; i++)
+        {
+            double rad = i * (360.0 / 5.0) * Math.PI / 180.0;
+            var lobe = new WpfShapes.Ellipse
+            {
+                Width = 24,
+                Height = 24,
+                HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+                VerticalAlignment = Wpf.VerticalAlignment.Center,
+                RenderTransform = new WpfMedia.TranslateTransform(Math.Cos(rad) * 6.5, Math.Sin(rad) * 6.5)
+            };
+            _orbLobes[i] = lobe;
+            lobesHost.Children.Add(lobe);
+        }
+
+        var core = new WpfShapes.Ellipse
+        {
+            Width = 30,
+            Height = 30,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        lobesHost.Children.Add(core);
+        host.Children.Add(lobesHost);
+
+        // Waveform emblem (5 vertical rounded bars centered in 14×14)
+        var waveGeom = new WpfMedia.GeometryGroup();
+        double[] barXs = [1.5, 4.25, 7.0, 9.75, 12.5];
+        double[] barHs = [4.5, 9.0, 12.0, 8.0, 4.0];
+        for (int i = 0; i < barXs.Length; i++)
+        {
+            double y = (14.0 - barHs[i]) * 0.5;
+            waveGeom.Children.Add(new WpfMedia.RectangleGeometry(new Wpf.Rect(barXs[i] - 0.85, y, 1.7, barHs[i]), 0.85, 0.85));
+        }
+        WpfHelpers.Freeze(waveGeom);
+
+        var waveform = new WpfShapes.Path
+        {
+            Data = waveGeom,
+            Width = 14,
+            Height = 14,
+            Fill = WpfHelpers.HexBrush("#FF14243D"),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Effect = WpfHelpers.MakeShadow(blurRadius: 3, shadowDepth: 0.5, opacity: 0.45, color: WpfMedia.Colors.White)
+        };
+
+        // Sleek tilted pointer emblem matching OrbPointerEmblem
+        var ptrFig = new WpfMedia.PathFigure { StartPoint = new Wpf.Point(2.5, 1.8), IsClosed = true };
+        ptrFig.Segments.Add(new WpfMedia.LineSegment(new Wpf.Point(13.4, 6.4), true));
+        ptrFig.Segments.Add(new WpfMedia.LineSegment(new Wpf.Point(8.6, 8.5), true));
+        ptrFig.Segments.Add(new WpfMedia.LineSegment(new Wpf.Point(6.2, 13.4), true));
+        var ptrGeom = new WpfMedia.PathGeometry([ptrFig]);
+        WpfHelpers.Freeze(ptrGeom);
+
+        var pointer = new WpfShapes.Path
+        {
+            Data = ptrGeom,
+            Width = 14,
+            Height = 14,
+            Fill = WpfHelpers.HexBrush("#FF142947"),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Visibility = Wpf.Visibility.Collapsed,
+            Effect = WpfHelpers.MakeShadow(blurRadius: 3, shadowDepth: 0.5, opacity: 0.45, color: WpfMedia.Colors.White)
+        };
+
+        host.Children.Add(waveform);
+        host.Children.Add(pointer);
+        return (host, glow, lobesHost, core, orbitRotate, breatheScale, waveform, pointer);
+    }
+
+    private (WpfControls.Border, WpfShapes.Ellipse, WpfControls.TextBlock, WpfControls.Button) BuildStatusPill()
+    {
+        var row = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Horizontal,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+
+        var recDot = new WpfShapes.Ellipse
+        {
+            Width = 7,
+            Height = 7,
+            Fill = WpfHelpers.RgbF(1.0, 0.30, 0.30) is var rc ? WpfHelpers.BrushOf(rc) : WpfHelpers.AccentRedBrush,
+            Margin = new Wpf.Thickness(0, 0, 7, 0),
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Visibility = Wpf.Visibility.Collapsed
+        };
+
+        var label = new WpfControls.TextBlock
+        {
+            Text = "Listening",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 12.5,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.WhiteBrush,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            MaxWidth = 204,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 8, 0)
+        };
+
+        var stopSquare = new WpfControls.Border
+        {
+            Width = 7,
+            Height = 7,
+            CornerRadius = new Wpf.CornerRadius(2),
+            Background = WpfHelpers.HexBrush("#FF14171F"),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+
+        var stopBtn = WpfHelpers.MakeModernButton(
+            content: stopSquare,
+            onClick: () =>
+            {
+                bool rec = _appState.IsScreenRecording || (_appState.ScreenRecordingCountdown ?? 0) > 0;
+                if (rec && !_hasRunningTask())
+                    _onStopRecording();
+                else
+                    _onEmergencyStop();
+            },
+            cornerRadius: 9.5,
+            padding: new Wpf.Thickness(0),
+            background: WpfHelpers.HexBrush("#F0FFFFFF"),
+            hoverBackground: WpfHelpers.WhiteBrush,
+            pressedBackground: WpfHelpers.HexBrush("#D8FFFFFF"),
+            borderBrush: WpfHelpers.TransparentBrush,
+            borderThickness: 0,
+            toolTip: "Stop Benson immediately",
+            focusable: false);
+        stopBtn.Width = 19;
+        stopBtn.Height = 19;
+
+        row.Children.Add(recDot);
+        row.Children.Add(label);
+        row.Children.Add(stopBtn);
+
+        var pill = WpfHelpers.MakeRoundedBorder(
+            child: row,
+            cornerRadius: 16,
+            background: WpfHelpers.HexBrush("#E6111318"),
+            borderBrush: WpfHelpers.HexBrush("#33FFFFFF"),
+            borderThickness: 0.9,
+            padding: new Wpf.Thickness(12, 4.5, 5.5, 4.5),
+            effect: WpfHelpers.MakeShadow(blurRadius: 14, shadowDepth: 4, opacity: 0.32));
+        pill.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
+        pill.MaxWidth = 264;
+        return (pill, recDot, label, stopBtn);
+    }
+
+    private (WpfControls.Border, WpfControls.TextBlock) BuildGuidePill()
+    {
+        var row = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Horizontal,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+
+        var stepText = new WpfControls.TextBlock
+        {
+            Text = "Step 1/1",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 12.5,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.HexBrush("#FF63B3FF"),
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 8, 0)
+        };
+
+        var nextBtn = WpfHelpers.MakeModernButton(
+            content: "Next",
+            onClick: () => _guide.AdvanceStep(),
+            cornerRadius: 11,
+            padding: new Wpf.Thickness(10, 3.5, 10, 3.5),
+            background: WpfHelpers.WhiteBrush,
+            hoverBackground: WpfHelpers.HexBrush("#E8FFFFFF"),
+            pressedBackground: WpfHelpers.HexBrush("#D0FFFFFF"),
+            foreground: WpfHelpers.BlackBrush,
+            borderBrush: WpfHelpers.TransparentBrush,
+            fontSize: 11.5,
+            focusable: false);
+        nextBtn.Margin = new Wpf.Thickness(0, 0, 6, 0);
+
+        var doneBtn = WpfHelpers.MakeModernButton(
+            content: "Done",
+            onClick: () => _guide.Stop(completed: false),
+            cornerRadius: 11,
+            padding: new Wpf.Thickness(10, 3.5, 10, 3.5),
+            background: WpfHelpers.HexBrush("#24FFFFFF"),
+            hoverBackground: WpfHelpers.HexBrush("#38FFFFFF"),
+            foreground: WpfHelpers.HexBrush("#DCFFFFFF"),
+            borderBrush: WpfHelpers.TransparentBrush,
+            fontSize: 11.5,
+            focusable: false);
+
+        row.Children.Add(stepText);
+        row.Children.Add(nextBtn);
+        row.Children.Add(doneBtn);
+
+        var pill = WpfHelpers.MakeRoundedBorder(
+            child: row,
+            cornerRadius: 18,
+            background: WpfHelpers.HexBrush("#E614171F"),
+            borderBrush: WpfHelpers.HexBrush("#24FFFFFF"),
+            borderThickness: 0.9,
+            padding: new Wpf.Thickness(12, 6, 12, 6),
+            effect: WpfHelpers.MakeShadow(blurRadius: 14, shadowDepth: 5, opacity: 0.30));
+        pill.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
+        pill.Visibility = Wpf.Visibility.Collapsed;
+        return (pill, stepText);
+    }
+
+    private (WpfControls.Button, WpfControls.TextBlock, WpfControls.TextBlock) BuildUndoChip()
+    {
+        var row = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Horizontal,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        row.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "\u21A9 Undo",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 12.5,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.WhiteBrush
+        });
+        var dot = new WpfControls.TextBlock
+        {
+            Text = "\u00B7",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 12.5,
+            Foreground = WpfHelpers.HexBrush("#73FFFFFF"),
+            Margin = new Wpf.Thickness(6, 0, 6, 0)
+        };
+        var summary = new WpfControls.TextBlock
+        {
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 11.5,
+            FontWeight = Wpf.FontWeights.Medium,
+            Foreground = WpfHelpers.HexBrush("#B8FFFFFF"),
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            MaxWidth = 180
+        };
+        row.Children.Add(dot);
+        row.Children.Add(summary);
+
+        var btn = WpfHelpers.MakeModernButton(
+            content: row,
+            onClick: () => _onUndoLastTask(),
+            cornerRadius: 16,
+            padding: new Wpf.Thickness(13, 7, 13, 7),
+            background: WpfHelpers.BlackBrush,
+            hoverBackground: WpfHelpers.HexBrush("#FF1A1D24"),
+            pressedBackground: WpfHelpers.HexBrush("#FF262A34"),
+            borderBrush: WpfHelpers.HexBrush("#24FFFFFF"),
+            borderThickness: 0.8,
+            toolTip: "Rewind Benson's last reversible actions",
+            focusable: false);
+        btn.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
+        btn.MaxWidth = 290;
+        btn.Effect = WpfHelpers.MakeShadow(blurRadius: 12, shadowDepth: 4, opacity: 0.34);
+        btn.Visibility = Wpf.Visibility.Collapsed;
+        return (btn, dot, summary);
+    }
+
+    private (WpfControls.Button, WpfControls.TextBlock, WpfControls.Image) BuildPipCard()
+    {
+        var inner = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Vertical,
+            Width = 192
+        };
+
+        var headerGrid = new WpfControls.Grid
+        {
+            Background = WpfHelpers.BlackBrush
+        };
+        headerGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        var dot = new WpfShapes.Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = WpfHelpers.HexBrush("#FF5CE08A"),
+            Margin = new Wpf.Thickness(8, 0, 5, 0),
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        var title = new WpfControls.TextBlock
+        {
+            Text = "Background Tab",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 10.5,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.HexBrush("#E0FFFFFF"),
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 4, 4, 4)
+        };
+        var arrow = new WpfControls.TextBlock
+        {
+            Text = "\u2197",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 10,
+            FontWeight = Wpf.FontWeights.Bold,
+            Foreground = WpfHelpers.HexBrush("#99FFFFFF"),
+            Margin = new Wpf.Thickness(0, 0, 8, 0),
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        WpfControls.Grid.SetColumn(dot, 0);
+        WpfControls.Grid.SetColumn(title, 1);
+        WpfControls.Grid.SetColumn(arrow, 2);
+        headerGrid.Children.Add(dot);
+        headerGrid.Children.Add(title);
+        headerGrid.Children.Add(arrow);
+
+        var img = new WpfControls.Image
+        {
+            Width = 192,
+            Height = 100,
+            Stretch = WpfMedia.Stretch.UniformToFill
+        };
+        WpfMedia.RenderOptions.SetBitmapScalingMode(img, WpfMedia.BitmapScalingMode.HighQuality);
+
+        inner.Children.Add(headerGrid);
+        inner.Children.Add(img);
+
+        var clipBorder = new WpfControls.Border
+        {
+            Width = 192,
+            CornerRadius = new Wpf.CornerRadius(12),
+            Background = WpfHelpers.BlackBrush,
+            ClipToBounds = true,
+            Child = inner
+        };
+        clipBorder.Clip = WpfHelpers.Freeze(new WpfMedia.RectangleGeometry(new Wpf.Rect(0, 0, 192, 122), 12, 12));
+
+        var btn = WpfHelpers.MakeModernButton(
+            content: clipBorder,
+            onClick: () => _onFocusPipTab(_activePipTabId),
+            cornerRadius: 12,
+            padding: new Wpf.Thickness(0),
+            background: WpfHelpers.BlackBrush,
+            hoverBackground: WpfHelpers.HexBrush("#FF181A20"),
+            borderBrush: WpfHelpers.HexBrush("#29FFFFFF"),
+            borderThickness: 0.9,
+            toolTip: "Click to focus background browser tab",
+            focusable: false);
+        btn.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
+        btn.Margin = new Wpf.Thickness(0, 5, 0, 0);
+        btn.Effect = WpfHelpers.MakeShadow(blurRadius: 14, shadowDepth: 6, opacity: 0.36);
+        btn.Visibility = Wpf.Visibility.Collapsed;
+        return (btn, title, img);
+    }
+
+    private (WpfControls.Border, WpfControls.TextBlock, WpfControls.TextBlock, WpfControls.Border, WpfControls.TextBlock) BuildConfirmCard()
+    {
+        var stack = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Vertical
+        };
+
+        var summary = new WpfControls.TextBlock
+        {
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 12.5,
+            FontWeight = Wpf.FontWeights.SemiBold,
+            Foreground = WpfHelpers.WhiteBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            MaxHeight = 36
+        };
+
+        var reason = new WpfControls.TextBlock
+        {
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 11,
+            FontWeight = Wpf.FontWeights.Medium,
+            Foreground = WpfHelpers.HexBrush("#FFBD57"),
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            MaxHeight = 32,
+            Margin = new Wpf.Thickness(0, 4, 0, 0)
+        };
+
+        var previewText = new WpfControls.TextBlock
+        {
+            FontFamily = WpfHelpers.MonoFont,
+            FontSize = 10.5,
+            Foreground = WpfHelpers.HexBrush("#D1FFFFFF"),
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
+            MaxHeight = 46
+        };
+        var previewBorder = WpfHelpers.MakeRoundedBorder(
+            child: previewText,
+            cornerRadius: 7,
+            background: WpfHelpers.HexBrush("#14FFFFFF"),
+            padding: new Wpf.Thickness(7, 4, 7, 4));
+        previewBorder.Margin = new Wpf.Thickness(0, 5, 0, 0);
+
+        var btnRow = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Horizontal,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Right,
+            Margin = new Wpf.Thickness(0, 8, 0, 0)
+        };
+
+        var cancelBtn = WpfHelpers.MakeModernButton(
+            content: "Cancel",
+            onClick: () => _onResolveConfirmation(false, false),
+            cornerRadius: 12,
+            padding: new Wpf.Thickness(10, 4.5, 10, 4.5),
+            background: WpfHelpers.HexBrush("#24FFFFFF"),
+            hoverBackground: WpfHelpers.HexBrush("#38FFFFFF"),
+            foreground: WpfHelpers.HexBrush("#D9FFFFFF"),
+            borderBrush: WpfHelpers.TransparentBrush,
+            fontSize: 11.5,
+            focusable: false);
+        cancelBtn.Margin = new Wpf.Thickness(0, 0, 6, 0);
+
+        var sessionBtn = WpfHelpers.MakeModernButton(
+            content: "This session",
+            onClick: () =>
+            {
+                if (CanAcceptConfirmationApproval())
+                    _onResolveConfirmation(true, true);
+            },
+            cornerRadius: 12,
+            padding: new Wpf.Thickness(10, 4.5, 10, 4.5),
+            background: WpfHelpers.HexBrush("#2E63B3FF"),
+            hoverBackground: WpfHelpers.HexBrush("#4A63B3FF"),
+            foreground: WpfHelpers.HexBrush("#FF80CCFF"),
+            borderBrush: WpfHelpers.TransparentBrush,
+            fontSize: 11,
+            focusable: false);
+        sessionBtn.Margin = new Wpf.Thickness(0, 0, 6, 0);
+
+        var confirmBtn = WpfHelpers.MakeModernButton(
+            content: "Confirm",
+            onClick: () =>
+            {
+                if (CanAcceptConfirmationApproval())
+                    _onResolveConfirmation(true, false);
+            },
+            cornerRadius: 12,
+            padding: new Wpf.Thickness(12, 4.5, 12, 4.5),
+            background: WpfHelpers.HexBrush("#FF24B361"),
+            hoverBackground: WpfHelpers.HexBrush("#FF2CC96F"),
+            pressedBackground: WpfHelpers.HexBrush("#FF1C9650"),
+            foreground: WpfHelpers.WhiteBrush,
+            borderBrush: WpfHelpers.TransparentBrush,
+            fontSize: 11.5,
+            focusable: false);
+
+        btnRow.Children.Add(cancelBtn);
+        btnRow.Children.Add(sessionBtn);
+        btnRow.Children.Add(confirmBtn);
+
+        var voiceHint = new WpfControls.TextBlock
+        {
+            Text = "Say \"confirm\" to approve or \"cancel\" to stop",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 10,
+            Foreground = WpfHelpers.HexBrush("#80FFFFFF"),
+            Margin = new Wpf.Thickness(0, 6, 0, 0),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Right
+        };
+
+        stack.Children.Add(summary);
+        stack.Children.Add(reason);
+        stack.Children.Add(previewBorder);
+        stack.Children.Add(btnRow);
+        stack.Children.Add(voiceHint);
+
+        var card = WpfHelpers.MakeRoundedBorder(
+            child: stack,
+            cornerRadius: 18,
+            background: WpfHelpers.HexBrush("#EB0A0B0E"),
+            borderBrush: WpfHelpers.HexBrush("#8CFFB340"),
+            borderThickness: 1.0,
+            padding: new Wpf.Thickness(14, 10, 14, 9),
+            effect: WpfHelpers.MakeShadow(blurRadius: 16, shadowDepth: 6, opacity: 0.36));
+        card.Width = 344;
+        card.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
+        card.Visibility = Wpf.Visibility.Collapsed;
+        return (card, summary, reason, previewBorder, previewText);
+    }
+
+    private bool CanAcceptConfirmationApproval() =>
+        _appState.PendingConfirmation is not null &&
+        _lastConfirmation is not null &&
+        DateTime.UtcNow - _confirmShownAtUtc >= ConfirmationClickCooldown;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _appState.PropertyChanged -= OnAppStatePropertyChanged;
+        _guide.StateChanged -= OnGuideStateChanged;
+        if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+        {
+            void Cleanup()
+            {
+                _hideDebounceTimer.Stop();
+                SetOrbAnimating(false);
+                try { Close(); } catch { }
+            }
+            if (Dispatcher.CheckAccess()) Cleanup();
+            else Dispatcher.BeginInvoke(Cleanup);
+        }
+    }
+}
