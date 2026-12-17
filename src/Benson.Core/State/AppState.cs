@@ -239,6 +239,9 @@ public sealed class AppState : INotifyPropertyChanged
     private string _lastTaskUndoSummary = string.Empty;
     public string LastTaskUndoSummary { get => _lastTaskUndoSummary; set => SetField(ref _lastTaskUndoSummary, value); }
 
+    private string? _availableUpdateTag;
+    public string? AvailableUpdateTag { get => _availableUpdateTag; set => SetField(ref _availableUpdateTag, value); }
+
     private string? _activeWatcherSummary;
     public string? ActiveWatcherSummary { get => _activeWatcherSummary; set => SetField(ref _activeWatcherSummary, value); }
 

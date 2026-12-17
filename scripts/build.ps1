@@ -4,7 +4,8 @@ param(
     [ValidateSet("Release", "Debug")]
     [string]$Configuration = "Release",
     [switch]$FrameworkDependent,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +20,14 @@ try {
     $OutDir = Join-Path $Root "dist/Benson-$Runtime"
     if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 
+    if ([string]::IsNullOrWhiteSpace($Version) -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+(?:\.\d+)?)$') {
+        $Version = $Matches[1]
+    }
+    $VersionArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $VersionArgs += "-p:Version=$($Version.TrimStart('v', 'V'))"
+    }
+
     $SelfContained = if ($FrameworkDependent) { "false" } else { "true" }
     Write-Host "Publishing Benson ($Configuration, $Runtime, SelfContained=$SelfContained)..." -ForegroundColor Cyan
     dotnet publish src/Benson.Windows/Benson.Windows.csproj `
@@ -30,6 +39,7 @@ try {
         -p:EnableCompressionInSingleFile=true `
         -p:DebugType=none `
         -p:DebugSymbols=false `
+        @VersionArgs `
         -o $OutDir `
         --nologo
 

@@ -10,6 +10,7 @@ using Benson.Core.Abstractions;
 using Benson.Core.Brain;
 using Benson.Core.MCP;
 using Benson.Core.Models;
+using Benson.Core.Networking;
 using Benson.Core.Security;
 using Benson.Core.State;
 using Benson.Windows.Hands;
@@ -79,6 +80,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.TextBlock _subtitleText;
     private readonly WpfControls.CheckBox _wakeToggle;
     private readonly WpfControls.Button _cmdBarButton;
+    private readonly WpfControls.Border _updateBanner;
+    private readonly WpfControls.TextBlock _updateBannerText;
 
     // Session bar
     private readonly WpfControls.TextBlock _sessionIcon;
@@ -264,6 +267,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         var header = BuildHeader(out _statusDot, out _usageCapsule, out _usageCapsuleText, out _subtitleText, out _cmdBarButton, out _wakeToggle);
         header.Margin = new Wpf.Thickness(0, 0, 0, 10);
         contentStack.Children.Add(header);
+
+        var (updateBanner, updateBannerText) = BuildUpdateBanner();
+        _updateBanner = updateBanner;
+        _updateBannerText = updateBannerText;
+        _updateBanner.Margin = new Wpf.Thickness(0, 0, 0, 10);
+        _updateBanner.Visibility = Wpf.Visibility.Collapsed;
+        contentStack.Children.Add(_updateBanner);
 
         // 2. Session bar
         var sessionBar = BuildSessionBar(out _sessionIcon, out _sessionLabel, out _clearDrawingsBtn, out _newSessionBtn);
@@ -529,6 +539,11 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _cmdBarButton.ToolTip = $"Open Command Bar ({_appState.CommandBarHotkey.DisplayName()})";
             _wakeToggle.IsChecked = _appState.IsWakeListeningEnabled;
             SyncSubtitle();
+
+            bool hasUpdate = !string.IsNullOrEmpty(_appState.AvailableUpdateTag);
+            _updateBanner.Visibility = hasUpdate ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            if (hasUpdate)
+                _updateBannerText.Text = $"Update available: {_appState.AvailableUpdateTag}";
 
             // Session bar
             int turns = Math.Max(1, _appState.SessionTurnCount / 2);
@@ -2502,6 +2517,61 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             padding: new Wpf.Thickness(9, 6, 9, 6));
         border.Margin = new Wpf.Thickness(0, 0, 0, 6);
         return border;
+    }
+
+    private static (WpfControls.Border Banner, WpfControls.TextBlock Label) BuildUpdateBanner()
+    {
+        var grid = new WpfControls.Grid();
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+
+        var icon = new WpfControls.TextBlock
+        {
+            Text = "\u2B07",
+            FontSize = 11.5,
+            FontWeight = Wpf.FontWeights.Bold,
+            Foreground = WpfHelpers.AccentBlueBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 7, 0)
+        };
+        var label = new WpfControls.TextBlock
+        {
+            Text = "Update available",
+            FontSize = 11.5,
+            FontWeight = Wpf.FontWeights.Medium,
+            Foreground = WpfHelpers.TextPrimaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        var btn = WpfHelpers.MakeModernButton(
+            "Download \u2197",
+            () =>
+            {
+                try { Process.Start(new ProcessStartInfo(UpdateChecker.ReleasesPageUrl) { UseShellExecute = true }); }
+                catch { }
+            },
+            cornerRadius: 6,
+            padding: new Wpf.Thickness(8, 2.5, 8, 2.5),
+            fontSize: 10.5,
+            isPrimary: true,
+            toolTip: "Opens the latest Benson release on GitHub (never auto-installs)");
+        btn.Margin = new Wpf.Thickness(8, 0, 0, 0);
+
+        WpfControls.Grid.SetColumn(icon, 0);
+        WpfControls.Grid.SetColumn(label, 1);
+        WpfControls.Grid.SetColumn(btn, 2);
+        grid.Children.Add(icon);
+        grid.Children.Add(label);
+        grid.Children.Add(btn);
+
+        var border = WpfHelpers.MakeRoundedBorder(
+            child: grid,
+            cornerRadius: 10,
+            background: WpfHelpers.HexBrush("#1E3A9BFF"),
+            borderBrush: WpfHelpers.HexBrush("#403A9BFF"),
+            borderThickness: 0.75,
+            padding: new Wpf.Thickness(10, 6, 10, 6));
+        return (border, label);
     }
 
     private void FlashLater(int ms, Action action)

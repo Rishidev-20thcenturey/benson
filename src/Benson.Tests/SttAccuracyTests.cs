@@ -289,6 +289,23 @@ public sealed class SttAccuracyTests
     }
 
     [Test]
+    public void UpdateChecker_VersionComparisonAndParsing()
+    {
+        Assert.That(UpdateChecker.IsNewerVersion("v0.6", "0.5.0"), Is.True);
+        Assert.That(UpdateChecker.IsNewerVersion("v0.10", "0.5"), Is.True);
+        Assert.That(UpdateChecker.IsNewerVersion("v0.5.1", "0.5"), Is.True);
+        Assert.That(UpdateChecker.IsNewerVersion("v0.5", "0.5.0"), Is.False);
+        Assert.That(UpdateChecker.IsNewerVersion("v0.4", "0.5.0"), Is.False);
+        Assert.That(UpdateChecker.IsNewerVersion("v0.6-beta.1", "0.5.0"), Is.False);
+        Assert.That(UpdateChecker.IsNewerVersion("latest", "0.5.0"), Is.False);
+
+        Assert.That(UpdateChecker.ExtractNewerTag(Encoding.UTF8.GetBytes("{\"tag_name\":\"V0.6\",\"draft\":false,\"prerelease\":false}"), "0.5.0"), Is.EqualTo("v0.6"));
+        Assert.That(UpdateChecker.ExtractNewerTag(Encoding.UTF8.GetBytes("{\"tag_name\":\"v0.6\",\"draft\":false,\"prerelease\":true}"), "0.5.0"), Is.Null);
+        Assert.That(UpdateChecker.ExtractNewerTag(Encoding.UTF8.GetBytes("{\"tag_name\":\"v0.6\",\"draft\":true,\"prerelease\":false}"), "0.5.0"), Is.Null);
+        Assert.That(UpdateChecker.ExtractNewerTag(Encoding.UTF8.GetBytes("{\"tag_name\":\"v0.5\",\"draft\":false,\"prerelease\":false}"), "0.5.0"), Is.Null);
+    }
+
+    [Test]
     public void Earlybird_ShouldRefineWithParakeet_AlwaysRefinesNonTrivialAndSkipsTrivialAt098()
     {
         const string nonTrivial = "draft an email to design about release";

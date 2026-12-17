@@ -319,6 +319,21 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             };
             _firstRunTimer.Start();
         }
+
+        // Passive, read-only once-per-launch check for a newer GitHub release (no telemetry or auto-install).
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(2000).ConfigureAwait(false);
+                if (_disposed) return;
+                string? current = typeof(BensonApplication).Assembly.GetName().Version?.ToString(3);
+                string? latest = await UpdateChecker.CheckForUpdateAsync(current).ConfigureAwait(false);
+                if (!_disposed && latest is not null)
+                    _state.AvailableUpdateTag = latest;
+            }
+            catch { }
+        });
     }
 
     private void WireEvents()
