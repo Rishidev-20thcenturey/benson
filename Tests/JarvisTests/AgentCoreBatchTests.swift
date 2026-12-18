@@ -123,6 +123,19 @@ final class AgentCoreTargetTests: XCTestCase {
         XCTAssertEqual(JarvisOrchestrator.resolveIDTargetedPointerAction(typing, node: node(), frame: frame()).op, "ax_set_value")
     }
 
+    func testASmallToggleIsNotReadAsAMissedClick() {
+        // Wide 160 pt area barely moved (a checkbox tick is under 1% of it), but the tight area did: it changed.
+        XCTAssertFalse(JarvisOrchestrator.clickLeftPixelsUnchanged(wideDiffBits: 0, tightDiffBits: 9))
+        XCTAssertFalse(JarvisOrchestrator.clickLeftPixelsUnchanged(wideDiffBits: 1, tightDiffBits: 2))
+        // Both areas look the same: the click really did nothing.
+        XCTAssertTrue(JarvisOrchestrator.clickLeftPixelsUnchanged(wideDiffBits: 0, tightDiffBits: 0))
+        XCTAssertTrue(JarvisOrchestrator.clickLeftPixelsUnchanged(wideDiffBits: 1, tightDiffBits: 1))
+        // A wide change always counts, and with no tight reading the wide one decides as before.
+        XCTAssertFalse(JarvisOrchestrator.clickLeftPixelsUnchanged(wideDiffBits: 5, tightDiffBits: 0))
+        XCTAssertTrue(JarvisOrchestrator.clickLeftPixelsUnchanged(wideDiffBits: 1, tightDiffBits: nil))
+        XCTAssertFalse(JarvisOrchestrator.clickLeftPixelsUnchanged(wideDiffBits: 2, tightDiffBits: nil))
+    }
+
     func testARememberedCentreIsOnlyClickedWhenTheSameElementIsStillThere() {
         // Same control (hit-test lands on the label inside the button).
         XCTAssertTrue(AccessibilityEngine.cachedCenterStillMatches(

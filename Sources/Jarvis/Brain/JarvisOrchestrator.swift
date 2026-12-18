@@ -339,6 +339,8 @@ public final class JarvisOrchestrator {
     /// Text typed by the agent that has not been sent yet, with when and where, so Return in a chat or mail
     /// app can be recognized as a send and shown with a countdown.
     private var pendingTypedText: (text: String, at: Date, bundleID: String)?
+    /// Tight pre-click hash for the most recent click (see `verifyPostClickROIChange`).
+    private var tightROIBaseline: (point: CGPoint, hash: UInt64)?
     /// Exact URLs returned by `web_search` this session (safe to open: an attacker cannot shape them).
     private var searchResultURLKeys: Set<String> = []
     /// When Benson last asked something, said it was waiting, or was told to hold on. For a short while after,
@@ -5037,7 +5039,7 @@ public final class JarvisOrchestrator {
                             return .cancelled
                         }
                         let preROIHash: UInt64? = (action.op == "click" || action.op == "double_click")
-                            ? ScreenVisionEngine.shared.currentROIDHash(at: ptrPt)
+                            ? self.orchestrator.preClickROIHash(at: ptrPt)
                             : nil
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                         let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
@@ -5447,7 +5449,7 @@ public final class JarvisOrchestrator {
                     }
                     guard self.isTaskStillCurrent(taskID) else { return .cancelled }
                     let preROIHash: UInt64? = (shouldVerifyROI && (action.op == "click" || action.op == "double_click"))
-                        ? ScreenVisionEngine.shared.currentROIDHash(at: ptrPt)
+                        ? self.preClickROIHash(at: ptrPt)
                         : nil
                     ScreenVisionEngine.shared.invalidateBufferedFrame()
                     let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
@@ -5502,7 +5504,7 @@ public final class JarvisOrchestrator {
                         : nil
                     let (rawExec, preROIHash): (SingleExecResult, UInt64?) = await withOverlayDodge(for: ptrPt, secondPoint: dragEndPt) {
                         let roi: UInt64? = (shouldVerifyROI && (action.op == "click" || action.op == "double_click"))
-                            ? ScreenVisionEngine.shared.currentROIDHash(at: ptrPt)
+                            ? self.preClickROIHash(at: ptrPt)
                             : nil
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                         let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
@@ -5970,7 +5972,7 @@ public final class JarvisOrchestrator {
                         return .risk(risk, safetyTarget.rect)
                     }
                     let preFrontPID = frontNow?.processIdentifier ?? 0
-                    let preROIHash = shouldVerifyROI ? ScreenVisionEngine.shared.currentROIDHash(at: pt) : nil
+                    let preROIHash = shouldVerifyROI ? self.preClickROIHash(at: pt) : nil
                     ScreenVisionEngine.shared.invalidateBufferedFrame()
                     let known: (pid: pid_t, appName: String, bundleID: String)? = liveHit.map { ($0.pid, $0.appName, $0.bundleID) }
                     await self.wakeUnfocusedWindowIfNeeded(
@@ -6012,7 +6014,7 @@ public final class JarvisOrchestrator {
                     state.phase = .acting
                     let preFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
                     let (bgDetail, preROIHash): (String?, UInt64?) = await withOverlayDodge(for: pt) {
-                        let roi = shouldVerifyROI ? ScreenVisionEngine.shared.currentROIDHash(at: pt) : nil
+                        let roi = shouldVerifyROI ? self.preClickROIHash(at: pt) : nil
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                         await self.wakeUnfocusedWindowIfNeeded(at: pt, excludedApps: excludedApps, privacyEnabled: privacyOn)
                         let detail = await self.performClickRespectingBackgroundMode(
@@ -6777,7 +6779,40 @@ public final class JarvisOrchestrator {
         guard let postROIHash = ScreenVisionEngine.shared.currentROIDHash(at: point), postROIHash != 0 else {
             return false
         }
-        return (preROIHash ^ postROIHash).nonzeroBitCount <= 1
+        // A small state change (a checkbox tick, a radio dot, a toggle) barely moves the wide hash, and calling
+        // it a miss invites a second click that undoes it. A tight area around the click has to be unchanged too.
+        var tightDiffBits: Int? = nil
+        if let baseline = tightROIBaseline,
+           baseline.hash != 0,
+           hypot(baseline.point.x - point.x, baseline.point.y - point.y) < 2,
+           let tightPost = ScreenVisionEngine.shared.currentROIDHash(at: point, roiLogicalSize: Self.tightClickROISize),
+           tightPost != 0 {
+            tightDiffBits = (baseline.hash ^ tightPost).nonzeroBitCount
+        }
+        return Self.clickLeftPixelsUnchanged(
+            wideDiffBits: (preROIHash ^ postROIHash).nonzeroBitCount,
+            tightDiffBits: tightDiffBits
+        )
+    }
+
+    /// Side of the tight square (in points) compared around a click, next to the wide 160 pt one.
+    nonisolated static let tightClickROISize: CGFloat = 48
+
+    /// A click counts as having changed nothing only when both the wide area and the tight area around it look
+    /// the same before and after. Without a tight reading the wide one decides alone, as it always did.
+    nonisolated static func clickLeftPixelsUnchanged(wideDiffBits: Int, tightDiffBits: Int?) -> Bool {
+        guard wideDiffBits <= 1 else { return false }
+        if let tightDiffBits { return tightDiffBits <= 1 }
+        return true
+    }
+
+    /// Wide hash of the area around a click, taken just before it. Also remembers a tight hash at the same
+    /// point for `verifyPostClickROIChange`.
+    fileprivate func preClickROIHash(at point: CGPoint) -> UInt64? {
+        let wide = ScreenVisionEngine.shared.currentROIDHash(at: point)
+        let tight = ScreenVisionEngine.shared.currentROIDHash(at: point, roiLogicalSize: Self.tightClickROISize)
+        tightROIBaseline = tight.map { (point, $0) }
+        return wide
     }
 
     /// C13: Refresh compact Mini-PiP thumbnail for Background Mode CDP browser tasks.
