@@ -86,21 +86,54 @@ public static class OrchestratorHelpers
         return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
     }
 
+    private static readonly string[] ExplicitPointerCues =
+    [
+        " under my cursor", " under the cursor", " under my mouse", " under the mouse",
+        " where my cursor", " where my mouse", " at my cursor", " at the cursor",
+        " pointing at", " hovering"
+    ];
+
+    private static readonly string[] WholeViewCues =
+    [
+        "this page", "this screen", "this window", "this tab", "this site", "this website",
+        "this app", "this view", "this feed", "this email", "this document", "this doc",
+        "this pdf", "this file", "this article", "this thread", "this chat", "this post",
+        "this tweet", "this video", "this table", "this list", "this sheet", "this chart",
+        "this graph", "this image", "this photo", "this screenshot", "this dashboard",
+        "this whole", "all of this", "the page", "the screen", "the window", "the whole",
+        "entire ", "going on here", "on here", "in here"
+    ];
+
+    private static readonly string[] DeicticCursorCues =
+    [
+        " right here", " click here", " tap here", " type here", " paste here",
+        " scroll here", " zoom here", " zoom in here",
+        " click this", " tap this", " press this", " double click this", " right click this",
+        " what is this", " what's this", " whats this", " who is this", " who's this", " whos this",
+        " circle this", " highlight this",
+        " this button", " this link", " this icon", " this one",
+        " that button", " that link", " that icon"
+    ];
+
     public static bool LooksLikeCursorThisCommand(string text)
     {
-        var low = " " + (text ?? string.Empty).ToLowerInvariant() + " ";
-        string[] cues = [" under my cursor", " under my mouse", " pointing at", " right here", " click this", " click here", " what is this", " what's this", " circle this", " explain this", " highlight this"];
-        return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
+        var normalized = (text ?? string.Empty).Replace('\u2019', '\'').ToLowerInvariant();
+        var low = " " + normalized + " ";
+        if (ExplicitPointerCues.Any(c => low.Contains(c, StringComparison.Ordinal))) return true;
+        if (WholeViewCues.Any(c => low.Contains(c, StringComparison.Ordinal))) return false;
+        return DeicticCursorCues.Any(c => low.Contains(c, StringComparison.Ordinal));
     }
 
     public static bool ShouldStartWithVision(string command)
     {
-        var low = (command ?? string.Empty).ToLowerInvariant();
+        var low = (command ?? string.Empty).Replace('\u2019', '\'').ToLowerInvariant();
         string[] cues =
         [
             "look", "see", "screen", "screenshot", "picture", "image", "photo", "video", "chart", "graph",
             "icon", "button", "color", "colour", "draw", "circle", "arrow", "highlight", "point", "annotate",
-            "show me", "where is", "what is on", "what's on", "describe", "read", "guide", "walk me through",
+            "show me", "where is", "what is on", "what's on", "what's going on", "whats going on",
+            "describe", "explain this", "this page", "this screen", "this window", "this tab",
+            "read", "guide", "walk me through",
             "click", "watch", "play", "like", "subscribe", "reply", "comment", "post", "tweet", "send"
         ];
         return cues.Any(c => low.Contains(c, StringComparison.Ordinal));

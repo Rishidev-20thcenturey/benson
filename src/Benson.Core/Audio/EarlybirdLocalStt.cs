@@ -68,6 +68,7 @@ public sealed class EarlybirdLocalStt : IDisposable
     private enum StreamEventKind : byte
     {
         Samples,
+        SetDormantWakeBias,
         Reset,
         Finish,
     }
@@ -76,6 +77,7 @@ public sealed class EarlybirdLocalStt : IDisposable
     {
         public readonly StreamEventKind Kind;
         public readonly float[]? Samples;
+        public readonly string? Phrase;
         public readonly ulong Generation;
         public readonly bool IsCommandActive;
         public readonly bool IncludeGuess;
@@ -84,6 +86,7 @@ public sealed class EarlybirdLocalStt : IDisposable
         private EarlybirdStreamEvent(
             StreamEventKind kind,
             float[]? samples,
+            string? phrase,
             ulong generation,
             bool isCommandActive,
             bool includeGuess,
@@ -91,6 +94,7 @@ public sealed class EarlybirdLocalStt : IDisposable
         {
             Kind = kind;
             Samples = samples;
+            Phrase = phrase;
             Generation = generation;
             IsCommandActive = isCommandActive;
             IncludeGuess = includeGuess;
@@ -98,13 +102,16 @@ public sealed class EarlybirdLocalStt : IDisposable
         }
 
         public static EarlybirdStreamEvent CreateSamples(float[] samples, ulong generation, bool isCommandActive, bool includeGuess) =>
-            new(StreamEventKind.Samples, samples, generation, isCommandActive, includeGuess, Guid.Empty);
+            new(StreamEventKind.Samples, samples, null, generation, isCommandActive, includeGuess, Guid.Empty);
+
+        public static EarlybirdStreamEvent CreateSetDormantWakeBias(string? phrase) =>
+            new(StreamEventKind.SetDormantWakeBias, null, phrase, 0, false, false, Guid.Empty);
 
         public static EarlybirdStreamEvent CreateReset(ulong generation) =>
-            new(StreamEventKind.Reset, null, generation, false, false, Guid.Empty);
+            new(StreamEventKind.Reset, null, null, generation, false, false, Guid.Empty);
 
         public static EarlybirdStreamEvent CreateFinish(ulong generation, Guid requestId) =>
-            new(StreamEventKind.Finish, null, generation, false, false, requestId);
+            new(StreamEventKind.Finish, null, null, generation, false, false, requestId);
     }
 
     private sealed class FeedGate
@@ -210,12 +217,15 @@ public sealed class EarlybirdLocalStt : IDisposable
     private ulong? _suppressedUpdateGeneration;
     private ulong _loadGeneration;
     private long _activeSessionId;
+    private string? _currentDormantWakePhrase;
     private bool _disposed;
 
     // Protected by _streamSync
     private EarlybirdModel? _model;
     private EarlybirdStream? _stream;
     private ulong _activeGeneration;
+    private string? _dormantWakePhrase;
+    private int[] _dormantWakeTokenIds = Array.Empty<int>();
     private string _lastReportedText = string.Empty;
     private string _lastReportedGuess = string.Empty;
     private bool _isLoadedInRam;
@@ -234,6 +244,35 @@ public sealed class EarlybirdLocalStt : IDisposable
     /// Gate next-word guess decoding (skipped when idle, after speculative target fired, or during live dictation).
     /// </summary>
     public void SetGuessEnabled(bool enabled) => _feedGate.SetGuessEnabled(enabled);
+
+    /// <summary>
+    /// Enables or disables lightweight dormant-only logit biasing for <paramref name="phrase"/>.
+    /// Pass <c>null</c> whenever the session is awake or a command is active.
+    /// </summary>
+    public void SetDormantWakeBias(string? phrase)
+    {
+        string? trimmed = phrase?.Trim();
+        string? effective = string.IsNullOrEmpty(trimmed) ? null : trimmed;
+        ChannelWriter<EarlybirdStreamEvent>? writer;
+        lock (_stateLock)
+        {
+            if (_disposed || string.Equals(effective, _currentDormantWakePhrase, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _currentDormantWakePhrase = effective;
+            writer = _writer;
+        }
+        if (writer is not null)
+        {
+            writer.TryWrite(EarlybirdStreamEvent.CreateSetDormantWakeBias(effective));
+            return;
+        }
+        lock (_streamSync)
+        {
+            ApplyDormantWakeBiasLocked(effective);
+        }
+    }
 
     /// <summary>
     /// Immediately suppress any trailing partial callbacks from the current generation.
@@ -331,6 +370,7 @@ public sealed class EarlybirdLocalStt : IDisposable
             _consumerCts = cts;
             _feedGate.Configure(channel.Writer, generation);
             channel.Writer.TryWrite(EarlybirdStreamEvent.CreateReset(generation));
+            channel.Writer.TryWrite(EarlybirdStreamEvent.CreateSetDormantWakeBias(_currentDormantWakePhrase));
 
             ChannelReader<EarlybirdStreamEvent> reader = channel.Reader;
             CancellationToken token = cts.Token;
@@ -492,6 +532,7 @@ public sealed class EarlybirdLocalStt : IDisposable
                 _activeGeneration = unchecked(_activeGeneration + 1);
                 _stream = null;
                 _model = null;
+                _dormantWakeTokenIds = Array.Empty<int>();
                 _lastReportedText = string.Empty;
                 _lastReportedGuess = string.Empty;
                 Volatile.Write(ref _isLoadedInRam, false);
@@ -885,6 +926,7 @@ public sealed class EarlybirdLocalStt : IDisposable
         {
             _stream = null;
             _model = null;
+            _dormantWakeTokenIds = Array.Empty<int>();
             _lastReportedText = string.Empty;
             _lastReportedGuess = string.Empty;
             Volatile.Write(ref _isLoadedInRam, false);
@@ -905,7 +947,13 @@ public sealed class EarlybirdLocalStt : IDisposable
             {
                 EarlybirdModel loaded = EarlybirdModel.LoadDefault(overrideDir);
                 _model = loaded;
-                _stream = loaded.MakeStream(guessWords: 2);
+                EarlybirdStream created = loaded.MakeStream(guessWords: 2);
+                if (_dormantWakePhrase is not null)
+                {
+                    _dormantWakeTokenIds = loaded.Tokenizer.WakeBiasTokenIds(_dormantWakePhrase);
+                    created.SetDormantWakeBias(_dormantWakeTokenIds);
+                }
+                _stream = created;
                 Volatile.Write(ref _isLoadedInRam, true);
             }
 
@@ -972,6 +1020,8 @@ public sealed class EarlybirdLocalStt : IDisposable
                                 break;
                             }
 
+                            _stream.SetDormantWakeBiasEnabled(!ev.IsCommandActive);
+
                             if (ShouldAutoResetContext(_stream.DurationSeconds, ev.IsCommandActive))
                             {
                                 _stream.Reset();
@@ -1003,6 +1053,13 @@ public sealed class EarlybirdLocalStt : IDisposable
                                 }
                             }
 
+                            break;
+                        }
+
+                        case StreamEventKind.SetDormantWakeBias:
+                        {
+                            string? trimmed = ev.Phrase?.Trim();
+                            ApplyDormantWakeBiasLocked(string.IsNullOrEmpty(trimmed) ? null : trimmed);
                             break;
                         }
 
@@ -1054,6 +1111,19 @@ public sealed class EarlybirdLocalStt : IDisposable
         {
             CancelFinishes(TakePendingFinishes(sessionIdFilter: sessionId));
         }
+    }
+
+    private void ApplyDormantWakeBiasLocked(string? effective)
+    {
+        if (!string.Equals(effective, _dormantWakePhrase, StringComparison.Ordinal)
+            || (effective is not null && _dormantWakeTokenIds.Length == 0 && _model is not null))
+        {
+            _dormantWakePhrase = effective;
+            _dormantWakeTokenIds = (effective is not null && _model is not null)
+                ? _model.Tokenizer.WakeBiasTokenIds(effective)
+                : Array.Empty<int>();
+        }
+        _stream?.SetDormantWakeBias(_dormantWakeTokenIds);
     }
 
     private bool ShouldDeliverUpdateLocked(ulong eventGen) =>

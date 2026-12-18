@@ -529,6 +529,95 @@ public sealed class EarlybirdTokenizer
         return DecodeWordsWithConfidences(tokSpan, confSpan);
     }
 
+    /// <summary>
+    /// Encodes a short wake-word phrase into target SentencePiece BPE token IDs for lightweight
+    /// dormant-only logit biasing. Matches lowercase, title-case, and original-case <c>▁word</c>
+    /// greedy longest-prefix pieces, skipping special tokens (&lt;= 2), <c>&lt;0xHH&gt;</c> byte
+    /// fallbacks, and single-character pieces.
+    /// </summary>
+    public int[] WakeBiasTokenIds(string phrase)
+    {
+        if (string.IsNullOrWhiteSpace(phrase) || _idToToken.Length <= 3)
+        {
+            return Array.Empty<int>();
+        }
+
+        string trimmed = WakeWordMatcher.TrimWhitespaceAndPunctuation(phrase);
+        if (trimmed.Length == 0)
+        {
+            return Array.Empty<int>();
+        }
+
+        string[] words = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var pieceToId = new Dictionary<string, int>(_idToToken.Length, StringComparer.Ordinal);
+        for (int id = 3; id < _idToToken.Length; id++)
+        {
+            string piece = _idToToken[id];
+            if (piece.Length == 0 || (piece.Length == 6 && piece.StartsWith("<0x", StringComparison.Ordinal) && piece[5] == '>'))
+            {
+                continue;
+            }
+            pieceToId.TryAdd(piece, id);
+        }
+
+        var seen = new HashSet<int>();
+        var result = new List<int>();
+        var forms = new List<string>(3);
+
+        foreach (string word in words)
+        {
+            if (word.Length < 2) continue;
+            string lower = word.ToLowerInvariant();
+            string titled = char.ToUpperInvariant(lower[0]) + lower[1..];
+            forms.Clear();
+            forms.Add(SentencePieceSpace + lower);
+            if (!string.Equals(titled, lower, StringComparison.Ordinal))
+            {
+                forms.Add(SentencePieceSpace + titled);
+            }
+            if (!string.Equals(word, lower, StringComparison.Ordinal) && !string.Equals(word, titled, StringComparison.Ordinal))
+            {
+                forms.Add(SentencePieceSpace + word);
+            }
+
+            foreach (string form in forms)
+            {
+                int idx = 0;
+                while (idx < form.Length)
+                {
+                    int remaining = form.Length - idx;
+                    int maxLen = Math.Min(remaining, 24);
+                    int matchedId = -1;
+                    int matchedLen = 0;
+                    for (int len = maxLen; len >= 1; len--)
+                    {
+                        if (pieceToId.TryGetValue(form.Substring(idx, len), out int id))
+                        {
+                            matchedId = id;
+                            matchedLen = len;
+                            break;
+                        }
+                    }
+                    if (matchedId >= 0)
+                    {
+                        string stripped = _idToToken[matchedId].Replace("\u2581", string.Empty, StringComparison.Ordinal);
+                        if (stripped.Length >= 2 && seen.Add(matchedId))
+                        {
+                            result.Add(matchedId);
+                        }
+                        idx += matchedLen;
+                    }
+                    else
+                    {
+                        idx++;
+                    }
+                }
+            }
+        }
+
+        return result.Count == 0 ? Array.Empty<int>() : result.ToArray();
+    }
+
     private static T[] CopyToArray<T>(IReadOnlyList<T> source)
     {
         var arr = new T[source.Count];

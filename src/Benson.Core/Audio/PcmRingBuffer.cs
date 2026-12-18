@@ -317,11 +317,11 @@ public sealed class RmsHysteresisVad
         {
             if (IsSpeechActive)
             {
-                isSpeech = silero!.IsVoiceActive || (rms > onset * 1.6f && silero.Probability >= 0.25f);
+                isSpeech = silero!.IsVoiceActive || (rms > onset * 1.4f && silero.Probability >= 0.15f);
             }
             else
             {
-                isSpeech = silero!.IsVoiceActive || (rms > onset * 2.2f && silero.Probability >= 0.20f);
+                isSpeech = silero!.IsVoiceActive || (rms > onset * 1.6f && silero.Probability >= 0.15f);
             }
         }
         else

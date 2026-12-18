@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using Benson.Core.Abstractions;
 using Benson.Core.Models;
@@ -15,7 +16,7 @@ public sealed class WakeAndSttController : IDisposable
 {
     private const int PreRollSamplesOnset = 9_600;       // 600 ms at 16 kHz
     private const int EarlybirdPreRollSamples = 8_800;   // 550 ms at 16 kHz
-    private const int EarlybirdTrailingSamples = 5_600;  // 350 ms at 16 kHz
+    private const int EarlybirdTrailingSamples = 7_200;  // 450 ms at 16 kHz
     private const int MaxGeminiAudioSamples = 160_000;   // 10 s at 16 kHz
     private const int MinSpeechClipSamples = 3_200;      // 200 ms at 16 kHz
     private const double EarlybirdIdleResetSeconds = 1.6;
@@ -167,6 +168,33 @@ public sealed class WakeAndSttController : IDisposable
         }
         _earlybird.SetCommandActive(active);
         SyncEarlybirdGuessGateLocked();
+        _earlybird.SetDormantWakeBias(ComputeDormantWakeBiasPhraseLocked());
+    }
+
+    private string? ComputeDormantWakeBiasPhraseLocked()
+    {
+        if (!_isRunning || _disposed || _isCommandActive || _isCommittingCommand || _appState.IsSessionAwake)
+            return null;
+        var word = (_appState.WakeWord ?? string.Empty).Trim();
+        return word.Length > 0 ? word : null;
+    }
+
+    private void SyncDormantWakeBias()
+    {
+        string? phrase;
+        lock (_stateLock)
+        {
+            phrase = ComputeDormantWakeBiasPhraseLocked();
+        }
+        _earlybird.SetDormantWakeBias(phrase);
+    }
+
+    private void OnAppStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AppState.IsSessionAwake) or nameof(AppState.WakeWord))
+        {
+            SyncDormantWakeBias();
+        }
     }
 
     private void SyncEarlybirdGuessGateLocked()
@@ -229,6 +257,10 @@ public sealed class WakeAndSttController : IDisposable
 
         _silero.SetEnabled(_appState.UseSileroVad);
         if (_appState.UseSileroVad) _silero.WarmLoadIfCached();
+
+        _appState.PropertyChanged -= OnAppStatePropertyChanged;
+        _appState.PropertyChanged += OnAppStatePropertyChanged;
+        SyncDormantWakeBias();
 
         _capture.AudioFrameCaptured16k -= OnAudioFrameCaptured16k;
         _capture.AudioFrameCaptured16k += OnAudioFrameCaptured16k;
@@ -309,6 +341,8 @@ public sealed class WakeAndSttController : IDisposable
             _lastResumeNotifyAt = double.NegativeInfinity;
         }
 
+        _appState.PropertyChanged -= OnAppStatePropertyChanged;
+        _earlybird.SetDormantWakeBias(null);
         _capture.AudioFrameCaptured16k -= OnAudioFrameCaptured16k;
         _windowsSpeech.TranscriptReceived -= OnWindowsTranscriptReceived;
 
@@ -364,6 +398,10 @@ public sealed class WakeAndSttController : IDisposable
             {
                 lock (_stateLock) SetUsingEarlybirdLocked(false);
                 _windowsSpeech.Start();
+            }
+            else
+            {
+                SyncDormantWakeBias();
             }
         }
         else if (stopEarlybird)
@@ -1146,11 +1184,17 @@ public sealed class WakeAndSttController : IDisposable
         {
             if (!_isRunning || !_usingEarlybird || _isCommandActive || _appState.Phase == JarvisPhase.Confirming)
                 return;
+        }
+        if (!ResetEarlybirdGateIfIdle())
+            return;
+        lock (_stateLock)
+        {
+            if (!_isRunning || !_usingEarlybird || _isCommandActive || _appState.Phase == JarvisPhase.Confirming)
+                return;
             _latestEarlybirdUpdate = null;
             _lastProcessedTranscriptLength = 0;
         }
         _earlybird.ResetStream();
-        ResetEarlybirdGate();
     }
 
     private void HandleAcousticSilence(int silenceMs)
@@ -2469,6 +2513,23 @@ public sealed class WakeAndSttController : IDisposable
         }
     }
 
+    /// <summary>
+    /// Confirms the dormant gate is still closed and the 1.6 s idle-reset latch is armed before
+    /// resetting Earlybird's KV cache. Keeps <c>_emittedIdleResetForSilence = true</c> and leaves
+    /// <c>_lastEarlybirdFedCursor</c> untouched so idle silence resets once instead of every frame
+    /// and never wipes the 550 ms speech-onset pre-roll.
+    /// </summary>
+    private bool ResetEarlybirdGateIfIdle()
+    {
+        lock (_audioLock)
+        {
+            if (_isCommandActiveGate || _earlybirdGateOpen || !_emittedIdleResetForSilence)
+                return false;
+            _earlybirdTrailingLeft = 0;
+            return true;
+        }
+    }
+
     private void MarkCommandCommitted()
     {
         lock (_audioLock)
@@ -2514,13 +2575,16 @@ public sealed class WakeAndSttController : IDisposable
 
     private void ClearCommittingIfCurrent(Guid refineId)
     {
+        bool cleared = false;
         lock (_stateLock)
         {
             if (_activeRefineId == refineId)
             {
                 _isCommittingCommand = false;
+                cleared = true;
             }
         }
+        if (cleared) SyncDormantWakeBias();
     }
 
     private static void CancelAndDispose(ref CancellationTokenSource? cts)

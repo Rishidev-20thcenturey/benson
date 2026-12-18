@@ -416,7 +416,7 @@ public sealed class SherpaSileroVad : ISileroVad, IAsyncDisposable
                 // expose separate negativeThresholdOffset or silenceThresholdForSplit config fields.
                 cfg.SileroVad.Threshold = SttAudioHelpers.SileroDefaultThreshold;
                 cfg.SileroVad.MinSilenceDuration = 0.0f;
-                cfg.SileroVad.MinSpeechDuration = 0.12f;
+                cfg.SileroVad.MinSpeechDuration = 0.08f;
                 cfg.SileroVad.MaxSpeechDuration = 30.0f;
                 cfg.SileroVad.WindowSize = ChunkSize;
                 cfg.SampleRate = 16000;

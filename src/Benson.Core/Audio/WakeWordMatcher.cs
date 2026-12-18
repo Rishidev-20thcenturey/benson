@@ -15,7 +15,8 @@ public static class WakeWordMatcher
 
     public static readonly string[] BensonPhoneticNearMisses =
     [
-        "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson"
+        "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson",
+        "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson"
     ];
 
     private static readonly string[] JarvisVariants =
@@ -45,7 +46,7 @@ public static class WakeWordMatcher
         "area", "error", "earlier", "service", "nervous", "harvest", "office", "drivers",
         "travis", "davis", "open", "close", "click", "scroll", "stop", "sleep", "pause",
         "play", "search", "please", "hello", "okay", "alright", "element", "elevator",
-        "dinner", "owner", "cleaner", "folder", "window", "screen", "button", "message",
+        "dinner", "owner", "cleaner", "folder", "window", "screen", "button", "message", "pension",
         "email", "video", "channel", "google", "youtube", "safari", "chrome", "brave", "finder"
     };
 
@@ -297,6 +298,7 @@ public static class WakeWordMatcher
         if (code.Length == 0) return null;
         return code[0] switch
         {
+            'b' or 'p' => 'b',
             'f' or 'v' => 'f',
             'j' or 'x' => 'j',
             var first => first
@@ -351,12 +353,12 @@ public static class WakeWordMatcher
         if (wakeLow == "jarvis")
         {
             if (JarvisVariantSet.Contains(candLow)) return true;
-            if (includeNearMisses && JarvisNearMissSet.Contains(candLow)) return true;
+            if (JarvisNearMissSet.Contains(candLow)) return includeNearMisses;
         }
         else if (wakeLow == "benson")
         {
             if (BensonVariantSet.Contains(candLow)) return true;
-            if (includeNearMisses && BensonNearMissSet.Contains(candLow)) return true;
+            if (BensonNearMissSet.Contains(candLow)) return includeNearMisses;
         }
 
         var cand = NormalizeWakeLetters(candLow);
@@ -427,6 +429,25 @@ public static class WakeWordMatcher
         return tokens;
     }
 
+    private static readonly HashSet<string> WakeVocativeGreetings = new(StringComparer.Ordinal)
+    {
+        "hey", "hi", "yo", "ok", "okay", "hello"
+    };
+
+    private static readonly HashSet<string> WakeCoreActionVerbs = new(StringComparer.Ordinal)
+    {
+        "open", "scroll", "close", "pause", "play", "search", "stop", "sleep", "type", "click", "go",
+        "check", "find", "show", "tell", "write", "send", "make", "create", "navigate", "pull", "bring",
+        "switch", "refresh", "reload", "read", "look", "clear", "undo", "redo", "copy", "paste",
+        "start", "quit", "mute", "unmute", "save", "zoom", "annotate", "circle", "highlight", "draw",
+        "explain", "summarize", "translate", "rewrite", "reply", "message", "please"
+    };
+
+    private static readonly HashSet<string> WakePoliteModalStarters = new(StringComparer.Ordinal)
+    {
+        "can", "could", "would"
+    };
+
     private static List<(int Start, int End)> FindWakeMatchRanges(string transcript, string wakeWord, bool includeNearMisses = false)
     {
         var wakeTokens = (wakeWord ?? string.Empty)
@@ -436,6 +457,38 @@ public static class WakeWordMatcher
 
         var tokens = TokenizeWithRanges(transcript);
         if (tokens.Count == 0) return [];
+
+        bool IsInlineGap(int start, int end)
+        {
+            if (start > end) return false;
+            for (int g = start; g < end; g++)
+            {
+                char ch = transcript[g];
+                if (ch is '.' or '!' or '?' or '\n' or ';') return false;
+            }
+            return true;
+        }
+
+        bool HasGatedNearMissContext(int startIdx, int endIdx)
+        {
+            if (startIdx > 0 && IsInlineGap(tokens[startIdx - 1].End, tokens[startIdx].Start))
+            {
+                if (WakeVocativeGreetings.Contains(NormalizeWakeLetters(tokens[startIdx - 1].Text)))
+                    return true;
+            }
+            if (endIdx + 1 < tokens.Count && IsInlineGap(tokens[endIdx].End, tokens[endIdx + 1].Start))
+            {
+                var nextNorm = NormalizeWakeLetters(tokens[endIdx + 1].Text);
+                if (WakeCoreActionVerbs.Contains(nextNorm))
+                    return true;
+                if (WakePoliteModalStarters.Contains(nextNorm) &&
+                    endIdx + 2 < tokens.Count &&
+                    IsInlineGap(tokens[endIdx + 1].End, tokens[endIdx + 2].Start) &&
+                    string.Equals(NormalizeWakeLetters(tokens[endIdx + 2].Text), "you", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
 
         var byStart = new Dictionary<int, (int Start, int End)>();
         void Record(int start, int end)
@@ -456,7 +509,8 @@ public static class WakeWordMatcher
             var targetLetters = NormalizeWakeLetters(target);
             for (int i = 0; i < tokens.Count; i++)
             {
-                if (MatchesWakeTokenCore(tokens[i].Text, target, includeNearMisses, requireExactPhonetic: false))
+                bool allowNearMiss = includeNearMisses || HasGatedNearMissContext(i, i);
+                if (MatchesWakeTokenCore(tokens[i].Text, target, allowNearMiss, requireExactPhonetic: false))
                 {
                     Record(tokens[i].Start, tokens[i].End);
                 }
@@ -491,10 +545,12 @@ public static class WakeWordMatcher
             int k = wakeTokens.Length;
             for (int i = 0; i <= tokens.Count - k; i++)
             {
+                bool allowTailNearMiss = includeNearMisses || HasGatedNearMissContext(i + k - 1, i + k - 1);
                 bool allMatch = true;
                 for (int j = 0; j < k; j++)
                 {
-                    if (!MatchesWakeTokenCore(tokens[i + j].Text, wakeTokens[j], includeNearMisses, requireExactPhonetic: false))
+                    bool allowTokNearMiss = (j == k - 1) ? allowTailNearMiss : includeNearMisses;
+                    if (!MatchesWakeTokenCore(tokens[i + j].Text, wakeTokens[j], allowTokNearMiss, requireExactPhonetic: false))
                     {
                         allMatch = false;
                         break;

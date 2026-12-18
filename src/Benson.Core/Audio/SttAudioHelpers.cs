@@ -13,10 +13,10 @@ public static class SttAudioHelpers
     public const float DefaultTargetCeiling = 0.88f;
 
     /// <summary>
-    /// Tuned Silero VAD speech entry threshold (lowered from 0.55 to 0.40 so soft/quiet speech
+    /// Tuned Silero VAD speech entry threshold (lowered from 0.40 to 0.32 so soft/quiet speech
     /// and trailing syllables are not clipped).
     /// </summary>
-    public const float SileroDefaultThreshold = 0.40f;
+    public const float SileroDefaultThreshold = 0.32f;
 
     /// <summary>
     /// Hysteresis offset below <see cref="SileroDefaultThreshold"/> matching macOS Silero VAD

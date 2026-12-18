@@ -526,11 +526,15 @@ public sealed class EarlybirdStream
         }
     }
 
+    public const float DormantWakeLogitBias = 1.65f;
+
     private readonly EarlybirdModel _model;
     private readonly int _nGuess;
     private readonly double _tokPerSecond;
     private readonly double _minSeconds;
     private readonly EarlybirdWorkspace _workspace = new();
+    private int[] _dormantWakeTokenIds = Array.Empty<int>();
+    private bool _dormantWakeBiasEnabled = true;
 
     // Cached RoPE tables (grown lazily if sequence exceeds initial capacity)
     private readonly List<float[]> _ropeCos = new();
@@ -594,6 +598,54 @@ public sealed class EarlybirdStream
     }
 
     public double DurationSeconds => (double)_nSamples / EarlybirdModel.SampleRate;
+
+    /// <summary>
+    /// Configures lightweight dormant-only logit bias for the given wake phrase (<c>null</c> disables).
+    /// </summary>
+    public void SetDormantWakeBias(string? phrase)
+    {
+        if (string.IsNullOrWhiteSpace(phrase))
+        {
+            _dormantWakeTokenIds = Array.Empty<int>();
+            return;
+        }
+        SetDormantWakeBias(_model.Tokenizer.WakeBiasTokenIds(phrase));
+    }
+
+    public void SetDormantWakeBias(IReadOnlyList<int> tokenIds)
+    {
+        if (tokenIds is null || tokenIds.Count == 0)
+        {
+            _dormantWakeTokenIds = Array.Empty<int>();
+            return;
+        }
+        int vocab = _model.VocabSize;
+        var filtered = new List<int>(tokenIds.Count);
+        for (int i = 0; i < tokenIds.Count; i++)
+        {
+            int id = tokenIds[i];
+            if (id > 2 && id < vocab) filtered.Add(id);
+        }
+        _dormantWakeTokenIds = filtered.Count == 0 ? Array.Empty<int>() : filtered.ToArray();
+    }
+
+    internal void SetDormantWakeBiasEnabled(bool enabled)
+    {
+        _dormantWakeBiasEnabled = enabled;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ApplyDormantWakeBias(float[] logits, int rowOffset)
+    {
+        if (!_dormantWakeBiasEnabled || _dormantWakeTokenIds.Length == 0) return;
+        int vocab = _model.VocabSize;
+        int[] ids = _dormantWakeTokenIds;
+        for (int i = 0; i < ids.Length; i++)
+        {
+            int id = ids[i];
+            if (id < vocab) logits[rowOffset + id] += DormantWakeLogitBias;
+        }
+    }
 
     /// <summary>
     /// Current lookahead guess words emitted after EOS on the most recent step.
@@ -1412,9 +1464,12 @@ public sealed class EarlybirdStream
         float[] logits = RunDecoder(inputIds, pos0: 0);
 
         int keep = 0;
+        int lastBiasedRow = -1;
         var keptProbs = new List<float>(prev.Length);
         while (keep < prev.Length && keep < maxNew)
         {
+            ApplyDormantWakeBias(logits, keep * V);
+            lastBiasedRow = keep;
             (int bestTok, float prob) = EarlybirdMath.ArgmaxAndProb(logits, keep * V, V, _workspace);
             if (bestTok != prev[keep])
             {
@@ -1439,6 +1494,10 @@ public sealed class EarlybirdStream
 
         if (toks.Count < maxNew)
         {
+            if (lastBiasedRow < keep)
+            {
+                ApplyDormantWakeBias(logits, keep * V);
+            }
             (int Token, float Prob) nextChoice = EarlybirdMath.ArgmaxAndProb(logits, keep * V, V, _workspace);
             Span<int> singleTok = stackalloc int[1];
             while (toks.Count < maxNew)
@@ -1458,6 +1517,7 @@ public sealed class EarlybirdStream
 
                 singleTok[0] = t;
                 float[] stepLogits = RunDecoder(singleTok, pos0: toks.Count);
+                ApplyDormantWakeBias(stepLogits, 0);
                 nextChoice = EarlybirdMath.ArgmaxAndProb(stepLogits, 0, V, _workspace);
             }
         }

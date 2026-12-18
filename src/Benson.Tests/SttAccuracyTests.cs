@@ -67,9 +67,9 @@ public sealed class SttAccuracyTests
     [Test]
     public void SttAudioHelpers_SileroVad_ThresholdsAndChunkNormalization()
     {
-        Assert.That(SttAudioHelpers.SileroDefaultThreshold, Is.EqualTo(0.40f).Within(1e-6f));
+        Assert.That(SttAudioHelpers.SileroDefaultThreshold, Is.EqualTo(0.32f).Within(1e-6f));
         Assert.That(SttAudioHelpers.SileroNegativeThresholdOffset, Is.EqualTo(0.15f).Within(1e-6f));
-        Assert.That(SttAudioHelpers.SileroExitThreshold, Is.EqualTo(0.25f).Within(1e-6f));
+        Assert.That(SttAudioHelpers.SileroExitThreshold, Is.EqualTo(0.17f).Within(1e-6f));
         Assert.That(SttAudioHelpers.SileroSplitSilenceThreshold, Is.EqualTo(0.25f).Within(1e-6f));
 
         var quiet = new float[512];
@@ -214,7 +214,11 @@ public sealed class SttAccuracyTests
     public void WakeWordMatcher_BensonVariantsAndPostWakeNearMisses()
     {
         string[] expectedVariants = ["benson's", "benson", "bensen", "bensin", "bentsen", "bentson"];
-        string[] expectedNearMisses = ["penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson"];
+        string[] expectedNearMisses =
+        [
+            "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson",
+            "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson"
+        ];
 
         Assert.That(WakeWordMatcher.WakeWordVariantsFor("benson"), Is.EqualTo(expectedVariants));
         Assert.That(WakeWordMatcher.PhoneticWakeNearMissesFor("benson"), Is.EqualTo(expectedNearMisses));
@@ -229,6 +233,41 @@ public sealed class SttAccuracyTests
         }
 
         Assert.That(CloudSttClient.CleanCloudTranscript("Bensin, open Chrome", "benson"), Is.EqualTo("open Chrome"));
+    }
+
+    [Test]
+    public void V054_WakeRecallBiasAndCursorThisGuard()
+    {
+        Assert.That(WakeWordMatcher.MatchesWakeToken("pensen", "benson"), Is.True);
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("check my pension plan", "benson"), Is.Null);
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("hey incent", "benson"), Is.EqualTo(string.Empty));
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("hi enson, check flights", "benson"), Is.EqualTo("check flights"));
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("incent, can you annotate the page", "benson"), Is.EqualTo("can you annotate the page"));
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("venson, check my email", "benson"), Is.EqualTo("check my email"));
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("vincent open youtube", "benson"), Is.EqualTo("open youtube"));
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("incent", "benson"), Is.Null);
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("penson went home", "benson"), Is.Null);
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("vincent can drive", "benson"), Is.Null);
+        Assert.That(WakeWordMatcher.ExtractAfterWakeWord("okay. vincent went home", "benson"), Is.Null);
+
+        var tok = new EarlybirdTokenizer(["<unk>", "<s>", "</s>", "\u2581benson", "\u2581Ben", "son", "\u2581b", "s", "<0x42>", "\u2581open"]);
+        var ids = tok.WakeBiasTokenIds("Benson");
+        Assert.That(ids, Does.Contain(3));
+        Assert.That(ids, Does.Contain(4));
+        Assert.That(ids, Does.Contain(5));
+        Assert.That(ids, Does.Not.Contain(6));
+        Assert.That(ids, Does.Not.Contain(8));
+        Assert.That(ids, Does.Not.Contain(9));
+        Assert.That(EarlybirdStream.DormantWakeLogitBias, Is.EqualTo(1.65f).Within(1e-5f));
+
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("Can you annotate the page to explain what's going on here?"), Is.False);
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("annotate this page"), Is.False);
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("explain this page"), Is.False);
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("what's going on here?"), Is.False);
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("what is this?"), Is.True);
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("what\u2019s this"), Is.True);
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("click here"), Is.True);
+        Assert.That(OrchestratorHelpers.LooksLikeCursorThisCommand("what is under my cursor on this page"), Is.True);
     }
 
     [Test]
