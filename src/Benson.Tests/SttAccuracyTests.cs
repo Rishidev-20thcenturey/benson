@@ -354,6 +354,17 @@ public sealed class SttAccuracyTests
     }
 
     [Test]
+    public void V051_EffectiveEffortAutoBoost()
+    {
+        Assert.That(OrchestratorHelpers.EffectiveEffortForTurn(ReasoningEffortLevel.Lowest, false), Is.EqualTo(ReasoningEffortLevel.Lowest));
+        Assert.That(OrchestratorHelpers.EffectiveEffortForTurn(ReasoningEffortLevel.Lowest, false, unchangedStreak: 2), Is.EqualTo(ReasoningEffortLevel.Medium));
+        Assert.That(OrchestratorHelpers.EffectiveEffortForTurn(ReasoningEffortLevel.Lowest, true, recoveryCount: 2), Is.EqualTo(ReasoningEffortLevel.High));
+        Assert.That(OrchestratorHelpers.EffectiveEffortForTurn(ReasoningEffortLevel.Medium, false, unchangedStreak: 3), Is.EqualTo(ReasoningEffortLevel.High));
+        Assert.That(OrchestratorHelpers.EffectiveEffortForTurn(ReasoningEffortLevel.Max, true, unchangedStreak: 4, recoveryCount: 3), Is.EqualTo(ReasoningEffortLevel.Max));
+        Assert.That(OrchestratorHelpers.EffectiveEffortForTurn(ReasoningEffortLevel.Lowest, true, autoEffortBump: false, unchangedStreak: 4, recoveryCount: 3), Is.EqualTo(ReasoningEffortLevel.Lowest));
+    }
+
+    [Test]
     public void Earlybird_ShouldRefineWithParakeet_AlwaysRefinesNonTrivialAndSkipsTrivialAt098()
     {
         const string nonTrivial = "draft an email to design about release";

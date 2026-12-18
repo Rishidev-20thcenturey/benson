@@ -471,9 +471,17 @@ public static class OrchestratorHelpers
     public static ReasoningEffortLevel EffectiveEffortForTurn(
         ReasoningEffortLevel configured,
         bool repetitionRecovery,
-        bool autoEffortBump = true)
+        bool autoEffortBump = true,
+        int unchangedStreak = 0,
+        int recoveryCount = 0)
     {
-        if (!repetitionRecovery || !autoEffortBump) return configured;
+        if (!autoEffortBump || (!repetitionRecovery && unchangedStreak < 2)) return configured;
+        if (recoveryCount >= 2 || unchangedStreak >= 3)
+        {
+            return configured is ReasoningEffortLevel.Lowest or ReasoningEffortLevel.Low or ReasoningEffortLevel.Medium
+                ? ReasoningEffortLevel.High
+                : configured;
+        }
         return configured is ReasoningEffortLevel.Lowest or ReasoningEffortLevel.Low
             ? ReasoningEffortLevel.Medium
             : configured;

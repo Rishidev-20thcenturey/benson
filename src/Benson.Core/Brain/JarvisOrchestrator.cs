@@ -977,6 +977,10 @@ public sealed class JarvisOrchestrator : IDisposable
         bool repetitionRecovery = false;
         int unchangedStreak = 0;
         int emptyObserveStreak = 0;
+        int recoveryBumpCount = 0;
+        int boostTurnsRemaining = 0;
+        int consecutiveFailedTurns = 0;
+        bool wasStuckTurn = false;
         ulong prevFrameHash = 0;
         ulong prevFullHash = 0;
         RectD prevFrameBounds = RectD.Empty;
@@ -1219,7 +1223,21 @@ public sealed class JarvisOrchestrator : IDisposable
                 }
 
                 var tier = escalateDeep ? ModelTier.Deep : (activeFrame is not null ? ModelTier.Vision : ModelTier.Fast);
-                var effort = OrchestratorHelpers.EffectiveEffortForTurn(_state.ReasoningEffort, repetitionRecovery, _state.AutoEffortBump);
+                bool stuckNow = repetitionRecovery || unchangedStreak >= 2 || consecutiveFailedTurns >= 2;
+                if (repetitionRecovery || (stuckNow && !wasStuckTurn))
+                    recoveryBumpCount++;
+                if (stuckNow)
+                    boostTurnsRemaining = Math.Max(boostTurnsRemaining, 2);
+                bool activeRecovery = stuckNow || boostTurnsRemaining > 0;
+                var effort = OrchestratorHelpers.EffectiveEffortForTurn(
+                    _state.ReasoningEffort, activeRecovery, _state.AutoEffortBump, unchangedStreak, recoveryBumpCount);
+                if (_state.AutoEffortBump && effort != _state.ReasoningEffort &&
+                    (repetitionRecovery || unchangedStreak == 3 || (stuckNow && !wasStuckTurn)))
+                {
+                    _state.AppendLog($"Auto-boost effort: {effort} (stuck recovery)");
+                }
+                if (boostTurnsRemaining > 0) boostTurnsRemaining--;
+                wasStuckTurn = stuckNow;
                 var payload = new LLMRequestPayload(JarvisPrompts.SystemPrompt, messagesSnapshot, route.Value.ModelId, route.Value.ApiKey, tier, effort, route.Value.CustomBaseUrl, route.Value.IsLocal);
                 bool hasTriage = _state.HasGeminiDecisionKey || _state.HasJevKey;
                 bool allowStreamExec = !fromOpenSession || turn >= 2 || hasTriage;
@@ -1500,6 +1518,7 @@ public sealed class JarvisOrchestrator : IDisposable
             if (plan.Actions.All(a => a.Op == "wait_ms")) emptyObserveStreak++;
             recentSignatures.Add(OrchestratorHelpers.ActionSignature(plan.Actions));
             if (recentSignatures.Count > 10) recentSignatures.RemoveAt(0);
+            consecutiveFailedTurns = anyFailed ? consecutiveFailedTurns + 1 : 0;
             previousResults = allResults;
 
             bool hasSteeringNow = HasPendingSteering();
