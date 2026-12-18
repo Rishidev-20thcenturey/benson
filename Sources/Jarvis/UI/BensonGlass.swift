@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Central Liquid Glass adoption layer for Benson's floating chrome (status pill, undo chip,
-/// guide pill, confirmation card, notch command bar).
+/// guide pill, confirmation card). The notch command bar is deliberately not glass: it stays
+/// solid black so it blends into the MacBook notch.
 ///
 /// Per the HIG ("Materials", "Adopting Liquid Glass"), Liquid Glass is the functional-layer
 /// material for controls and navigation that float above content, and it adapts automatically

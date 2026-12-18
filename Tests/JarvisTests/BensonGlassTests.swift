@@ -51,3 +51,72 @@ final class BensonGlassTests: XCTestCase {
         XCTAssertEqual(BensonGlass.legacyScrimOpacity, 0.84, accuracy: 0.0001)
     }
 }
+
+final class NotchBarLayoutTests: XCTestCase {
+
+    /// Padding the panel for the SwiftUI shadow must not move or resize the visible bar.
+    func testBarKeepsItsOriginalOnScreenFrame() {
+        let screen = NSRect(x: 0, y: 0, width: 1512, height: 982)
+        for notchTop in [CGFloat(0), 32, 38] {
+            let bar = NotchBarLayout.barFrame(screenFrame: screen, notchTop: notchTop)
+            let expectedHeight: CGFloat = notchTop > 0 ? notchTop + 56 : 58
+            XCTAssertEqual(bar.width, 456)
+            XCTAssertEqual(bar.height, expectedHeight)
+            XCTAssertEqual(bar.midX, screen.midX)
+            XCTAssertEqual(bar.maxY, screen.maxY, "The bar must sit flush with the top of the screen")
+        }
+    }
+
+    func testPanelFrameWrapsBarWithShadowMarginsAndTopBleed() {
+        // An external display placed to the right, with a non-zero origin.
+        let screen = NSRect(x: 1512, y: -200, width: 2560, height: 1440)
+        let notchTop: CGFloat = 0
+        let bleed = NotchBarLayout.topBleed
+        let bar = NotchBarLayout.barFrame(screenFrame: screen, notchTop: notchTop)
+        let panel = NotchBarLayout.panelFrame(screenFrame: screen, notchTop: notchTop, topBleed: bleed)
+
+        XCTAssertEqual(panel.minX, bar.minX - NotchBarLayout.sidePadding)
+        XCTAssertEqual(panel.maxX, bar.maxX + NotchBarLayout.sidePadding)
+        XCTAssertEqual(panel.minY, bar.minY - NotchBarLayout.bottomPadding)
+        XCTAssertEqual(panel.maxY, screen.maxY + bleed, "The panel rises past the top edge by the bleed only")
+        XCTAssertEqual(panel.midX, screen.midX)
+
+        // The bar's rect inside the panel (top-left origin) maps back onto the bar's screen frame,
+        // so hit-testing inside the panel lines up with what is drawn.
+        let inPanel = NotchBarLayout.barRectInPanel(notchTop: notchTop, topBleed: bleed)
+        let mappedMinX = panel.minX + inPanel.minX
+        let mappedMaxY = panel.maxY - inPanel.minY
+        let mappedMinY = panel.maxY - inPanel.maxY
+        XCTAssertEqual(mappedMinX, bar.minX)
+        XCTAssertEqual(inPanel.width, bar.width)
+        XCTAssertEqual(mappedMaxY, bar.maxY + bleed)
+        XCTAssertEqual(mappedMinY, bar.minY)
+    }
+
+    func testTopBleedIsDroppedWhenAnotherDisplaySitsAbove() {
+        let laptop = NSRect(x: 0, y: 0, width: 1512, height: 982)
+        let beside = NSRect(x: 1512, y: 0, width: 2560, height: 1440)
+        let above = NSRect(x: -200, y: 982, width: 2560, height: 1440)
+
+        XCTAssertEqual(
+            NotchBarLayout.resolvedTopBleed(screenFrame: laptop, otherScreenFrames: [laptop]),
+            NotchBarLayout.topBleed
+        )
+        XCTAssertEqual(
+            NotchBarLayout.resolvedTopBleed(screenFrame: laptop, otherScreenFrames: [laptop, beside]),
+            NotchBarLayout.topBleed
+        )
+        XCTAssertEqual(
+            NotchBarLayout.resolvedTopBleed(screenFrame: laptop, otherScreenFrames: [laptop, above]),
+            0,
+            "A 1 pt black line would otherwise show along the bottom of the display above"
+        )
+    }
+
+    func testShadowMarginsCoverTheBlurAndOffset() {
+        // SwiftUI shadow: radius 14, y offset 6. The blur reaches roughly two radii.
+        XCTAssertGreaterThanOrEqual(NotchBarLayout.sidePadding, 28)
+        XCTAssertGreaterThanOrEqual(NotchBarLayout.bottomPadding, 28 + 6)
+        XCTAssertGreaterThan(NotchBarLayout.openTopInset, 0.75, "The open top must hide the whole hairline width")
+    }
+}
