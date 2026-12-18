@@ -1,10 +1,13 @@
 import Foundation
+import os
 
 /// Anthropic Messages API client tuned for maximum speed & lowest cost:
 /// - SSE streaming tool-call execution (`"stream": true`): fires `onActionReady` as each action JSON closes
 /// - Zero-cost TLS 1.3 pre-warming (`prewarmConnection`) on speech onset
 /// - Cached base64 images + multi-turn ephemeral prompt caching (90% cache read discount)
 /// - Explicit `output_config.effort` tuning (`low` default on Haiku 5.5) with automatic `max -> high` fallback
+/// - Forced `execute_batch` on routine turns; `tool_choice: auto` (so adaptive thinking can run) on stuck or deep
+///   turns and always on models that reject a forced call; per-message effort so raising it keeps the cache
 public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     public static let shared = AnthropicClient()
 
@@ -20,40 +23,139 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         LLMNetworking.prewarmStream(url: Self.endpointURL)
     }
 
+    /// Per-request switches the 400 fallbacks can flip without touching the payload.
+    struct RequestOptions: Sendable {
+        var effortOverride: String? = nil
+        /// Emit effort-only `system` messages for `ConversationMessage.effortMarker` (needs the beta header).
+        var perMessageEffort: Bool = true
+        /// Use `tool_choice: auto` even if the payload asked for a forced call.
+        var forceAutoToolChoice: Bool = false
+    }
+
+    private struct RuntimeFlags {
+        var perMessageEffortDisabled = false
+        var forcedToolChoiceRejectedModels: Set<String> = []
+    }
+
+    /// Learned at runtime from 400 responses so a rejected request shape is never sent twice.
+    private static let runtimeFlags = OSAllocatedUnfairLock(initialState: RuntimeFlags())
+
+    /// True after the API rejected a per-message effort change once (for example the beta is unavailable).
+    /// From then on effort changes go back to the top-level value.
+    public static var perMessageEffortDisabled: Bool {
+        get { runtimeFlags.withLock { $0.perMessageEffortDisabled } }
+        set { runtimeFlags.withLock { $0.perMessageEffortDisabled = newValue } }
+    }
+
+    public static func modelRejectsForcedToolChoice(_ modelID: String) -> Bool {
+        if TurnReasoningPolicy.rejectsForcedToolChoice(modelID: modelID) { return true }
+        let key = modelID.lowercased()
+        return runtimeFlags.withLock { $0.forcedToolChoiceRejectedModels.contains(key) }
+    }
+
+    static func rememberForcedToolChoiceRejected(_ modelID: String) {
+        let key = modelID.lowercased()
+        runtimeFlags.withLock { _ = $0.forcedToolChoiceRejectedModels.insert(key) }
+    }
+
+    static func resetRuntimeFlagsForTesting() {
+        runtimeFlags.withLock { $0 = RuntimeFlags() }
+    }
+
+    /// The API says forced tool use is not supported for this model.
+    static func bodyRejectsForcedToolChoice(_ body: String) -> Bool {
+        let low = body.lowercased()
+        return low.contains("tool_choice") && low.contains("not supported")
+    }
+
+    /// Whether this payload would be sent with per-message effort messages.
+    public static func usesPerMessageEffort(_ payload: LLMRequestPayload) -> Bool {
+        guard !perMessageEffortDisabled,
+              TurnReasoningPolicy.supportsPerMessageEffort(modelID: payload.modelID) else {
+            return false
+        }
+        return payload.messages.contains { $0.role == .user && !($0.effortMarker ?? "").isEmpty }
+    }
+
+    enum FallbackStep {
+        case retry(RequestOptions)
+        case giveUp
+    }
+
+    /// Decides the next request shape after a 400, one change at a time: `auto` tool choice for models that
+    /// reject a forced call, then top-level effort instead of per-message effort, then `high` instead of `max`.
+    func nextFallback(
+        after body: String,
+        payload: LLMRequestPayload,
+        options: RequestOptions,
+        tried: inout Set<String>
+    ) -> FallbackStep {
+        var next = options
+        let usedAuto = options.forceAutoToolChoice || payload.toolChoiceAuto || Self.modelRejectsForcedToolChoice(payload.modelID)
+        if !usedAuto, !tried.contains("auto"), Self.bodyRejectsForcedToolChoice(body) {
+            tried.insert("auto")
+            Self.rememberForcedToolChoiceRejected(payload.modelID)
+            next.forceAutoToolChoice = true
+            return .retry(next)
+        }
+        if options.perMessageEffort, Self.usesPerMessageEffort(payload), !tried.contains("perMessage") {
+            tried.insert("perMessage")
+            next.perMessageEffort = false
+            return .retry(next)
+        }
+        let top = resolvedTopLevelEffort(payload, options: options)
+        if top == "max", !tried.contains("max") {
+            tried.insert("max")
+            next.effortOverride = "high"
+            return .retry(next)
+        }
+        return .giveUp
+    }
+
+    /// A request that only succeeded once per-message effort was dropped means the API will not take it:
+    /// remember that so later turns skip the failed attempt.
+    private func noteSuccess(options: RequestOptions, tried: Set<String>) {
+        if tried.contains("perMessage"), !options.perMessageEffort {
+            Self.perMessageEffortDisabled = true
+        }
+    }
+
     public func executePlan(_ payload: LLMRequestPayload) async throws -> LLMResponseResult {
         guard !payload.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         let clock = ContinuousClock()
         let start = clock.now
 
-        let effort = payload.reasoningEffort.anthropicValue(modelID: payload.modelID, tier: payload.tier)
-        let (data, status) = try await sendMessagesRequest(payload: payload, effortOverride: effort)
-
-        let finalData: Data
-        if status == 400 && effort == "max" {
-            let retry = try await sendMessagesRequest(payload: payload, effortOverride: "high")
-            guard (200..<300).contains(retry.status) else {
-                let errText = LLMNetworking.scrubErrorBody(String(decoding: retry.data, as: UTF8.self), secretKey: payload.apiKey)
-                throw LLMClientError.httpError(retry.status, errText)
+        var options = RequestOptions()
+        var tried: Set<String> = []
+        var finalData = Data()
+        while true {
+            let (data, status) = try await sendMessagesRequest(payload: payload, options: options)
+            if (200..<300).contains(status) {
+                finalData = data
+                noteSuccess(options: options, tried: tried)
+                break
             }
-            finalData = retry.data
-        } else if (200..<300).contains(status) {
-            finalData = data
-        } else {
             let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
+            if status == 400, case .retry(let next) = nextFallback(after: errText, payload: payload, options: options, tried: &tried) {
+                options = next
+                continue
+            }
             throw LLMClientError.httpError(status, errText)
         }
 
-        let parsed = try parseMessagesAPIResponse(finalData, modelID: payload.modelID)
+        let parsed = try parseMessagesAPIResponseDetailed(finalData, modelID: payload.modelID)
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
-        return LLMResponseResult(
+        var result = LLMResponseResult(
             plan: parsed.plan,
             latencyMs: ms,
             modelUsed: payload.modelID,
             usage: parsed.usage
         )
+        result.repliedWithoutTool = parsed.repliedWithoutTool
+        return result
     }
 
     public func executePlanStreaming(
@@ -72,48 +174,67 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
 
         let clock = ContinuousClock()
         let start = clock.now
-        let effort = payload.reasoningEffort.anthropicValue(modelID: payload.modelID, tier: payload.tier)
 
-        do {
-            return try await streamMessagesRequest(
-                payload: payload,
-                effortOverride: effort,
-                start: start,
-                clock: clock,
-                onActionReady: onActionReady,
-                onSayDelta: onSayDelta
-            )
-        } catch LLMClientError.httpError(400, _) where effort == "max" {
-            return try await streamMessagesRequest(
-                payload: payload,
-                effortOverride: "high",
-                start: start,
-                clock: clock,
-                onActionReady: onActionReady,
-                onSayDelta: onSayDelta
-            )
+        var options = RequestOptions()
+        var tried: Set<String> = []
+        while true {
+            do {
+                let result = try await streamMessagesRequest(
+                    payload: payload,
+                    options: options,
+                    start: start,
+                    clock: clock,
+                    onActionReady: onActionReady,
+                    onSayDelta: onSayDelta
+                )
+                noteSuccess(options: options, tried: tried)
+                return result
+            } catch LLMClientError.httpError(400, let errText) {
+                // A 400 arrives before any event, so nothing has been emitted and the request is safe to reshape.
+                if case .retry(let next) = nextFallback(after: errText, payload: payload, options: options, tried: &tried) {
+                    options = next
+                    continue
+                }
+                throw LLMClientError.httpError(400, errText)
+            }
         }
+    }
+
+    private func makeRequest(body: [String: Any], apiKey: String, streaming: Bool) throws -> URLRequest {
+        var req = URLRequest(url: Self.endpointURL)
+        req.httpMethod = "POST"
+        req.assumesHTTP3Capable = true
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if streaming {
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        }
+        if let beta = Self.betaHeaderValue(forBody: body) {
+            req.setValue(beta, forHTTPHeaderField: "anthropic-beta")
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        return req
+    }
+
+    /// Beta features a body needs: per-message effort whenever it carries an effort-only `system` message.
+    public static func betaHeaderValue(forBody body: [String: Any]) -> String? {
+        guard let messages = body["messages"] as? [[String: Any]] else { return nil }
+        let hasEffortMessage = messages.contains { ($0["role"] as? String) == "system" && $0["output_config"] != nil }
+        return hasEffortMessage ? TurnReasoningPolicy.perMessageEffortBeta : nil
     }
 
     private func streamMessagesRequest(
         payload: LLMRequestPayload,
-        effortOverride: String,
+        options: RequestOptions,
         start: ContinuousClock.Instant,
         clock: ContinuousClock,
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
-        var body = buildRequestBody(payload, effortOverride: effortOverride)
+        var body = buildRequestBody(payload, options: options)
         body["stream"] = true
-
-        var req = URLRequest(url: Self.endpointURL)
-        req.httpMethod = "POST"
-        req.assumesHTTP3Capable = true
-        req.setValue(payload.apiKey, forHTTPHeaderField: "x-api-key")
-        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        let req = try makeRequest(body: body, apiKey: payload.apiKey, streaming: true)
 
         let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
         guard (200..<300).contains(status) else {
@@ -186,15 +307,25 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                         outputTokens = out
                     }
                 }
-                if let delta = event["delta"] as? [String: Any],
-                   (delta["stop_reason"] as? String) == "max_tokens" {
-                    throw LLMClientError.invalidResponse("Anthropic response truncated at max_tokens")
+                if let delta = event["delta"] as? [String: Any] {
+                    let stopReason = delta["stop_reason"] as? String
+                    if stopReason == "max_tokens" {
+                        throw LLMClientError.invalidResponse("Anthropic response truncated at max_tokens")
+                    }
+                    if stopReason == "refusal" {
+                        let details = (delta["stop_details"] as? [String: Any]) ?? (event["stop_details"] as? [String: Any])
+                        throw LLMClientError.refusal(Self.refusalExplanation(from: details))
+                    }
                 }
 
             case "error":
                 let errDict = event["error"] as? [String: Any]
+                let errType = (errDict?["type"] as? String) ?? "api_error"
                 let msg = (errDict?["message"] as? String) ?? "Anthropic stream error"
-                throw LLMClientError.invalidResponse(LLMNetworking.scrubErrorBody(msg, secretKey: payload.apiKey))
+                throw LLMClientError.serverStreamError(
+                    type: errType,
+                    message: LLMNetworking.scrubErrorBody(msg, secretKey: payload.apiKey)
+                )
 
             default:
                 break
@@ -211,11 +342,19 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             try handleSSEPayload(data)
         }
 
+        // Under `tool_choice: auto` the model may answer in text with no tool call: surface that to the caller
+        // instead of treating it as a crash, so the loop can nudge once or accept it as the final reply.
         let plan: ModelPlanResponse
+        var repliedWithoutTool = false
         if !toolJSONBuffer.isEmpty {
             plan = try JarvisPrompts.decodePlan(from: toolJSONBuffer)
         } else if !textBuffer.isEmpty {
-            plan = (try? JarvisPrompts.decodePlan(from: textBuffer)) ?? ModelPlanResponse(say: textBuffer, actions: [], done: true)
+            if let decoded = try? JarvisPrompts.decodePlan(from: textBuffer) {
+                plan = decoded
+            } else {
+                plan = ModelPlanResponse(say: textBuffer, actions: [], done: true)
+                repliedWithoutTool = true
+            }
         } else {
             throw LLMClientError.invalidResponse("Empty Anthropic streaming response")
         }
@@ -237,35 +376,62 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
-        return LLMResponseResult(
+        var result = LLMResponseResult(
             plan: plan,
             latencyMs: ms,
             modelUsed: payload.modelID,
             usage: usage
         )
+        result.repliedWithoutTool = repliedWithoutTool
+        return result
+    }
+
+    static func refusalExplanation(from details: [String: Any]?) -> String {
+        if let explanation = details?["explanation"] as? String, !explanation.isEmpty {
+            return explanation
+        }
+        if let category = details?["category"] as? String, !category.isEmpty {
+            return "Category: \(category)."
+        }
+        return ""
     }
 
     private func sendMessagesRequest(
         payload: LLMRequestPayload,
-        effortOverride: String? = nil
+        options: RequestOptions
     ) async throws -> (data: Data, status: Int) {
-        let body = buildRequestBody(payload, effortOverride: effortOverride)
-        var req = URLRequest(url: Self.endpointURL)
-        req.httpMethod = "POST"
-        req.assumesHTTP3Capable = true
-        req.setValue(payload.apiKey, forHTTPHeaderField: "x-api-key")
-        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
-
+        let body = buildRequestBody(payload, options: options)
+        let req = try makeRequest(body: body, apiKey: payload.apiKey, streaming: false)
         let (data, response) = try await session.data(for: req)
+        LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
     }
 
+    /// Top-level `output_config.effort` for this request. With per-message effort available it is the session's
+    /// constant base level; otherwise it is this turn's level from the tier mapping.
+    func resolvedTopLevelEffort(_ payload: LLMRequestPayload, options: RequestOptions) -> String {
+        if let override = options.effortOverride { return override }
+        let perMessageAvailable = options.perMessageEffort
+            && !Self.perMessageEffortDisabled
+            && TurnReasoningPolicy.supportsPerMessageEffort(modelID: payload.modelID)
+        if perMessageAvailable, let base = payload.topLevelEffortToken, !base.isEmpty {
+            return base
+        }
+        return payload.reasoningEffort.anthropicValue(modelID: payload.modelID, tier: payload.tier)
+    }
+
     public func buildRequestBody(_ payload: LLMRequestPayload, effortOverride: String? = nil) -> [String: Any] {
+        buildRequestBody(payload, options: RequestOptions(effortOverride: effortOverride))
+    }
+
+    func buildRequestBody(_ payload: LLMRequestPayload, options: RequestOptions) -> [String: Any] {
         let normalized = Self.normalizeAlternatingMessages(payload.messages)
         let cacheIdx = normalized.isEmpty ? -1 : normalized.count - 1
+        let emitEffortMessages = options.perMessageEffort
+            && !Self.perMessageEffortDisabled
+            && TurnReasoningPolicy.supportsPerMessageEffort(modelID: payload.modelID)
+        var effortInEffect: String? = nil
 
         var apiMessages: [[String: Any]] = []
         apiMessages.reserveCapacity(normalized.count)
@@ -295,10 +461,30 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 "role": msg.role.rawValue,
                 "content": blocks
             ])
+            // Per-message effort: an effort-only system message right after the user turn it applies from.
+            // It stays at the same position on every later request, so the cached prefix is unchanged.
+            if emitEffortMessages, msg.role == .user, let marker = msg.effortMarker, !marker.isEmpty {
+                apiMessages.append([
+                    "role": "system",
+                    "content": [[String: Any]](),
+                    "output_config": ["effort": marker]
+                ])
+                effortInEffect = marker
+            }
         }
 
-        let effort = effortOverride ?? payload.reasoningEffort.anthropicValue(modelID: payload.modelID, tier: payload.tier)
-        let maxTokens = (effort == "high" || effort == "max") ? 4096 : 2048
+        let effort = resolvedTopLevelEffort(payload, options: options)
+        // Never force the tool on a model that rejects it. `auto` also lets adaptive thinking run.
+        let autoToolChoice = options.forceAutoToolChoice
+            || payload.toolChoiceAuto
+            || Self.modelRejectsForcedToolChoice(payload.modelID)
+        let maxTokens = TurnReasoningPolicy.anthropicMaxTokens(
+            effort: effortInEffect ?? effort,
+            thinkingPossible: autoToolChoice
+        )
+        let toolChoice: [String: Any] = autoToolChoice
+            ? ["type": "auto", "disable_parallel_tool_use": true]
+            : ["type": "tool", "name": "execute_batch", "disable_parallel_tool_use": true]
 
         return [
             "model": payload.modelID,
@@ -320,7 +506,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     "input_schema": JarvisPrompts.executeBatchJSONSchema
                 ]
             ],
-            "tool_choice": ["type": "tool", "name": "execute_batch", "disable_parallel_tool_use": true],
+            "tool_choice": toolChoice,
             "messages": apiMessages
         ]
     }
@@ -341,6 +527,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     merged.imageWidth = msg.imageWidth
                     merged.imageHeight = msg.imageHeight
                 }
+                merged.effortMarker = msg.effortMarker ?? last.effortMarker
                 result[result.count - 1] = merged
             } else {
                 result.append(msg)
@@ -357,8 +544,22 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     }
 
     public func parseMessagesAPIResponse(_ data: Data, modelID: String) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let content = root["content"] as? [[String: Any]] else {
+        let detailed = try parseMessagesAPIResponseDetailed(data, modelID: modelID)
+        return (detailed.plan, detailed.usage)
+    }
+
+    func parseMessagesAPIResponseDetailed(
+        _ data: Data,
+        modelID: String
+    ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool) {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LLMClientError.invalidResponse("Missing content blocks in Anthropic response")
+        }
+        // A refusal is a normal 200 response, not an error status.
+        if (root["stop_reason"] as? String) == "refusal" {
+            throw LLMClientError.refusal(Self.refusalExplanation(from: root["stop_details"] as? [String: Any]))
+        }
+        guard let content = root["content"] as? [[String: Any]] else {
             throw LLMClientError.invalidResponse("Missing content blocks in Anthropic response")
         }
 
@@ -369,20 +570,24 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                let inputObj = block["input"] {
                 let inputData = try JSONSerialization.data(withJSONObject: inputObj)
                 let plan = try JarvisPrompts.decodePlan(from: inputData)
-                return (plan, usage)
+                return (plan, usage, false)
             }
         }
 
+        // Thinking blocks are skipped: only a tool call or text carries the plan.
         for block in content {
             if (block["type"] as? String) == "text",
                let txt = block["text"] as? String, !txt.isEmpty {
                 if let decoded = try? JarvisPrompts.decodePlan(from: txt) {
-                    return (decoded, usage)
+                    return (decoded, usage, false)
                 }
-                return (ModelPlanResponse(say: txt, actions: [], done: true), usage)
+                return (ModelPlanResponse(say: txt, actions: [], done: true), usage, true)
             }
         }
 
+        if (root["stop_reason"] as? String) == "max_tokens" {
+            throw LLMClientError.invalidResponse("Anthropic response truncated at max_tokens")
+        }
         throw LLMClientError.invalidResponse("No tool_use or text block found")
     }
 

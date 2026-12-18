@@ -1535,6 +1535,39 @@ public final class JarvisOrchestrator {
         InputInjector.shared.setAgentActing(false)
     }
 
+    /// Shows a provider failure in plain language with the one action that helps (settings, retry, new session).
+    /// The raw error still goes to the log for debugging.
+    private func presentLLMFailure(
+        _ error: Error,
+        providerLabel: String,
+        command: String,
+        actionsAlreadyRan: Bool
+    ) {
+        let state = AppState.shared
+        let presentation = LLMErrorClassifier.present(error, provider: providerLabel, actionsAlreadyRan: actionsAlreadyRan)
+        let safeDesc = PrivacyRedactor.redactText(error.localizedDescription)
+        state.phase = .error
+        state.appendLog("LLM error [\(presentation.kind.rawValue)]: \(safeDesc)")
+        let action: (@MainActor () -> Void)?
+        switch presentation.action {
+        case .openSettings:
+            action = { PopoverMetricsState.shared.onRequestOpenSettingsPopover?() }
+        case .retry:
+            let retryCommand = actionsAlreadyRan ? "Continue the previous task from where it stopped." : command
+            action = { JarvisOrchestrator.shared.handleUserCommand(retryCommand) }
+        case .newSession:
+            action = { JarvisOrchestrator.shared.clearSession() }
+        case nil:
+            action = nil
+        }
+        state.showReply(
+            presentation.message,
+            autoHideAfter: presentation.action == nil ? 6.5 : 9.0,
+            actionLabel: presentation.actionLabel,
+            action: action
+        )
+    }
+
     private func isTaskStillCurrent(_ taskID: UUID) -> Bool {
         !Task.isCancelled && activeTaskID == taskID
     }
@@ -1552,6 +1585,10 @@ public final class JarvisOrchestrator {
         let state = AppState.shared
         guard let reply = state.replyText, !reply.isEmpty, !state.isReplyStreaming, !wasErrorPhase else { return }
         if reply.hasPrefix("API error:") || reply.hasPrefix("No API key") || reply.hasPrefix("Blocked unsafe") {
+            return
+        }
+        // Provider failures carry an action button (Retry, Open Settings, New Session): never dismiss those early.
+        if state.replyActionLabel != nil {
             return
         }
         state.dismissReply()
@@ -2015,10 +2052,12 @@ public final class JarvisOrchestrator {
                         sessionMessages.removeLast(sessionMessages.count - prevSessionCount)
                         state.sessionTurnCount = sessionMessages.count
                     }
-                    state.phase = .error
-                    let safeDesc = PrivacyRedactor.redactText(error.localizedDescription)
-                    state.showReply("API error: \(safeDesc.prefix(160))", autoHideAfter: 5.5)
-                    state.appendLog("LLM error: \(safeDesc)")
+                    presentLLMFailure(
+                        error,
+                        providerLabel: route.label,
+                        command: command,
+                        actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0
+                    )
                     return
                 }
                 await streamRunner.finish()
@@ -2602,10 +2641,12 @@ public final class JarvisOrchestrator {
                             sessionMessages.removeLast(sessionMessages.count - prevSessionCount)
                             state.sessionTurnCount = sessionMessages.count
                         }
-                        state.phase = .error
-                        let safeDesc = PrivacyRedactor.redactText(error.localizedDescription)
-                        state.showReply("API error: \(safeDesc.prefix(160))", autoHideAfter: 5.5)
-                        state.appendLog("LLM error: \(safeDesc)")
+                        presentLLMFailure(
+                            error,
+                            providerLabel: route.label,
+                            command: command,
+                            actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0
+                        )
                         return
                     }
                 } else {
@@ -2655,10 +2696,12 @@ public final class JarvisOrchestrator {
                             sessionMessages.removeLast(sessionMessages.count - prevSessionCount)
                             state.sessionTurnCount = sessionMessages.count
                         }
-                        state.phase = .error
-                        let safeDesc = PrivacyRedactor.redactText(error.localizedDescription)
-                        state.showReply("API error: \(safeDesc.prefix(160))", autoHideAfter: 5.5)
-                        state.appendLog("LLM error: \(safeDesc)")
+                        presentLLMFailure(
+                            error,
+                            providerLabel: route.label,
+                            command: command,
+                            actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0
+                        )
                         return
                     }
                 }
@@ -6052,12 +6095,46 @@ public final class JarvisOrchestrator {
             )
         }()
 
+        let ordered: [ProviderRoute?]
         switch state.providerChoice {
-        case .anthropic: return anthropicRoute ?? openAIRoute ?? customRoute
-        case .openAI: return openAIRoute ?? anthropicRoute ?? customRoute
-        case .custom: return customRoute ?? anthropicRoute ?? openAIRoute
-        case .auto: return anthropicRoute ?? openAIRoute ?? customRoute
+        case .anthropic: ordered = [anthropicRoute, openAIRoute, customRoute]
+        case .openAI: ordered = [openAIRoute, anthropicRoute, customRoute]
+        case .custom: ordered = [customRoute, anthropicRoute, openAIRoute]
+        case .auto: ordered = [anthropicRoute, openAIRoute, customRoute]
         }
+        let configured = ordered.compactMap { $0 }
+        guard let primary = configured.first else { return nil }
+        // Retries with backoff on transient failures, plus one hop to the next configured provider when the
+        // primary stays overloaded. The hop needs the same coordinate space so in-flight plans stay valid.
+        let fallbackRoute = configured.dropFirst().first { $0.coordinateSpace == primary.coordinateSpace }
+        let fallbackTarget = fallbackRoute.map {
+            LLMFallbackTarget(
+                label: $0.label,
+                client: $0.client,
+                apiKey: $0.apiKey,
+                customBaseURL: $0.customBaseURL,
+                fastModel: $0.fastModel,
+                visionModel: $0.visionModel,
+                deepModel: $0.deepModel
+            )
+        }
+        return ProviderRoute(
+            label: primary.label,
+            apiKey: primary.apiKey,
+            customBaseURL: primary.customBaseURL,
+            client: ResilientLLMClient(
+                primary: primary.client,
+                primaryLabel: primary.label,
+                fallback: fallbackTarget,
+                onNotice: { notice in
+                    Task { @MainActor in AppState.shared.appendLog(notice) }
+                }
+            ),
+            fastModel: primary.fastModel,
+            visionModel: primary.visionModel,
+            deepModel: primary.deepModel,
+            coordinateSpace: primary.coordinateSpace
+        )
     }
 
     /// Maps and clamps model-generated drawings (max 16 items, finite coords, bounded sizes & labels),

@@ -181,6 +181,10 @@ public struct ConversationMessage: Sendable {
     public var imageBase64: String?
     public var imageWidth: Int?
     public var imageHeight: Int?
+    /// Anthropic per-message effort: when set on a user message, an effort-only `system` message with this
+    /// `output_config.effort` value is sent right after it, on this request and every later one, so the level
+    /// changes from this turn on while the cached prefix stays byte-identical.
+    public var effortMarker: String? = nil
 
     public init(
         role: Role,
@@ -449,6 +453,12 @@ public struct LLMRequestPayload: Sendable {
     public let apiKey: String
     public let customBaseURL: String?
     public let reasoningEffort: ReasoningEffortLevel
+    /// Let the model decide whether to call the tool instead of forcing it. Forcing skips thinking on Haiku 5.5,
+    /// so stuck and deep turns set this. Models that reject forced tool use always get `auto` regardless.
+    public var toolChoiceAuto: Bool = false
+    /// Anthropic only: explicit top-level `output_config.effort`, held constant for the session while
+    /// `ConversationMessage.effortMarker` raises or lowers the level per message. Nil keeps the tier mapping.
+    public var topLevelEffortToken: String? = nil
 
     public init(
         systemPrompt: String,
@@ -474,6 +484,8 @@ public struct LLMResponseResult: Sendable {
     public let latencyMs: Int
     public let modelUsed: String
     public let usage: LLMTokenUsage?
+    /// True when the model answered in plain text without calling `execute_batch` (possible under `tool_choice: auto`).
+    public var repliedWithoutTool: Bool = false
 
     public init(
         plan: ModelPlanResponse,
@@ -493,6 +505,10 @@ public enum LLMClientError: Error, LocalizedError {
     case invalidEndpoint(String)
     case invalidResponse(String)
     case httpError(Int, String)
+    /// An `error` event that arrived inside a 200 streaming response (for example `overloaded_error`).
+    case serverStreamError(type: String, message: String)
+    /// The provider's safety classifiers ended the response (`stop_reason: "refusal"`). Carries the explanation, if any.
+    case refusal(String)
 
     public var errorDescription: String? {
         switch self {
@@ -500,6 +516,8 @@ public enum LLMClientError: Error, LocalizedError {
         case .invalidEndpoint(let url): return "Invalid Custom endpoint URL: \(url)"
         case .invalidResponse(let detail): return "Invalid model output: \(detail)"
         case .httpError(let code, let body): return "API HTTP \(code): \(body.prefix(240))"
+        case .serverStreamError(let type, let message): return "API stream error (\(type)): \(message.prefix(240))"
+        case .refusal(let explanation): return explanation.isEmpty ? "The model declined this request." : "The model declined this request: \(explanation.prefix(240))"
         }
     }
 }
@@ -966,6 +984,7 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
         var dataStream: AsyncThrowingStream<Data, Error>?
         var cancelled = false
         var completed = false
+        var retryHint: LLMRetryHint?
     }
 
     private let mapLock = NSLock()
@@ -1012,7 +1031,7 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
             bridges[taskID] = bridge
         }
 
-        return try await withTaskCancellationHandler {
+        let result = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (respCont: CheckedContinuation<(statusCode: Int, stream: AsyncThrowingStream<Data, Error>), Error>) in
                 let alreadyCancelled: Bool = bridge.lock.withLock {
                     if bridge.cancelled {
@@ -1040,6 +1059,11 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
             taskBox.task.cancel()
             earlyCont?.resume(throwing: CancellationError())
         }
+        // Hand `retry-after` / `x-should-retry` to the retry loop that started this request, if any.
+        if let box = LLMRetryContext.hintBox {
+            box.store(bridge.lock.withLock { bridge.retryHint })
+        }
+        return result
     }
 
     public func urlSession(
@@ -1065,6 +1089,10 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
             CheckedContinuation<(statusCode: Int, stream: AsyncThrowingStream<Data, Error>), Error>?,
             AsyncThrowingStream<Data, Error>?
         ) = bridge.lock.withLock {
+            if let httpResp = response as? HTTPURLResponse {
+                let hint = LLMRetryHint(headers: httpResp.allHeaderFields)
+                bridge.retryHint = hint.isEmpty ? nil : hint
+            }
             let c = bridge.responseContinuation
             bridge.responseContinuation = nil
             return (c, bridge.dataStream)
