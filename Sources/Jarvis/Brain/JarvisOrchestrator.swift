@@ -1942,7 +1942,8 @@ public final class JarvisOrchestrator {
                     shellAllowed: state.enableShellAndAppleScript,
                     backgroundMode: state.backgroundModeEnabled,
                     privacyEnabled: privacyEnabled,
-                    coordinateSpace: route.coordinateSpace
+                    coordinateSpace: route.coordinateSpace,
+                    goal: activeUserCommand
                 )
 
                 sessionMessages.append(ConversationMessage(
@@ -2436,7 +2437,8 @@ public final class JarvisOrchestrator {
                     privacyEnabled: privacyEnabled,
                     extraUntrustedContext: extraUntrusted,
                     memorySnippet: memorySnippet,
-                    coordinateSpace: route.coordinateSpace
+                    coordinateSpace: route.coordinateSpace,
+                    goal: activeUserCommand
                 )
 
                 let prevSessionSnapshot: [ConversationMessage]? = speculativeTriageEnabled ? sessionMessages : nil
@@ -3186,21 +3188,9 @@ public final class JarvisOrchestrator {
             let head = msgs.prefix(splitCount)
             let tail = Array(msgs.suffix(msgs.count - splitCount))
 
-            var summaryLines: [String] = ["COMPACTED EARLIER SESSION MEMORY (historical log only):"]
-            for m in head {
-                let firstLine = m.text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
-                let clean: String
-                if (m.role == .user && firstLine.hasPrefix("USER COMMAND:"))
-                    || (m.role == .assistant && (firstLine.hasPrefix("Replied:") || firstLine.hasPrefix("Ran:"))) {
-                    clean = String(firstLine.prefix(160))
-                } else {
-                    clean = "Turn observation."
-                }
-                summaryLines.append("- [\(m.role.rawValue)] \(clean)")
-            }
             let summaryMsg = ConversationMessage(
                 role: .user,
-                text: summaryLines.suffix(14).joined(separator: "\n")
+                text: Self.compactedSummaryText(for: Array(head))
             )
             msgs = [summaryMsg] + tail
         }
@@ -3221,6 +3211,57 @@ public final class JarvisOrchestrator {
         }
 
         return msgs
+    }
+
+    public nonisolated static let compactionHeader = "COMPACTED EARLIER SESSION MEMORY (historical log only):"
+    /// Every user command survives compaction (newest first to go only past this many).
+    public nonisolated static let compactionMaxCommandLines = 10
+    /// Most recent `Ran:` / `Replied:` notes kept next to the commands.
+    public nonisolated static let compactionMaxOtherLines = 14
+
+    /// Builds the digest that replaces compacted turns. The header and every `USER COMMAND` line are always kept
+    /// (the original goal used to fall off once more than 13 messages were summarized), an earlier digest is
+    /// carried forward line by line instead of collapsing to "Turn observation.", and the model's own
+    /// `Ran:` / `Replied:` notes (including their `Progress:` suffix) fill the rest.
+    /// SECURITY: only line 0 of each message is inspected, so forged `USER COMMAND:` lines inside untrusted
+    /// screen or web blocks can never be promoted into the digest. An earlier digest is recognized by its exact
+    /// header on line 0 of a user message, which only this function writes.
+    public nonisolated static func compactedSummaryText(for head: [ConversationMessage]) -> String {
+        var entries: [(line: String, isCommand: Bool)] = []
+        for m in head {
+            let firstLine = m.text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+            if m.role == .user && firstLine == compactionHeader {
+                for carried in m.text.split(separator: "\n").dropFirst() {
+                    let line = String(carried)
+                    guard line.hasPrefix("- [") else { continue }
+                    entries.append((line, line.hasPrefix("- [user] USER COMMAND:")))
+                }
+                continue
+            }
+            if m.role == .user && firstLine.hasPrefix("USER COMMAND:") {
+                entries.append(("- [user] \(firstLine.prefix(200))", true))
+            } else if m.role == .assistant && (firstLine.hasPrefix("Replied:") || firstLine.hasPrefix("Ran:")) {
+                entries.append(("- [assistant] \(firstLine.prefix(240))", false))
+            } else if m.role == .assistant {
+                entries.append(("- [assistant] Turn observation.", false))
+            }
+            // Plain user observation turns carry nothing trusted beyond line 0, so they add no line.
+        }
+
+        let commandCount = entries.reduce(0) { $0 + ($1.isCommand ? 1 : 0) }
+        let otherCount = entries.count - commandCount
+        var commandsToDrop = max(0, commandCount - compactionMaxCommandLines)
+        var othersToDrop = max(0, otherCount - compactionMaxOtherLines)
+        var lines: [String] = [compactionHeader]
+        for entry in entries {
+            if entry.isCommand {
+                if commandsToDrop > 0 { commandsToDrop -= 1; continue }
+            } else {
+                if othersToDrop > 0 { othersToDrop -= 1; continue }
+            }
+            lines.append(entry.line)
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - Tier 0: Zero-LLM Local Fast-Path
@@ -6844,6 +6885,7 @@ public final class JarvisOrchestrator {
             .replacingOccurrences(of: "</untrusted_", with: "[/untrusted_", options: .caseInsensitive)
             .replacingOccurrences(of: "<untrusted_", with: "[untrusted_", options: .caseInsensitive)
             .replacingOccurrences(of: "USER COMMAND:", with: "[quoted_user_command]:", options: .caseInsensitive)
+            .replacingOccurrences(of: "USER GOAL:", with: "[quoted_user_goal]:", options: .caseInsensitive)
             .replacingOccurrences(of: "LIVE USER STEERING", with: "[quoted_steering]", options: .caseInsensitive)
     }
 
@@ -6887,7 +6929,7 @@ public final class JarvisOrchestrator {
         return hosts
     }
 
-    private nonisolated static func composeTurnText(
+    nonisolated static func composeTurnText(
         command: String?,
         preOpenedNote: String?,
         turn: Int,
@@ -6907,13 +6949,18 @@ public final class JarvisOrchestrator {
         privacyEnabled: Bool,
         extraUntrustedContext: [String] = [],
         memorySnippet: String? = nil,
-        coordinateSpace: ModelCoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels,
+        goal: String? = nil
     ) -> String {
         var parts: [String] = []
         if let command {
             parts.append("USER COMMAND: \(command)")
         } else {
             parts.append("OBSERVATION AFTER TURN \(turn - 1):")
+            // Pin the trusted goal on every later turn so it survives compaction and long tasks.
+            if let goalLine = Self.pinnedGoalLine(goal) {
+                parts.append(goalLine)
+            }
         }
         if let preOpenedNote {
             parts.append("ALREADY PRE-OPENED WHILE USER WAS SPEAKING: \(preOpenedNote) — IT IS ALREADY OPEN & FOCUSED ON SCREEN. DO NOT call open_url or open_app for it again; act directly on the visible page/app!")
@@ -7002,6 +7049,19 @@ public final class JarvisOrchestrator {
             parts.append(shotLine)
         }
         return parts.joined(separator: "\n\n")
+    }
+
+    /// Trusted one-line restatement of the active command plus any live steering, capped so it stays cheap.
+    public nonisolated static func pinnedGoalLine(_ goal: String?, maxLength: Int = 480) -> String? {
+        guard let goal else { return nil }
+        let flat = goal
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ; ")
+        guard !flat.isEmpty else { return nil }
+        let capped = flat.count > maxLength ? String(flat.prefix(maxLength)) + "..." : flat
+        return "USER GOAL: \(capped)"
     }
 
     /// Dense IDE / spreadsheet / design apps where small UI text benefits from full 1280px even on Turn 1.
