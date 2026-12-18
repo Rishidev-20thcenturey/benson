@@ -111,6 +111,15 @@ public enum ReasoningEffortLevel
     Max
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CoordinateSpace
+{
+    Auto,
+    Pixels,
+    Normalized1000,
+    Normalized1
+}
+
 public enum WindowTileLayout
 {
     LeftHalf,
@@ -343,6 +352,46 @@ public static class CoreEnumExtensions
             ReasoningEffortLevel.Max => "high",
             _ => "low"
         };
+    }
+
+    public static string ShortLabel(this CoordinateSpace space) => space switch
+    {
+        CoordinateSpace.Auto => "Auto",
+        CoordinateSpace.Pixels => "Pixels",
+        CoordinateSpace.Normalized1000 => "0-1000",
+        CoordinateSpace.Normalized1 => "0-1",
+        _ => "Auto"
+    };
+
+    public static CoordinateSpace Resolve(this CoordinateSpace space, string? modelId, string? baseUrl = null)
+    {
+        if (space != CoordinateSpace.Auto) return space;
+        var m = (modelId ?? string.Empty).ToLowerInvariant();
+        var u = (baseUrl ?? string.Empty).ToLowerInvariant();
+        if (m.Contains("moondream", StringComparison.Ordinal))
+            return CoordinateSpace.Normalized1;
+        bool is1000 = m.Contains("gemini", StringComparison.Ordinal)
+            || u.Contains("googleapis.com", StringComparison.Ordinal)
+            || u.Contains("gemini", StringComparison.Ordinal)
+            || m.Contains("qwen3", StringComparison.Ordinal)
+            || m.Contains("qwen-3", StringComparison.Ordinal)
+            || m.Contains("qwen-ui", StringComparison.Ordinal)
+            || m.Contains("holo1", StringComparison.Ordinal)
+            || m.Contains("holo2", StringComparison.Ordinal)
+            || m.Contains("holo3", StringComparison.Ordinal)
+            || m.Contains("hcompany/holo", StringComparison.Ordinal)
+            || m.Contains("gui-owl", StringComparison.Ordinal)
+            || m.Contains("mai-ui", StringComparison.Ordinal)
+            || m.Contains("ui-venus", StringComparison.Ordinal);
+        return is1000 ? CoordinateSpace.Normalized1000 : CoordinateSpace.Pixels;
+    }
+
+    public static bool SupportsThinkingToggle(string? modelId)
+    {
+        var m = (modelId ?? string.Empty).ToLowerInvariant();
+        return m.Contains("qwen3", StringComparison.Ordinal)
+            || m.Contains("qwen-3", StringComparison.Ordinal)
+            || m.Contains("holo3", StringComparison.Ordinal);
     }
 
     public static string KeyName(this SecretAccount account) => account switch

@@ -22,9 +22,10 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
     private sealed record EndpointCapabilities(
         bool ForceToolChoice = true,
         bool IncludeReasoningEffort = true,
-        bool SupportsStreaming = true);
+        bool SupportsStreaming = true,
+        bool IncludeThinkingToggle = true);
 
-    private static readonly EndpointCapabilities DefaultCapabilities = new(true, true, true);
+    private static readonly EndpointCapabilities DefaultCapabilities = new(true, true, true, true);
 
     private readonly HttpClient _httpClient;
     private readonly HttpClient _streamClient;
@@ -139,18 +140,18 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         var caps = _capabilities.GetValueOrDefault(key, DefaultCapabilities);
 
         var (body, status) = await SendRequestAsync(
-            payload, endpointUri, caps.ForceToolChoice, caps.IncludeReasoningEffort, isLocal, ct).ConfigureAwait(false);
+            payload, endpointUri, caps.ForceToolChoice, caps.IncludeReasoningEffort, caps.IncludeThinkingToggle, isLocal, ct).ConfigureAwait(false);
 
         string finalBody;
-        if ((status is 400 or 422) && (caps.ForceToolChoice || caps.IncludeReasoningEffort))
+        if ((status is 400 or 422) && (caps.ForceToolChoice || caps.IncludeReasoningEffort || caps.IncludeThinkingToggle))
         {
             _capabilities.AddOrUpdate(
                 key,
-                new EndpointCapabilities(ForceToolChoice: false, IncludeReasoningEffort: false, SupportsStreaming: true),
-                (_, existing) => existing with { ForceToolChoice = false, IncludeReasoningEffort = false });
+                new EndpointCapabilities(ForceToolChoice: false, IncludeReasoningEffort: false, SupportsStreaming: true, IncludeThinkingToggle: false),
+                (_, existing) => existing with { ForceToolChoice = false, IncludeReasoningEffort = false, IncludeThinkingToggle = false });
 
             var retry = await SendRequestAsync(
-                payload, endpointUri, forceToolChoice: false, includeReasoningEffort: false, isLocal, ct).ConfigureAwait(false);
+                payload, endpointUri, forceToolChoice: false, includeReasoningEffort: false, includeThinkingToggle: false, isLocal, ct).ConfigureAwait(false);
             if (retry.Status is < 200 or >= 300)
                 throw LLMClientException.HttpError(retry.Status, LlmNetworking.ScrubErrorBody(retry.Body, payload.ApiKey));
             finalBody = retry.Body;
@@ -196,7 +197,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         async Task<HttpResponseMessage> SendStreamAsync(EndpointCapabilities c)
         {
             string bodyJson = BuildRequestJson(
-                payload, c.ForceToolChoice, c.IncludeReasoningEffort, isLocal, stream: true);
+                payload, c.ForceToolChoice, c.IncludeReasoningEffort, isLocal, stream: true, includeThinkingToggle: c.IncludeThinkingToggle);
             using var request = CreateRequest(endpointUri, payload.ApiKey, bodyJson, acceptSse: true);
             return await _streamClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         }
@@ -207,14 +208,15 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         {
             int status = (int)resp.StatusCode;
 
-            if ((status is 400 or 422) && (activeCaps.ForceToolChoice || activeCaps.IncludeReasoningEffort))
+            if ((status is 400 or 422) && (activeCaps.ForceToolChoice || activeCaps.IncludeReasoningEffort || activeCaps.IncludeThinkingToggle))
             {
                 _ = await LlmNetworking.ReadLimitedErrorBodyAsync(resp.Content, 4096, ct).ConfigureAwait(false);
                 resp.Dispose();
                 var relaxed = new EndpointCapabilities(
                     ForceToolChoice: false,
                     IncludeReasoningEffort: false,
-                    SupportsStreaming: true);
+                    SupportsStreaming: true,
+                    IncludeThinkingToggle: false);
                 _capabilities[key] = relaxed;
                 activeCaps = relaxed;
                 resp = await SendStreamAsync(activeCaps).ConfigureAwait(false);
@@ -227,7 +229,8 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
                 _capabilities[key] = new EndpointCapabilities(
                     ForceToolChoice: false,
                     IncludeReasoningEffort: false,
-                    SupportsStreaming: false);
+                    SupportsStreaming: false,
+                    IncludeThinkingToggle: false);
                 return await ExecutePlanAsync(payload, ct).ConfigureAwait(false);
             }
 
@@ -374,7 +377,8 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         bool forceToolChoice = true,
         bool includeReasoningEffort = true,
         bool isLocal = false,
-        bool stream = false)
+        bool stream = false,
+        bool includeThinkingToggle = true)
     {
         var apiMessages = new JsonArray
         {
@@ -458,6 +462,12 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         if (includeReasoningEffort && payload.ReasoningEffort.CustomOpenAIValue(isLocal) is { } effort)
             root["reasoning_effort"] = effort;
 
+        if (includeThinkingToggle && payload.ReasoningEffort == ReasoningEffortLevel.Lowest &&
+            CoreEnumExtensions.SupportsThinkingToggle(payload.ModelId))
+        {
+            root["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = false };
+        }
+
         if (stream)
             root["stream"] = true;
 
@@ -529,10 +539,11 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         Uri endpointUri,
         bool forceToolChoice,
         bool includeReasoningEffort,
+        bool includeThinkingToggle,
         bool isLocal,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, forceToolChoice, includeReasoningEffort, isLocal, stream: false);
+        string json = BuildRequestJson(payload, forceToolChoice, includeReasoningEffort, isLocal, stream: false, includeThinkingToggle: includeThinkingToggle);
         using var req = CreateRequest(endpointUri, payload.ApiKey, json, acceptSse: false);
         using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         int status = (int)resp.StatusCode;

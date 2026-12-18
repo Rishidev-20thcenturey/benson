@@ -468,6 +468,7 @@ public sealed class AppState : INotifyPropertyChanged
     public string AnthropicDeepModel { get => _settings.AnthropicDeepModel; set { if (_settings.AnthropicDeepModel != value) { _settings.AnthropicDeepModel = value; Persist(); OnPropertyChanged(); } } }
     public string CustomBaseUrl { get => _settings.CustomBaseUrl; set { if (_settings.CustomBaseUrl != value) { _settings.CustomBaseUrl = value; Persist(); OnPropertyChanged(); } } }
     public string CustomModelId { get => _settings.CustomModelId; set { if (_settings.CustomModelId != value) { _settings.CustomModelId = value; Persist(); OnPropertyChanged(); } } }
+    public CoordinateSpace CustomCoordinateSpace { get => _settings.CustomCoordinateSpace; set { if (_settings.CustomCoordinateSpace != value) { _settings.CustomCoordinateSpace = value; Persist(); OnPropertyChanged(); } } }
 
     public HashSet<string> ExcludedAppNameSet() => EnablePrivacyShield
         ? PrivacyAppPolicy.ParseExcludedAppNames(ExcludedPrivacyApps)

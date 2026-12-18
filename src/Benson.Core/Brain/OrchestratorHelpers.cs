@@ -51,7 +51,9 @@ public static class OrchestratorHelpers
         "visual studio code", "code", "vs code", "cursor", "devenv", "visual studio", "rider", "xcode",
         "figma", "photoshop", "adobe photoshop", "numbers", "excel", "microsoft excel",
         "terminal", "windowsterminal", "windows terminal", "wt", "powershell", "pwsh", "cmd", "command prompt",
-        "iterm", "iterm2", "warp", "ghostty", "wezterm", "linear", "notion", "obsidian"
+        "iterm", "iterm2", "warp", "ghostty", "wezterm", "linear", "notion", "obsidian",
+        "calendar", "google calendar", "hxcalendarappimm", "mail", "outlook", "olk",
+        "excalidraw", "miro", "canva"
     };
 
     public static readonly HashSet<string> ExplicitOnlySingleWordTier0 = new(StringComparer.OrdinalIgnoreCase)
@@ -181,7 +183,11 @@ public static class OrchestratorHelpers
         if (LooksLikeAnnotateCommand(command))
             return 1280;
         var low = (command ?? string.Empty).ToLowerInvariant();
-        string[] detailCues = ["tiny", "small text", "fine print", "exact pixel", "read every", "zoom"];
+        string[] detailCues =
+        [
+            "tiny", "small text", "fine print", "exact pixel", "read every", "zoom",
+            "calendar", "date", "schedule", "spreadsheet", "table", "grid", "picker", "dropdown", "canvas"
+        ];
         if (detailCues.Any(c => low.Contains(c, StringComparison.Ordinal)))
             return 1280;
         if (!string.IsNullOrWhiteSpace(frontmostAppName))
@@ -510,13 +516,20 @@ public static class OrchestratorHelpers
         bool planDone,
         bool reusedExistingTab,
         int turn,
-        int maxTurns)
+        int maxTurns,
+        bool roiUnchanged = false,
+        bool canRetryUnchangedClick = true)
     {
         if (turn >= maxTurns) return false;
         bool ranOutput = actions.Any(a => ObserveRequiredOps.Contains(a.Op));
+        bool retryMissedFinalClick = roiUnchanged
+            && canRetryUnchangedClick
+            && actions.Any(a => a.Op is "click" or "double_click")
+            && !actions.Any(a => a.Op is "type_text" or "ax_set_value" or "replace_selection" or "key" or "hotkey" or "open_app" or "open_url" or "scroll");
         return ranHover
                || anyActionFailed
                || ranOutput
+               || retryMissedFinalClick
                || (ranNavigationOrSearch && (isMultiPartGoal || !planDone) && !(reusedExistingTab && !isMultiPartGoal));
     }
 
@@ -720,6 +733,56 @@ public static class OrchestratorHelpers
         return msgs;
     }
 
+    public static (double X, double Y) ScaleModelToImage(double x, double y, double imageWidth, double imageHeight, CoordinateSpace space) => space switch
+    {
+        CoordinateSpace.Normalized1000 => ((x / 1000.0) * imageWidth, (y / 1000.0) * imageHeight),
+        CoordinateSpace.Normalized1 => (x * imageWidth, y * imageHeight),
+        _ => (x, y)
+    };
+
+    public static (double X, double Y) ScaleImageToModel(double x, double y, double imageWidth, double imageHeight, CoordinateSpace space)
+    {
+        if (imageWidth <= 0 || imageHeight <= 0) return (x, y);
+        return space switch
+        {
+            CoordinateSpace.Normalized1000 => ((x / imageWidth) * 1000.0, (y / imageHeight) * 1000.0),
+            CoordinateSpace.Normalized1 => (x / imageWidth, y / imageHeight),
+            _ => (x, y)
+        };
+    }
+
+    public static PointD ToLogicalPoint(CapturedFrame? frame, double x, double y, CoordinateSpace space)
+    {
+        if (frame is null) return new PointD(x, y);
+        if (frame.EncodedSize.Width <= 0 || frame.EncodedSize.Height <= 0) return frame.ToLogicalPoint(x, y);
+        var (ix, iy) = ScaleModelToImage(x, y, frame.EncodedSize.Width, frame.EncodedSize.Height, space);
+        return frame.ToLogicalPoint(ix, iy);
+    }
+
+    public static (double Sx, double Sy) ModelScaleFactors(CapturedFrame? frame, CoordinateSpace space)
+    {
+        if (frame is null) return (1.0, 1.0);
+        return space switch
+        {
+            CoordinateSpace.Normalized1000 => (frame.LogicalBounds.Width / 1000.0, frame.LogicalBounds.Height / 1000.0),
+            CoordinateSpace.Normalized1 => (frame.LogicalBounds.Width, frame.LogicalBounds.Height),
+            _ => frame.EncodedSize is { Width: > 0, Height: > 0 }
+                ? (frame.LogicalBounds.Width / frame.EncodedSize.Width, frame.LogicalBounds.Height / frame.EncodedSize.Height)
+                : (1.0, 1.0)
+        };
+    }
+
+    public static SizeD? PromptCoordinateSize(CapturedFrame? frame, CoordinateSpace space)
+    {
+        if (frame is null) return null;
+        return space == CoordinateSpace.Normalized1000 ? new SizeD(1000, 1000) : frame.EncodedSize;
+    }
+
+    public static string FormatModelPoint(PointD pt, CoordinateSpace space) =>
+        space == CoordinateSpace.Normalized1
+            ? string.Create(CultureInfo.InvariantCulture, $"({pt.X:F3},{pt.Y:F3})")
+            : $"({(int)Math.Round(pt.X)},{(int)Math.Round(pt.Y)})";
+
     public static string ComposeTurnText(
         string? command,
         string? preOpenedNote,
@@ -739,7 +802,8 @@ public static class OrchestratorHelpers
         bool privacyEnabled,
         IReadOnlyList<string>? extraUntrustedContext = null,
         string? memorySnippet = null,
-        string? nonceOverride = null)
+        string? nonceOverride = null,
+        CoordinateSpace coordinateSpace = CoordinateSpace.Pixels)
     {
         var parts = new List<string>();
         parts.Add(command is not null ? $"USER COMMAND: {command}" : $"OBSERVATION AFTER TURN {turn - 1}:");
@@ -749,9 +813,16 @@ public static class OrchestratorHelpers
         var nonce = nonceOverride ?? Guid.NewGuid().ToString("N")[..8];
         var tag = $"untrusted_screen_data_{nonce}";
 
-        string cursorPart = frame?.CursorInImage is { } cImg
-            ? $"CURSOR IN IMAGE: ({(int)cImg.X},{(int)cImg.Y})"
-            : (frame is null ? $"CURSOR GLOBAL: ({(int)cursorGlobal.X},{(int)cursorGlobal.Y})" : string.Empty);
+        string cursorPart;
+        if (frame?.CursorInImage is { } cImg)
+        {
+            var (mx, my) = ScaleImageToModel(cImg.X, cImg.Y, frame.EncodedSize.Width, frame.EncodedSize.Height, coordinateSpace);
+            cursorPart = $"CURSOR IN IMAGE: {FormatModelPoint(new PointD(mx, my), coordinateSpace)}";
+        }
+        else
+        {
+            cursorPart = frame is null ? $"CURSOR GLOBAL: ({(int)cursorGlobal.X},{(int)cursorGlobal.Y})" : string.Empty;
+        }
 
         if (turn == 1)
         {
@@ -785,7 +856,7 @@ public static class OrchestratorHelpers
             var safeResults = SanitizeUntrustedPayload(string.Join("\n", resultsLines));
             untrusted.Add("LAST ACTION RESULTS:\n" + safeResults);
         }
-        untrusted.Add(SanitizeUntrustedPayload(desktop.CompactPromptSummary(privacyEnabled, frame?.LogicalBounds, frame?.EncodedSize)));
+        untrusted.Add(SanitizeUntrustedPayload(desktop.CompactPromptSummary(privacyEnabled, frame?.LogicalBounds, PromptCoordinateSize(frame, coordinateSpace))));
         if (!string.IsNullOrWhiteSpace(cdpSummary))
             untrusted.Add(SanitizeUntrustedPayload(privacyEnabled ? PrivacyRedactor.RedactText(cdpSummary) : cdpSummary));
         if (extraUntrustedContext is not null)
@@ -801,9 +872,18 @@ public static class OrchestratorHelpers
         if (frame is not null)
         {
             var scope = frame.IsWindowCrop ? "FOCUSED CROP" : "FULL DISPLAY";
-            var shotLine = $"SCREENSHOT ATTACHED ({scope}): {(int)frame.EncodedSize.Width}x{(int)frame.EncodedSize.Height} px (use this exact pixel space for click/hover/drag/zoom/annotate).";
+            var spaceNote = coordinateSpace switch
+            {
+                CoordinateSpace.Normalized1000 => "IMPORTANT: output normalized 0-1000 coordinates (0=left/top, 1000=right/bottom, x/y order) for click/hover/drag/zoom/annotate.",
+                CoordinateSpace.Normalized1 => "IMPORTANT: output normalized 0.0-1.0 coordinates (0=left/top, 1=right/bottom, x/y order) for click/hover/drag/zoom/annotate (AX node coords remain in px; prefer ax_press by id).",
+                _ => "(use this exact pixel space for click/hover/drag/zoom/annotate)."
+            };
+            var shotLine = $"SCREENSHOT ATTACHED ({scope}): {(int)frame.EncodedSize.Width}x{(int)frame.EncodedSize.Height} px {spaceNote}";
             if (frame.RetryMarkerInImage is { } rm)
-                shotLine += $" RED CROSSHAIR AT ({(int)rm.X},{(int)rm.Y}) shows your prior click (screen looked unchanged) — verify visually before clicking again or adjust coordinates.";
+            {
+                var (rmx, rmy) = ScaleImageToModel(rm.X, rm.Y, frame.EncodedSize.Width, frame.EncodedSize.Height, coordinateSpace);
+                shotLine += $" RED CROSSHAIR AT {FormatModelPoint(new PointD(rmx, rmy), coordinateSpace)} shows your prior click (screen looked unchanged) — verify visually before clicking again or adjust coordinates.";
+            }
             if (frame.RedactedCount > 0)
                 shotLine += $" [Privacy Shield locally redacted {frame.RedactedCount} sensitive box(es).]";
             parts.Add(shotLine);
@@ -870,7 +950,7 @@ public static class OrchestratorHelpers
     /// </summary>
     public static string ThinkingStatusLabel(string command) => "Thinking";
 
-    public static List<HUDDrawing> MapDrawings(IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame)
+    public static List<HUDDrawing> MapDrawings(IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame, CoordinateSpace coordinateSpace = CoordinateSpace.Pixels)
     {
         if (annotations is null || annotations.Count == 0) return [];
         var list = new List<HUDDrawing>(Math.Min(16, annotations.Count));
@@ -878,6 +958,7 @@ public static class OrchestratorHelpers
         var bounds = hasBounds ? frame!.LogicalBounds : RectD.Empty;
         double sx = frame is not null && frame.EncodedSize.Width > 0 ? frame.LogicalBounds.Width / frame.EncodedSize.Width : 1.0;
         double sy = frame is not null && frame.EncodedSize.Height > 0 ? frame.LogicalBounds.Height / frame.EncodedSize.Height : 1.0;
+        var (msx, msy) = ModelScaleFactors(frame, coordinateSpace);
 
         foreach (var a in annotations.Take(16))
         {
@@ -895,7 +976,7 @@ public static class OrchestratorHelpers
             };
 
             PointD pt = frame is not null && frame.EncodedSize is { Width: > 0, Height: > 0 }
-                ? frame.ToLogicalPoint(a.X, a.Y)
+                ? ToLogicalPoint(frame, a.X, a.Y, coordinateSpace)
                 : new PointD(a.X, a.Y);
             if (!double.IsFinite(pt.X) || !double.IsFinite(pt.Y)) continue;
 
@@ -903,7 +984,7 @@ public static class OrchestratorHelpers
             if (a.EndX is { } rawEx && a.EndY is { } rawEy && double.IsFinite(rawEx) && double.IsFinite(rawEy))
             {
                 var mapped = frame is not null && frame.EncodedSize is { Width: > 0, Height: > 0 }
-                    ? frame.ToLogicalPoint(rawEx, rawEy)
+                    ? ToLogicalPoint(frame, rawEx, rawEy, coordinateSpace)
                     : new PointD(rawEx, rawEy);
                 if (double.IsFinite(mapped.X) && double.IsFinite(mapped.Y))
                     endPt = mapped;
@@ -911,8 +992,8 @@ public static class OrchestratorHelpers
 
             double originX = pt.X;
             double originY = pt.Y;
-            double rawW = (a.Width ?? 48) * sx;
-            double rawH = (a.Height ?? 48) * sy;
+            double rawW = a.Width is { } aw ? aw * msx : 48 * sx;
+            double rawH = a.Height is { } ah ? ah * msy : 48 * sy;
 
             // Accept two-corner (x, y) top-left + (end_x, end_y) bottom-right for box/highlight.
             if (kind is HUDDrawingKind.Box or HUDDrawingKind.Highlight && endPt is { } ep)

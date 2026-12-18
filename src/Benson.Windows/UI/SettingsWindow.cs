@@ -100,6 +100,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.TextBlock _providerCompatNote;
     private readonly WpfControls.TextBlock _keyStatusNote;
     private readonly Dictionary<ReasoningEffortLevel, WpfControls.Button> _effortButtons = [];
+    private readonly WpfControls.TextBlock _effortNoteText;
 
     // Listening & Privacy card
     private readonly WpfControls.TextBox _wakeWordBox;
@@ -147,6 +148,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.Button _presetOllamaBtn;
     private readonly WpfControls.Button _presetLmStudioBtn;
     private readonly WpfControls.Button _presetOpenRouterBtn;
+    private readonly WpfControls.Button _presetVllmBtn;
+    private readonly Dictionary<CoordinateSpace, WpfControls.Button> _customCoordButtons = [];
+    private readonly WpfControls.TextBlock _customCoordNoteText;
     private readonly WpfControls.Button _detectOllamaBtn;
     private readonly WpfControls.WrapPanel _ollamaModelsWrap;
     private readonly WpfControls.TextBlock _ollamaStatusText;
@@ -284,7 +288,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         contentStack.Children.Add(sessionBar);
 
         // 3. API Keys card
-        var apiCard = BuildApiCard(out _modelBadge, out _modelBadgeText, out _anthropicKeyRow, out _openAIKeyRow, out _customKeyCardPanel, out _customKeyCardRow, out _providerCompatNote, out _keyStatusNote);
+        var apiCard = BuildApiCard(out _modelBadge, out _modelBadgeText, out _anthropicKeyRow, out _openAIKeyRow, out _customKeyCardPanel, out _customKeyCardRow, out _providerCompatNote, out _keyStatusNote, out _effortNoteText);
         apiCard.Margin = new Wpf.Thickness(0, 0, 0, 10);
         contentStack.Children.Add(apiCard);
 
@@ -310,9 +314,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         // 6. Collapsible Advanced & Activity Log Expander
         var advanced = BuildAdvancedExpander(
             out _useCustomEndpointToggle, out _customEndpointPanel,
-            out _presetVercelBtn, out _presetOllamaBtn, out _presetLmStudioBtn, out _presetOpenRouterBtn,
+            out _presetVercelBtn, out _presetOllamaBtn, out _presetLmStudioBtn, out _presetOpenRouterBtn, out _presetVllmBtn,
             out _detectOllamaBtn, out _ollamaModelsWrap, out _ollamaStatusText,
-            out _customBaseUrlBox, out _customModelIdBox, out _customKeyAdvRow,
+            out _customBaseUrlBox, out _customModelIdBox, out _customCoordNoteText, out _customKeyAdvRow,
             out _geminiKeyRow, out _geminiNoteText, out _jevKeyRow, out _jevNoteText,
             out _autoEffortToggle, out _openAIFastModeRow, out _openAIFastModeToggle, out _chimesToggle, out _bargeInRow, out _bargeInToggle,
             out _sileroToggle, out _sileroSubtitleText, out _downloadSileroBtn,
@@ -591,7 +595,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                     || customModel.Contains("gemini", StringComparison.OrdinalIgnoreCase);
                 if (isGemini)
                 {
-                    _providerCompatNote.Text = "Gemini isn't supported as the main brain yet (it uses 0-1000 coords instead of exact pixels). Use Claude Haiku 5.5.";
+                    _providerCompatNote.Text = "Experimental \u00B7 Uses 0-1000 coordinates automatically on Auto (tuned best for Claude Haiku 5.5).";
                     _providerCompatNote.Visibility = Wpf.Visibility.Visible;
                 }
                 else if (!customModel.Contains("haiku-5-5", StringComparison.OrdinalIgnoreCase))
@@ -615,6 +619,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
             foreach (var (level, btn) in _effortButtons)
                 ApplySegmentStyle(btn, level == _appState.ReasoningEffort);
+            _effortNoteText.Text = provider switch
+            {
+                LLMProviderChoice.OpenAI => "On GPT-6 Luna, Lowest skips thinking (fastest), Low adds a little, and Max equals High.",
+                LLMProviderChoice.Custom => "Lowest omits the reasoning setting. Low to High send it; Max sends High.",
+                _ => "On Anthropic, Lowest and Low are the same (both use low). Medium is the first step up."
+            };
 
             // Listening & Privacy
             if (!_wakeWordBox.IsKeyboardFocusWithin && _wakeWordBox.Text != _appState.WakeWord)
@@ -741,10 +751,23 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             ApplyPresetStyle(_presetOllamaBtn, curUrl == OllamaBaseUrl);
             ApplyPresetStyle(_presetLmStudioBtn, curUrl == "http://localhost:1234/v1");
             ApplyPresetStyle(_presetOpenRouterBtn, curUrl == "https://openrouter.ai/api/v1");
+            ApplyPresetStyle(_presetVllmBtn, curUrl == "http://localhost:8000/v1");
             if (!_customBaseUrlBox.IsKeyboardFocusWithin && _customBaseUrlBox.Text != _appState.CustomBaseUrl)
                 _customBaseUrlBox.Text = _appState.CustomBaseUrl;
             if (!_customModelIdBox.IsKeyboardFocusWithin && _customModelIdBox.Text != _appState.CustomModelId)
                 _customModelIdBox.Text = _appState.CustomModelId;
+            foreach (var (cs, btn) in _customCoordButtons)
+                ApplySegmentStyle(btn, cs == _appState.CustomCoordinateSpace);
+            if (_appState.CustomCoordinateSpace == CoordinateSpace.Auto)
+            {
+                var resolvedSpace = _appState.CustomCoordinateSpace.Resolve(_appState.CustomModelId, _appState.CustomBaseUrl);
+                _customCoordNoteText.Text = $"Auto currently using: {resolvedSpace.ShortLabel()}";
+                _customCoordNoteText.Visibility = Wpf.Visibility.Visible;
+            }
+            else
+            {
+                _customCoordNoteText.Visibility = Wpf.Visibility.Collapsed;
+            }
 
             _geminiNoteText.Text = _appState.HasGeminiDecisionKey
                 ? "Active \u00B7 ~140ms chatter filter, AX picker & injection shield" + (_appState.GeminiDecisionCallsCount > 0 ? $" ({_appState.GeminiDecisionCallsCount} calls)" : "")
@@ -1033,7 +1056,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.StackPanel customPanel,
         out KeyRowControls customRow,
         out WpfControls.TextBlock providerCompatNote,
-        out WpfControls.TextBlock keyNote)
+        out WpfControls.TextBlock keyNote,
+        out WpfControls.TextBlock effortNote)
     {
         var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
 
@@ -1174,8 +1198,17 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         }
         WpfControls.Grid.SetColumn(effWrap, 1);
         effortRow.Children.Add(effWrap);
-        effortRow.ToolTip = "Reasoning effort (Lowest is fastest & cheapest; also controllable by voice)";
+        effortRow.ToolTip = "How hard the model thinks before acting (also controllable by voice)";
         stack.Children.Add(effortRow);
+
+        effortNote = new WpfControls.TextBlock
+        {
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(0, 4, 0, 0)
+        };
+        stack.Children.Add(effortNote);
 
         return WpfHelpers.MakeSectionCard("Model & API Key (Credential Manager)", stack);
     }
@@ -1564,11 +1597,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.Button presetOllama,
         out WpfControls.Button presetLmStudio,
         out WpfControls.Button presetOpenRouter,
+        out WpfControls.Button presetVllm,
         out WpfControls.Button detectOllamaBtn,
         out WpfControls.WrapPanel ollamaWrap,
         out WpfControls.TextBlock ollamaStatus,
         out WpfControls.TextBox baseUrlBox,
         out WpfControls.TextBox modelIdBox,
+        out WpfControls.TextBlock customCoordNote,
         out KeyRowControls customKeyAdvRow,
         out KeyRowControls geminiRow,
         out WpfControls.TextBlock geminiNote,
@@ -1623,15 +1658,18 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         customPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 7, 0, 0) };
         var presetsWrap = new WpfControls.WrapPanel { Orientation = WpfControls.Orientation.Horizontal, Margin = new Wpf.Thickness(0, 0, 0, 6) };
         presetVercel = MakePresetChip("Vercel DeepSeek 1k/s", VercelBaseUrl, VercelModelId);
-        presetOllama = MakePresetChip("Ollama", OllamaBaseUrl, "qwen2.5vl:7b");
+        presetOllama = MakePresetChip("Ollama", OllamaBaseUrl, "qwen3.5:9b");
         presetLmStudio = MakePresetChip("LM Studio", "http://localhost:1234/v1", "local-model");
         presetOpenRouter = MakePresetChip("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-haiku-5-5");
+        presetVllm = MakePresetChip("vLLM", "http://localhost:8000/v1", "Qwen/Qwen3.8-27B");
+        presetVllm.ToolTip = "Local or SSH-tunneled vLLM / SGLang server (e.g. Qwen/Qwen3.8-27B or Hcompany/Holo3.1-35B-A3B)";
         detectOllamaBtn = WpfHelpers.MakeModernButton("Detect Ollama", DetectOllamaModels, cornerRadius: 6, padding: new Wpf.Thickness(8, 2.5, 8, 2.5), fontSize: 10.5);
         detectOllamaBtn.Margin = new Wpf.Thickness(0, 0, 4, 4);
         presetsWrap.Children.Add(presetVercel);
         presetsWrap.Children.Add(presetOllama);
         presetsWrap.Children.Add(presetLmStudio);
         presetsWrap.Children.Add(presetOpenRouter);
+        presetsWrap.Children.Add(presetVllm);
         presetsWrap.Children.Add(detectOllamaBtn);
         customPanel.Children.Add(presetsWrap);
 
@@ -1641,13 +1679,48 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         customPanel.Children.Add(ollamaStatus);
 
         var (urlRow, urlTb) = MakeLabeledTextField("Base URL", OllamaBaseUrl, _appState.CustomBaseUrl, v => { if (!_isSyncing) _appState.CustomBaseUrl = v; });
-        var (modRow, modTb) = MakeLabeledTextField("Model ID", "qwen2.5vl:7b", _appState.CustomModelId, v => { if (!_isSyncing) _appState.CustomModelId = v; });
+        var (modRow, modTb) = MakeLabeledTextField("Model ID", "qwen3.5:9b", _appState.CustomModelId, v => { if (!_isSyncing) _appState.CustomModelId = v; });
         baseUrlBox = urlTb;
         modelIdBox = modTb;
         urlRow.Margin = new Wpf.Thickness(0, 0, 0, 5);
         modRow.Margin = new Wpf.Thickness(0, 0, 0, 5);
         customPanel.Children.Add(urlRow);
         customPanel.Children.Add(modRow);
+
+        var coordRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 3) };
+        coordRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(78) });
+        coordRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        coordRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Coords",
+            FontSize = 11.5,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        var coordWrap = MakeSegmentedContainer();
+        var coordGrid = (WpfControls.Grid)coordWrap.Child;
+        var coordSpaces = Enum.GetValues<CoordinateSpace>();
+        for (int i = 0; i < coordSpaces.Length; i++)
+        {
+            coordGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+            var cs = coordSpaces[i];
+            var btn = MakeSegmentButton(cs.ShortLabel(), () => _appState.CustomCoordinateSpace = cs, fontSize: 10.5);
+            WpfControls.Grid.SetColumn(btn, i);
+            coordGrid.Children.Add(btn);
+            _customCoordButtons[cs] = btn;
+        }
+        WpfControls.Grid.SetColumn(coordWrap, 1);
+        coordRow.Children.Add(coordWrap);
+        coordRow.ToolTip = "Click coordinate scale for custom models. Auto picks 0-1000 for Gemini, Qwen3+, Holo, and GUI-Owl; 0-1 for Moondream; exact pixels otherwise.";
+        customPanel.Children.Add(coordRow);
+
+        customCoordNote = new WpfControls.TextBlock
+        {
+            FontSize = 10,
+            Foreground = WpfHelpers.TextMutedBrush,
+            Margin = new Wpf.Thickness(78, 0, 0, 5),
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        customPanel.Children.Add(customCoordNote);
 
         customKeyAdvRow = BuildKeyRow("API Key", SecretAccount.Custom, "Custom");
         customPanel.Children.Add(customKeyAdvRow.Row);

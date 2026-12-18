@@ -43,6 +43,7 @@ public sealed class AppSettings
     public string AnthropicDeepModel { get; set; } = "claude-haiku-5-5";
     public string CustomBaseUrl { get; set; } = "https://openrouter.ai/api/v1";
     public string CustomModelId { get; set; } = "anthropic/claude-haiku-5-5";
+    public CoordinateSpace CustomCoordinateSpace { get; set; } = CoordinateSpace.Auto;
 
     public List<DailyUsageBucket> MonthlyUsageBuckets { get; set; } = [];
 }
@@ -196,6 +197,7 @@ public static class SettingsStore
     {
         if (s.ProviderChoice == LLMProviderChoice.Auto) s.ProviderChoice = LLMProviderChoice.Anthropic;
         if (!Enum.IsDefined(s.SttMode)) s.SttMode = STTProviderMode.Earlybird;
+        if (!Enum.IsDefined(s.CustomCoordinateSpace)) s.CustomCoordinateSpace = CoordinateSpace.Auto;
         if (s.ParakeetModelChoice is { } pk && !Enum.IsDefined(pk)) s.ParakeetModelChoice = null;
         s.ScreenshotHistoryTurns = Math.Clamp(s.ScreenshotHistoryTurns, 1, 10);
         if (s.CdpPort is < 1024 or > 65535) s.CdpPort = 9222;

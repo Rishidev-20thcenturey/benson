@@ -514,6 +514,43 @@ public sealed class SttAccuracyTests
         Assert.That(ring.LastCommittedCursor, Is.EqualTo(0));
     }
 
+    [Test]
+    public void V055_CoordinateSpaceAndMissedFinalClickGuard()
+    {
+        Assert.That(CoordinateSpace.Auto.Resolve("Qwen/Qwen3.8-27B"), Is.EqualTo(CoordinateSpace.Normalized1000));
+        Assert.That(CoordinateSpace.Auto.Resolve("qwen3.5:9b"), Is.EqualTo(CoordinateSpace.Normalized1000));
+        Assert.That(CoordinateSpace.Auto.Resolve("Hcompany/Holo3.1-35B-A3B"), Is.EqualTo(CoordinateSpace.Normalized1000));
+        Assert.That(CoordinateSpace.Auto.Resolve("GUI-Owl-1.5-4B"), Is.EqualTo(CoordinateSpace.Normalized1000));
+        Assert.That(CoordinateSpace.Auto.Resolve("google/gemini-2.5-flash"), Is.EqualTo(CoordinateSpace.Normalized1000));
+        Assert.That(CoordinateSpace.Auto.Resolve("moondream3"), Is.EqualTo(CoordinateSpace.Normalized1));
+        Assert.That(CoordinateSpace.Auto.Resolve("qwen2.5vl:7b"), Is.EqualTo(CoordinateSpace.Pixels));
+        Assert.That(CoordinateSpace.Auto.Resolve("anthropic/claude-haiku-5-5"), Is.EqualTo(CoordinateSpace.Pixels));
+        Assert.That(CoordinateSpace.Pixels.Resolve("Qwen/Qwen3.8-27B"), Is.EqualTo(CoordinateSpace.Pixels));
+
+        var (ix, iy) = OrchestratorHelpers.ScaleModelToImage(500, 250, 1200, 800, CoordinateSpace.Normalized1000);
+        Assert.That(ix, Is.EqualTo(600).Within(0.5));
+        Assert.That(iy, Is.EqualTo(200).Within(0.5));
+        var (ix1, iy1) = OrchestratorHelpers.ScaleModelToImage(0.5, 0.25, 1200, 800, CoordinateSpace.Normalized1);
+        Assert.That(ix1, Is.EqualTo(600).Within(0.5));
+        Assert.That(iy1, Is.EqualTo(200).Within(0.5));
+        var (mx, my) = OrchestratorHelpers.ScaleImageToModel(600, 200, 1200, 800, CoordinateSpace.Normalized1000);
+        Assert.That(mx, Is.EqualTo(500).Within(0.5));
+        Assert.That(my, Is.EqualTo(250).Within(0.5));
+
+        var qwenPayload = new LLMRequestPayload("sys", [new(ConversationRole.User, "hi")], "Qwen/Qwen3.8-27B", "", ModelTier.Vision, ReasoningEffortLevel.Lowest, "http://localhost:8000/v1", true);
+        var json = CustomOpenAIClient.BuildRequestJson(qwenPayload, isLocal: true);
+        Assert.That(json, Does.Contain("\"enable_thinking\":false"));
+
+        var click = new[] { new ActionStep { Op = "click", X = 100, Y = 200 } };
+        Assert.That(OrchestratorHelpers.ShouldForceObserveNext(click, false, false, false, false, true, false, 1, 10, roiUnchanged: true, canRetryUnchangedClick: true), Is.True);
+        Assert.That(OrchestratorHelpers.ShouldForceObserveNext(click, false, false, false, false, true, false, 1, 10, roiUnchanged: true, canRetryUnchangedClick: false), Is.False);
+        var clickType = new[] { new ActionStep { Op = "click", X = 100, Y = 200 }, new ActionStep { Op = "type_text", Text = "hi" } };
+        Assert.That(OrchestratorHelpers.ShouldForceObserveNext(clickType, false, false, false, false, true, false, 1, 10, roiUnchanged: true, canRetryUnchangedClick: true), Is.False);
+
+        Assert.That(OrchestratorHelpers.RecommendedScreenshotMaxWidth("pick a date on the calendar", "Brave", false, false, false), Is.EqualTo(1280));
+        Assert.That(OrchestratorHelpers.RecommendedScreenshotMaxWidth("scroll down", "Calendar", false, false, false), Is.EqualTo(1280));
+    }
+
     private sealed class CaptureHttpHandler(string responseJson) : HttpMessageHandler
     {
         public Uri? LastUri { get; private set; }

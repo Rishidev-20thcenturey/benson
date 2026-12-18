@@ -7,6 +7,7 @@ using Benson.Core.Models;
 using Benson.Core.Networking;
 using Benson.Core.Security;
 using Benson.Core.State;
+using Benson.Core.Vision;
 
 namespace Benson.Core.Brain;
 
@@ -120,7 +121,7 @@ public sealed class JarvisOrchestrator : IDisposable
         }
     }
 
-    private sealed record ActiveDraft(string NormCmd, bool FromOpenSession, CancellationTokenSource Cts, SpeculativeStreamBridge Bridge, Task<LLMResponseResult?> Task, AccessibilitySnapshot Desktop, CapturedFrame? Frame, string? ImageBase64, string TurnText, string RouteLabel);
+    private sealed record ActiveDraft(string NormCmd, bool FromOpenSession, CancellationTokenSource Cts, SpeculativeStreamBridge Bridge, Task<LLMResponseResult?> Task, AccessibilitySnapshot Desktop, CapturedFrame? Frame, string? ImageBase64, string TurnText, string RouteLabel, CoordinateSpace CoordSpace);
     private ActiveDraft? _speculativeDraft;
 
     public bool HasRunningTask
@@ -346,7 +347,8 @@ public sealed class JarvisOrchestrator : IDisposable
                 var turnText = OrchestratorHelpers.ComposeTurnText(
                     trimmed, null, 1, _tools.DefaultBrowserName(), desktop, new SizeD(1920, 1080),
                     null, frame, cursor, [], [], 0, null, _state.EnableShellAndScripts,
-                    _state.BackgroundModeEnabled, _state.EnablePrivacyShield, null, _memory.LoadPromptSnippet());
+                    _state.BackgroundModeEnabled, _state.EnablePrivacyShield, null, _memory.LoadPromptSnippet(),
+                    coordinateSpace: route.Value.CoordSpace);
                 List<ConversationMessage> msgs;
                 lock (_lock) msgs = [.. _sessionMessages.Select(m => m.Clone()), new ConversationMessage(ConversationRole.User, turnText, imageBase64: b64, imageWidth: (int?)frame?.EncodedSize.Width, imageHeight: (int?)frame?.EncodedSize.Height)];
                 var payload = new LLMRequestPayload(JarvisPrompts.SystemPrompt, msgs, route.Value.ModelId, route.Value.ApiKey, frame is not null ? ModelTier.Vision : ModelTier.Fast, _state.ReasoningEffort, route.Value.CustomBaseUrl, route.Value.IsLocal);
@@ -361,7 +363,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     finally { try { cts.Dispose(); } catch { } }
                 }, CancellationToken.None);
                 handedToLlmTask = true;
-                var draft = new ActiveDraft(norm, fromOpenSession, cts, bridge, llmTask, desktop, frame, b64, turnText, route.Value.Label);
+                var draft = new ActiveDraft(norm, fromOpenSession, cts, bridge, llmTask, desktop, frame, b64, turnText, route.Value.Label, route.Value.CoordSpace);
                 bool stored = false;
                 bool ownsCts = false;
                 lock (_lock)
@@ -986,6 +988,8 @@ public sealed class JarvisOrchestrator : IDisposable
         RectD prevFrameBounds = RectD.Empty;
         PointD? lastClickLogical = null;
         PointD? lastActionLogical = null;
+        bool lastClickRoiUnchanged = false;
+        int roiUnchangedDoneRetries = 0;
         RectD? requestedZoomRect = null;
         List<string> previousResults = [];
         List<string> recentSignatures = [];
@@ -1040,10 +1044,11 @@ public sealed class JarvisOrchestrator : IDisposable
             bool streamRanNav = false;
             bool streamRanOpenUrl = false;
             bool streamReusedTab = false;
+            bool streamRoiUnchanged = false;
             bool didStreamSay = false;
             ulong preActionHash = 0;
 
-            if (turn == 1 && matchingDraft is not null && liveSteering.Count == 0)
+            if (turn == 1 && matchingDraft is not null && liveSteering.Count == 0 && matchingDraft.CoordSpace == route.Value.CoordSpace)
             {
                 desktop = matchingDraft.Desktop;
                 activeFrame = matchingDraft.Frame;
@@ -1077,7 +1082,12 @@ public sealed class JarvisOrchestrator : IDisposable
             }
             else
             {
-                matchingDraft = null;
+                if (matchingDraft is not null)
+                {
+                    matchingDraft.Bridge.Cancel();
+                    try { matchingDraft.Cts.Cancel(); } catch { }
+                    matchingDraft = null;
+                }
                 desktop = new AccessibilitySnapshot(0, "", "", "", null, [], []);
             }
 
@@ -1102,7 +1112,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 int shotMaxWidth = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
                     activeUserCommand,
                     front.AppName,
-                    isRetryOrRecovery: unchangedStreak > 0 || repetitionRecovery,
+                    isRetryOrRecovery: unchangedStreak > 0 || lastClickRoiUnchanged || repetitionRecovery,
                     hasRetinaCrop: hasRetinaCrop,
                     isWindowCrop: _state.PreferActiveWindowCrop && !hasRetinaCrop);
 
@@ -1111,7 +1121,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     : Task.FromResult<JevVoiceTriage?>(null);
                 Task<AccessibilitySnapshot> axTask = Task.Run(() => _ax.CaptureFrontmostSnapshot(axCap, 9, excluded), ct);
                 Task<string?> cdpTask = FetchCdpIfEnabledAsync(front.AppName, front.ProcessName, ct);
-                PointD? retryMarker = unchangedStreak >= 2 ? lastClickLogical : null;
+                PointD? retryMarker = (unchangedStreak >= 2 || lastClickRoiUnchanged) ? lastClickLogical : null;
                 Task<CapturedFrame?> frameTask = useVision
                     ? CaptureFrameSafeAsync(front.Pid, cursor, excluded, null, requestedZoomRect, retryMarker, shotMaxWidth, ct)
                     : Task.FromResult<CapturedFrame?>(null);
@@ -1141,7 +1151,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         await _vision.WaitForScrollSettleAsync(380, ct).ConfigureAwait(false);
                     }
                     int fallbackMaxW = OrchestratorHelpers.RecommendedScreenshotMaxWidth(
-                        activeUserCommand, front.AppName, unchangedStreak > 0 || repetitionRecovery, false, _state.PreferActiveWindowCrop);
+                        activeUserCommand, front.AppName, unchangedStreak > 0 || lastClickRoiUnchanged || repetitionRecovery, false, _state.PreferActiveWindowCrop);
                     activeFrame = await CaptureFrameSafeAsync(front.Pid, cursor, excluded, desktop.SecureFieldRects, null, retryMarker, fallbackMaxW, ct).ConfigureAwait(false);
                 }
                 else if (activeFrame is not null && desktop.SecureFieldRects.Count > 0 && _state.EnablePrivacyShield)
@@ -1212,7 +1222,8 @@ public sealed class JarvisOrchestrator : IDisposable
                     _state.BackgroundModeEnabled,
                     _state.EnablePrivacyShield,
                     extraCtx,
-                    turn == 1 ? _memory.LoadPromptSnippet() : null);
+                    turn == 1 ? _memory.LoadPromptSnippet() : null,
+                    coordinateSpace: route.Value.CoordSpace);
 
                 string? imageBase64 = activeFrame is not null ? Convert.ToBase64String(activeFrame.JpegData) : null;
                 List<ConversationMessage> messagesSnapshot;
@@ -1279,7 +1290,7 @@ public sealed class JarvisOrchestrator : IDisposable
                                     streamHaltedForRisk = true;
                                     continue;
                                 }
-                                var (risk, _) = EvaluateStepRisk(step, capturedFrame);
+                                var (risk, _) = EvaluateStepRisk(step, capturedFrame, route.Value.CoordSpace);
                                 if (risk is not null)
                                 {
                                     streamHaltedForRisk = true;
@@ -1288,13 +1299,17 @@ public sealed class JarvisOrchestrator : IDisposable
                                 _state.Phase = JarvisPhase.Acting;
                                 _vision.SetActingHighFps(true);
                                 _state.LiveStatusText = OrchestratorHelpers.NarratingStatusLabel(step);
+                                ulong streamPreRoi = (step.Op is "click" or "double_click" && step.X is { } sx && step.Y is { } sy && double.IsFinite(sx) && double.IsFinite(sy))
+                                    ? _vision.CurrentRoiHash(OrchestratorHelpers.ToLogicalPoint(capturedFrame, sx, sy, route.Value.CoordSpace))
+                                    : 0;
                                 if (IsScreenMutatingOp(step.Op) || (step.Op == "ocr_click" && streamExecutedCount > 0))
                                     _vision.InvalidateBuffer();
-                                var res = await ExecuteSingleAsync(step, capturedFrame, capturedCmd, consumerToken).ConfigureAwait(false);
+                                var res = await ExecuteSingleAsync(step, capturedFrame, capturedCmd, consumerToken, coordSpace: route.Value.CoordSpace, preRoiHash: streamPreRoi).ConfigureAwait(false);
                                 lastStepAt = DateTimeOffset.UtcNow;
                                 streamExecutedCount++;
                                 streamResults.Add($"{step.Op}: {(res.Ok ? "OK" : "ERR")} {res.Output}");
                                 if (!res.Ok) streamAnyFailed = true;
+                                if (res.RoiUnchanged) streamRoiUnchanged = true;
                                 if (step.Op == "hover") streamRanHover = true;
                                 if (step.Op is "open_url" or "open_app") streamRanNav = true;
                                 if (step.Op == "open_url") streamRanOpenUrl = true;
@@ -1398,7 +1413,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 _state.SessionTurnCount = _sessionMessages.Count;
             }
 
-            var drawings = SnapDrawingsWithCachedOcr(OrchestratorHelpers.MapDrawings(plan.Annotate, activeFrame), activeFrame);
+            var drawings = SnapDrawingsWithCachedOcr(OrchestratorHelpers.MapDrawings(plan.Annotate, activeFrame, route.Value.CoordSpace), activeFrame);
             if (drawings.Count > 0)
             {
                 _state.ClearEphemeralDrawings();
@@ -1455,9 +1470,12 @@ public sealed class JarvisOrchestrator : IDisposable
             bool ranNav = streamRanNav;
             bool ranOpenUrl = streamRanOpenUrl;
             bool reusedTab = streamReusedTab;
+            bool roiUnchangedAny = streamRoiUnchanged;
 
-            foreach (var step in remaining)
+            for (int stepIdx = 0; stepIdx < remaining.Count; stepIdx++)
             {
+                var step = remaining[stepIdx];
+                bool nextIsTypeText = stepIdx < remaining.Count - 1 && remaining[stepIdx + 1].Op == "type_text";
                 ct.ThrowIfCancellationRequested();
                 if (HasPendingSteering()) { allResults.Add("Halted for live user steering."); break; }
                 if (_ax.IsSecureInputEnabled() && step.Op is "type_text" or "replace_selection" or "ax_set_value")
@@ -1467,7 +1485,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     continue;
                 }
                 string? confirmedRiskKey = null;
-                var (risk, targetRect) = EvaluateStepRisk(step, activeFrame);
+                var (risk, targetRect) = EvaluateStepRisk(step, activeFrame, route.Value.CoordSpace);
                 if (risk is not null)
                 {
                     if (_state.IsReplyStreaming) _state.HideReply();
@@ -1498,9 +1516,12 @@ public sealed class JarvisOrchestrator : IDisposable
                 _state.Phase = JarvisPhase.Acting;
                 _vision.SetActingHighFps(true);
                 _state.LiveStatusText = OrchestratorHelpers.NarratingStatusLabel(step);
+                ulong stepPreRoi = (!nextIsTypeText && step.Op is "click" or "double_click" && step.X is { } rx && step.Y is { } ry && double.IsFinite(rx) && double.IsFinite(ry))
+                    ? _vision.CurrentRoiHash(OrchestratorHelpers.ToLogicalPoint(activeFrame, rx, ry, route.Value.CoordSpace))
+                    : 0;
                 if (IsScreenMutatingOp(step.Op) || (step.Op == "ocr_click" && (streamExecutedCount > 0 || allResults.Count > 0)))
                     _vision.InvalidateBuffer();
-                var res = await ExecuteSingleAsync(step, activeFrame, activeUserCommand, ct, confirmedRiskKey).ConfigureAwait(false);
+                var res = await ExecuteSingleAsync(step, activeFrame, activeUserCommand, ct, confirmedRiskKey, route.Value.CoordSpace, preRoiHash: stepPreRoi).ConfigureAwait(false);
                 if (res.AbortedPipeline)
                 {
                     if (_state.IsReplyStreaming) _state.HideReply();
@@ -1512,12 +1533,30 @@ public sealed class JarvisOrchestrator : IDisposable
                 }
                 allResults.Add($"{step.Op}: {(res.Ok ? "OK" : "ERR")} {res.Output}");
                 if (!res.Ok) anyFailed = true;
+                if (res.RoiUnchanged) roiUnchangedAny = true;
                 if (step.Op == "hover") ranHover = true;
                 if (step.Op is "open_url" or "open_app") ranNav = true;
                 if (step.Op == "open_url") ranOpenUrl = true;
                 if (res.ReusedTab) reusedTab = true;
                 if (res.LastClickLogical is { } lc) { lastClickLogical = lc; lastActionLogical = lc; }
                 if (res.ZoomRect is { } zr) requestedZoomRect = zr;
+            }
+
+            if (roiUnchangedAny)
+            {
+                allResults.Add("NOTE: Pixels immediately around the click did not change — the click may have missed or hit a disabled control; verify with the red crosshair or try zoom(x,y).");
+                lastClickRoiUnchanged = true;
+            }
+            else if (plan.Actions.Count > 0)
+            {
+                lastClickRoiUnchanged = false;
+            }
+            bool hasNonClickMutating = plan.Actions.Any(a => a.Op is "type_text" or "ax_set_value" or "replace_selection" or "key" or "hotkey" or "open_app" or "open_url" or "scroll");
+            if (hasNonClickMutating)
+            {
+                lastClickLogical = null;
+                lastClickRoiUnchanged = false;
+                roiUnchangedDoneRetries = 0;
             }
 
             if (plan.Actions.All(a => a.Op == "wait_ms")) emptyObserveStreak++;
@@ -1528,7 +1567,15 @@ public sealed class JarvisOrchestrator : IDisposable
 
             bool hasSteeringNow = HasPendingSteering();
             bool mustObserve = hasSteeringNow || OrchestratorHelpers.ShouldForceObserveNext(
-                plan.Actions, ranHover, ranNav, anyFailed, isMultiPart, plan.Done, reusedTab, turn, MaxTurns);
+                plan.Actions, ranHover, ranNav, anyFailed, isMultiPart, plan.Done, reusedTab, turn, MaxTurns,
+                roiUnchanged: roiUnchangedAny, canRetryUnchangedClick: roiUnchangedDoneRetries < 1);
+            bool forcedByUnchangedClickOnly = plan.Done && roiUnchangedAny && !hasSteeringNow && !ranHover && !anyFailed
+                && !plan.Actions.Any(a => OrchestratorHelpers.ObserveRequiredOps.Contains(a.Op))
+                && !(ranNav && (isMultiPart || !plan.Done) && !(reusedTab && !isMultiPart));
+            if (mustObserve && forcedByUnchangedClickOnly)
+                roiUnchangedDoneRetries++;
+            else if (!roiUnchangedAny)
+                roiUnchangedDoneRetries = 0;
 
             if (!mustObserve && plan.Done)
             {
@@ -1606,9 +1653,9 @@ public sealed class JarvisOrchestrator : IDisposable
         return OrchestratorHelpers.ResolveReplyAvoidRect(focused, lastAction, screenSize.Width, screenSize.Height);
     }
 
-    private sealed record SingleExecResult(bool Ok, string Output, bool ReusedTab = false, PointD? LastClickLogical = null, RectD? ZoomRect = null, bool AbortedPipeline = false);
+    private sealed record SingleExecResult(bool Ok, string Output, bool ReusedTab = false, PointD? LastClickLogical = null, RectD? ZoomRect = null, bool AbortedPipeline = false, bool RoiUnchanged = false, bool WaitedForRoi = false);
 
-    private (SafetyRisk? Risk, RectD? TargetRect) EvaluateStepRisk(ActionStep step, CapturedFrame? frame)
+    private (SafetyRisk? Risk, RectD? TargetRect) EvaluateStepRisk(ActionStep step, CapturedFrame? frame, CoordinateSpace coordSpace = CoordinateSpace.Pixels)
     {
         if (step.Op is "click" or "double_click" or "right_click" or "hover")
         {
@@ -1651,7 +1698,7 @@ public sealed class JarvisOrchestrator : IDisposable
         }
         else if (step.X is { } x && step.Y is { } y)
         {
-            var pt = frame is not null ? frame.ToLogicalPoint(x, y) : new PointD(x, y);
+            var pt = OrchestratorHelpers.ToLogicalPoint(frame, x, y, coordSpace);
             if (!double.IsFinite(pt.X) || !double.IsFinite(pt.Y))
                 return (new SafetyRisk("Blocked non-finite pointer coordinates", "Blocked invalid coordinates", step.Op, HardBlocked: true), null);
             targetRect = new RectD(pt.X - 24, pt.Y - 16, 48, 32);
@@ -1668,7 +1715,7 @@ public sealed class JarvisOrchestrator : IDisposable
 
         if (step.Op == "drag" && step.EndX is { } endX && step.EndY is { } endY)
         {
-            var endPt = frame is not null ? frame.ToLogicalPoint(endX, endY) : new PointD(endX, endY);
+            var endPt = OrchestratorHelpers.ToLogicalPoint(frame, endX, endY, coordSpace);
             if (!double.IsFinite(endPt.X) || !double.IsFinite(endPt.Y))
                 return (new SafetyRisk("Blocked non-finite drag coordinates", "Blocked invalid coordinates", step.Op, HardBlocked: true), null);
             var endHit = _ax.HitTestElement(endPt);
@@ -1730,9 +1777,9 @@ public sealed class JarvisOrchestrator : IDisposable
         return (risk, targetRect);
     }
 
-    private async Task<SingleExecResult> ExecuteSingleAsync(ActionStep step, CapturedFrame? frame, string userCommand, CancellationToken ct, string? confirmedRiskKey = null)
+    private async Task<SingleExecResult> ExecuteSingleAsync(ActionStep step, CapturedFrame? frame, string userCommand, CancellationToken ct, string? confirmedRiskKey = null, CoordinateSpace coordSpace = CoordinateSpace.Pixels, ulong preRoiHash = 0)
     {
-        PointD ToLogical(double x, double y) => frame is not null ? frame.ToLogicalPoint(x, y) : new PointD(x, y);
+        PointD ToLogical(double x, double y) => OrchestratorHelpers.ToLogicalPoint(frame, x, y, coordSpace);
         var excluded = _state.ExcludedAppNameSet();
         bool bg = _state.BackgroundModeEnabled;
         int? cdpPort = _state.EnableBrowserCdp ? _state.CdpPort : null;
@@ -1907,7 +1954,21 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (!double.IsFinite(pt.X) || !double.IsFinite(pt.Y)) return new(false, "Invalid x/y");
                 bool dbl = step.Op == "double_click";
                 bool rt = step.Op == "right_click";
-                return await ClickLogicalAsync(pt, rt, dbl, bg, ct).ConfigureAwait(false);
+                ulong preRoi = !rt ? preRoiHash : 0;
+                int prePid = preRoi != 0 ? _ax.GetFrontmostApp().Pid : 0;
+                var clickRes = await ClickLogicalAsync(pt, rt, dbl, bg, ct).ConfigureAwait(false);
+                if (clickRes.Ok && preRoi != 0)
+                {
+                    await Task.Delay(90, ct).ConfigureAwait(false);
+                    if (_ax.GetFrontmostApp().Pid == prePid)
+                    {
+                        ulong postRoi = _vision.CurrentRoiHash(pt);
+                        bool unchanged = postRoi != 0 && VisionMath.HammingDistance(preRoi, postRoi) <= 1;
+                        return clickRes with { RoiUnchanged = unchanged, WaitedForRoi = true };
+                    }
+                    return clickRes with { WaitedForRoi = true };
+                }
+                return clickRes;
             }
             case "hover":
             {
@@ -1960,8 +2021,11 @@ public sealed class JarvisOrchestrator : IDisposable
             {
                 if (step.X is not { } x || step.Y is not { } y) return new(false, "Missing zoom x/y");
                 var pt = ToLogical(x, y);
-                var w = Math.Clamp(step.Width ?? 640, 200, 1200);
-                var h = Math.Clamp(step.Height ?? 640, 160, 900);
+                var (msxZ, msyZ) = OrchestratorHelpers.ModelScaleFactors(frame, coordSpace);
+                var rawW = step.Width is { } zw ? (coordSpace == CoordinateSpace.Normalized1 && zw <= 1.0 ? zw * msxZ : zw) : 640;
+                var rawH = step.Height is { } zh ? (coordSpace == CoordinateSpace.Normalized1 && zh <= 1.0 ? zh * msyZ : zh) : 640;
+                var w = Math.Clamp(rawW, 200, 1200);
+                var h = Math.Clamp(rawH, 160, 900);
                 return new(true, $"Zooming near ({(int)pt.X},{(int)pt.Y})", ZoomRect: new RectD(pt.X - w / 2, pt.Y - h / 2, w, h));
             }
             case "type_text":
@@ -2118,7 +2182,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     step.Label ?? step.Text,
                     step.Color,
                     step.Persist);
-                var mapped = SnapDrawingsWithCachedOcr(OrchestratorHelpers.MapDrawings([ann], frame), frame);
+                var mapped = SnapDrawingsWithCachedOcr(OrchestratorHelpers.MapDrawings([ann], frame, coordSpace), frame);
                 if (mapped.Count == 0) return new(false, "Invalid annotation coordinates");
                 _state.AddDrawings(mapped, AppState.DefaultDrawingFadeSeconds);
                 return new(true, $"Drew {mapped[0].Kind.ToString().ToLowerInvariant()}");
@@ -2130,16 +2194,12 @@ public sealed class JarvisOrchestrator : IDisposable
             {
                 if (!OrchestratorHelpers.CommandExplicitlyRequestedGuide(userCommand))
                     return new(false, "Guide mode only runs when explicitly requested");
+                var (msxG, msyG) = OrchestratorHelpers.ModelScaleFactors(frame, coordSpace);
                 var items = (step.Steps ?? []).Take(12).Select(s =>
                 {
                     var p = ToLogical(s.X, s.Y);
-                    var w = s.Width ?? 64;
-                    var h = s.Height ?? 36;
-                    if (frame is not null && frame.EncodedSize is { Width: > 0, Height: > 0 })
-                    {
-                        w *= frame.LogicalBounds.Width / frame.EncodedSize.Width;
-                        h *= frame.LogicalBounds.Height / frame.EncodedSize.Height;
-                    }
+                    var w = s.Width is { } sw ? sw * msxG : (frame is not null && frame.EncodedSize.Width > 0 ? 64 * (frame.LogicalBounds.Width / frame.EncodedSize.Width) : 64);
+                    var h = s.Height is { } sh ? sh * msyG : (frame is not null && frame.EncodedSize.Height > 0 ? 36 * (frame.LogicalBounds.Height / frame.EncodedSize.Height) : 36);
                     return new GuideStepItem(Guid.NewGuid(), new RectD(p.X - w / 2, p.Y - h / 2, w, h), s.Label);
                 }).ToList();
                 _guide.Start(items);
@@ -2922,7 +2982,7 @@ public sealed class JarvisOrchestrator : IDisposable
     private static string NormalizeCmd(string s) =>
         string.Join(" ", s.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
-    private (IJarvisLLMClient Client, string ApiKey, string ModelId, string Label, string? CustomBaseUrl, bool IsLocal)? ResolveProviderRoute()
+    private (IJarvisLLMClient Client, string ApiKey, string ModelId, string Label, string? CustomBaseUrl, bool IsLocal, CoordinateSpace CoordSpace)? ResolveProviderRoute()
     {
         var antKey = _secrets.Load(SecretAccount.Anthropic);
         var oaiKey = _secrets.Load(SecretAccount.OpenAI);
@@ -2930,10 +2990,11 @@ public sealed class JarvisOrchestrator : IDisposable
         bool isLocalCustom = CustomOpenAIClient.ResolvedEndpointUrl(_state.CustomBaseUrl) is { } cu &&
                              CustomOpenAIClient.IsLocalEndpoint(cu);
         bool hasCustomModel = !string.IsNullOrWhiteSpace(_state.CustomModelId);
+        var customSpace = _state.CustomCoordinateSpace.Resolve(_state.CustomModelId, _state.CustomBaseUrl);
 
-        (IJarvisLLMClient, string, string, string, string?, bool)? Ant() => !string.IsNullOrEmpty(antKey) ? (AnthropicClient.Shared, antKey!, _state.AnthropicFastModel, "Anthropic", null, false) : null;
-        (IJarvisLLMClient, string, string, string, string?, bool)? Oai() => !string.IsNullOrEmpty(oaiKey) ? (OpenAIClient.Shared, oaiKey!, _state.OpenAIFastModel, "OpenAI", null, false) : null;
-        (IJarvisLLMClient, string, string, string, string?, bool)? Cus() => hasCustomModel && (isLocalCustom || !string.IsNullOrEmpty(cusKey)) ? (CustomOpenAIClient.Shared, cusKey ?? string.Empty, _state.CustomModelId, "Custom", _state.CustomBaseUrl, isLocalCustom) : null;
+        (IJarvisLLMClient, string, string, string, string?, bool, CoordinateSpace)? Ant() => !string.IsNullOrEmpty(antKey) ? (AnthropicClient.Shared, antKey!, _state.AnthropicFastModel, "Anthropic", null, false, CoordinateSpace.Pixels) : null;
+        (IJarvisLLMClient, string, string, string, string?, bool, CoordinateSpace)? Oai() => !string.IsNullOrEmpty(oaiKey) ? (OpenAIClient.Shared, oaiKey!, _state.OpenAIFastModel, "OpenAI", null, false, CoordinateSpace.Pixels) : null;
+        (IJarvisLLMClient, string, string, string, string?, bool, CoordinateSpace)? Cus() => hasCustomModel && (isLocalCustom || !string.IsNullOrEmpty(cusKey)) ? (CustomOpenAIClient.Shared, cusKey ?? string.Empty, _state.CustomModelId, "Custom", _state.CustomBaseUrl, isLocalCustom, customSpace) : null;
 
         return _state.ProviderChoice switch
         {
