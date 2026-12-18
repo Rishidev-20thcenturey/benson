@@ -24,6 +24,7 @@ public interface IAccessibilityEngine
     bool FillFrontmostWindowIfCompact(int pid);
     void ActivateWindow(IntPtr hwnd, string? processName = null);
     PointD? ResolveScrollFallbackPoint(PointD cursor) => null;
+    RectD? GetFocusedElementBounds(IReadOnlySet<string>? excludedAppNames = null, bool privacyShieldEnabled = true) => null;
 }
 
 public interface IInputInjector : IDisposable

@@ -375,6 +375,89 @@ public static class OrchestratorHelpers
         return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
     }
 
+    public static RectD? ResolveReplyAvoidRect(RectD? focusedLive, PointD? lastPoint, double screenW, double screenH)
+    {
+        double sw = Math.Max(1.0, screenW);
+        double sh = Math.Max(1.0, screenH);
+        if (focusedLive is { } f && !f.IsEmpty && f.Width >= 16.0 && f.Height >= 12.0 &&
+            !(f.Width > sw * 0.72 && f.Height > sh * 0.72))
+        {
+            return f;
+        }
+        if (lastPoint is { } pt && double.IsFinite(pt.X) && double.IsFinite(pt.Y))
+        {
+            return new RectD(pt.X - 100.0, pt.Y - 60.0, 200.0, 120.0);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Picks a work-area-local top-left position for an unanchored reply card: keeps top-center when clear,
+    /// otherwise shifts beside or away from <paramref name="avoidRectLocal"/> (focused input, modal, or last target).
+    /// </summary>
+    public static (double Left, double Top) UnanchoredReplyTopLeft(
+        RectD? avoidRectLocal,
+        double cardW,
+        double cardH,
+        double waLeft,
+        double waTop,
+        double waWidth,
+        double waHeight,
+        double pillSafeTop)
+    {
+        const double sidePad = 16.0;
+        double minX = waLeft + sidePad;
+        double maxX = Math.Max(minX, waLeft + waWidth - sidePad - cardW);
+        double maxY = Math.Max(waTop + 16.0, waTop + waHeight - 16.0 - cardH);
+        double topCenterLeft = Math.Clamp(waLeft + (waWidth - cardW) * 0.5, minX, maxX);
+        double topCenterTop = Math.Clamp(pillSafeTop, waTop + 16.0, maxY);
+
+        if (avoidRectLocal is not { } raw || raw.IsEmpty || raw.Width <= 0 || raw.Height <= 0)
+            return (topCenterLeft, topCenterTop);
+
+        if (raw.Width > waWidth * 0.72 && raw.Height > waHeight * 0.72)
+            return (topCenterLeft, topCenterTop);
+
+        var avoid = new RectD(raw.X - 48.0, raw.Y - 96.0, raw.Width + 96.0, raw.Height + 144.0);
+
+        double OverlapArea(double left, double top)
+        {
+            var inter = new RectD(left, top, cardW, cardH).Intersect(avoid);
+            return inter.IsEmpty ? 0.0 : inter.Width * inter.Height;
+        }
+
+        if (OverlapArea(topCenterLeft, topCenterTop) <= 0.5)
+            return (topCenterLeft, topCenterTop);
+
+        double cornerMinY = Math.Min(Math.Max(waTop + 72.0, pillSafeTop), maxY);
+        double midTop = Math.Clamp(raw.MidY - cardH * 0.5, cornerMinY, maxY);
+        (double Left, double Top)[] candidates =
+        [
+            (maxX, midTop),
+            (minX, midTop),
+            (maxX, cornerMinY),
+            (minX, cornerMinY),
+            (maxX, maxY),
+            (minX, maxY),
+            (topCenterLeft, maxY),
+            (topCenterLeft, topCenterTop)
+        ];
+
+        var best = (topCenterLeft, topCenterTop);
+        double bestArea = double.PositiveInfinity;
+        foreach (var cand in candidates)
+        {
+            double area = OverlapArea(cand.Left, cand.Top);
+            if (area <= 0.5) return cand;
+            if (area < bestArea)
+            {
+                bestArea = area;
+                best = cand;
+            }
+        }
+        return best;
+    }
+
     public static bool ShouldDisplayReply(string text, bool actionsRan, bool hasDrawings)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;

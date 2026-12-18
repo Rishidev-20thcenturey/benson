@@ -985,6 +985,7 @@ public sealed class JarvisOrchestrator : IDisposable
         ulong prevFullHash = 0;
         RectD prevFrameBounds = RectD.Empty;
         PointD? lastClickLogical = null;
+        PointD? lastActionLogical = null;
         RectD? requestedZoomRect = null;
         List<string> previousResults = [];
         List<string> recentSignatures = [];
@@ -1298,7 +1299,7 @@ public sealed class JarvisOrchestrator : IDisposable
                                 if (step.Op is "open_url" or "open_app") streamRanNav = true;
                                 if (step.Op == "open_url") streamRanOpenUrl = true;
                                 if (res.ReusedTab) streamReusedTab = true;
-                                if (res.LastClickLogical is { } lc) lastClickLogical = lc;
+                                if (res.LastClickLogical is { } lc) { lastClickLogical = lc; lastActionLogical = lc; }
                                 if (res.ZoomRect is { } zr) requestedZoomRect = zr;
                                 if (res.AbortedPipeline)
                                 {
@@ -1310,6 +1311,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         catch (OperationCanceledException) when (consumerToken.IsCancellationRequested) { }
                     }, consumerToken);
 
+                    RectD? streamAvoid = OrchestratorHelpers.ResolveReplyAvoidRect(null, lastActionLogical, screenSize.Width, screenSize.Height);
                     try
                     {
                         llmResult = await route.Value.Client.ExecutePlanStreamingAsync(
@@ -1330,7 +1332,7 @@ public sealed class JarvisOrchestrator : IDisposable
                                 if (!IsActiveTask(taskId) || ct.IsCancellationRequested) return;
                                 var snap = sayGate.Append(delta);
                                 if (snap is not null)
-                                    _state.UpdateStreamingReply(snap);
+                                    _state.UpdateStreamingReply(snap, avoidRect: streamAvoid);
                             },
                             ct).ConfigureAwait(false);
                     }
@@ -1427,7 +1429,10 @@ public sealed class JarvisOrchestrator : IDisposable
                     MarkMemoReplyShown(memoMsg, trimmedSay, actionsMemo);
                     lastUnsentSay = null;
                     _state.AppendLog($"Jarvis: {trimmedSay}");
-                    _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor);
+                    var avoid = anchor is null
+                        ? ResolveCurrentReplyAvoidRect(lastActionLogical, activeFrame?.LogicalBounds is { IsEmpty: false } b ? new SizeD(b.Width, b.Height) : new SizeD(1920, 1080))
+                        : null;
+                    _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor, avoidRect: avoid);
                     showedEmptyTurnSay = true;
                 }
                 else if (didStreamSay || _state.IsReplyStreaming)
@@ -1511,7 +1516,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (step.Op is "open_url" or "open_app") ranNav = true;
                 if (step.Op == "open_url") ranOpenUrl = true;
                 if (res.ReusedTab) reusedTab = true;
-                if (res.LastClickLogical is { } lc) lastClickLogical = lc;
+                if (res.LastClickLogical is { } lc) { lastClickLogical = lc; lastActionLogical = lc; }
                 if (res.ZoomRect is { } zr) requestedZoomRect = zr;
             }
 
@@ -1536,7 +1541,10 @@ public sealed class JarvisOrchestrator : IDisposable
                     MarkMemoReplyShown(memoMsg, trimmedSay, actionsMemo);
                     lastUnsentSay = null;
                     _state.AppendLog($"Jarvis: {trimmedSay}");
-                    _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor);
+                    var avoid = anchor is null
+                        ? ResolveCurrentReplyAvoidRect(lastActionLogical, activeFrame?.LogicalBounds is { IsEmpty: false } b ? new SizeD(b.Width, b.Height) : new SizeD(1920, 1080))
+                        : null;
+                    _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor, avoidRect: avoid);
                 }
                 else
                 {
@@ -1582,12 +1590,20 @@ public sealed class JarvisOrchestrator : IDisposable
                 _state.SessionTurnCount = _sessionMessages.Count;
             }
             _state.AppendLog($"Jarvis: {fallback}");
-            _state.ShowReply(fallback, 16.0, speak: true);
+            _state.ShowReply(fallback, 16.0, speak: true, avoidRect: ResolveCurrentReplyAvoidRect(lastActionLogical, new SizeD(1920, 1080)));
         }
 
         var undoSummary = _journal.FinishTask();
         if (undoSummary is not null) _state.ShowUndoChip(undoSummary);
         _cues.Play(SoundCue.Done);
+    }
+
+    private RectD? ResolveCurrentReplyAvoidRect(PointD? lastAction, SizeD screenSize)
+    {
+        RectD? focused = null;
+        try { focused = _ax.GetFocusedElementBounds(_state.ExcludedAppNameSet(), _state.EnablePrivacyShield); }
+        catch { }
+        return OrchestratorHelpers.ResolveReplyAvoidRect(focused, lastAction, screenSize.Width, screenSize.Height);
     }
 
     private sealed record SingleExecResult(bool Ok, string Output, bool ReusedTab = false, PointD? LastClickLogical = null, RectD? ZoomRect = null, bool AbortedPipeline = false);

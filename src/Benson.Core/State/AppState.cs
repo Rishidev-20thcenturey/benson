@@ -207,6 +207,9 @@ public sealed class AppState : INotifyPropertyChanged
     private PointD? _replyAnchorPoint;
     public PointD? ReplyAnchorPoint { get => _replyAnchorPoint; set => SetField(ref _replyAnchorPoint, value); }
 
+    private RectD? _replyAvoidRect;
+    public RectD? ReplyAvoidRect { get => _replyAvoidRect; set => SetField(ref _replyAvoidRect, value); }
+
     private bool _replyUseLightSurface;
     public bool ReplyUseLightSurface { get => _replyUseLightSurface; set => SetField(ref _replyUseLightSurface, value); }
 
@@ -499,7 +502,7 @@ public sealed class AppState : INotifyPropertyChanged
         OnPropertyChanged(nameof(MonthlyUsageStats));
     }
 
-    public void UpdateStreamingReply(string text, PointD? anchor = null)
+    public void UpdateStreamingReply(string text, PointD? anchor = null, RectD? avoidRect = null)
     {
         var clean = PrivacyRedactor.RedactText(text).TrimStart();
         if (clean.Length == 0) return;
@@ -512,6 +515,8 @@ public sealed class AppState : INotifyPropertyChanged
             var luma = RegionLuminanceSampler(sampleRect);
             if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
         }
+        if (ReplyText is null || !IsReplyStreaming || avoidRect is not null)
+            ReplyAvoidRect = avoidRect;
         _replyHideCts?.Cancel();
         IsReplyStreaming = true;
         ReplyAnchorPoint = anchor;
@@ -525,7 +530,7 @@ public sealed class AppState : INotifyPropertyChanged
         if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
     }
 
-    public void ShowReply(string text, double autoHideAfter = 6.0, bool speak = true, PointD? anchor = null)
+    public void ShowReply(string text, double autoHideAfter = 6.0, bool speak = true, PointD? anchor = null, RectD? avoidRect = null)
     {
         var clean = PrivacyRedactor.RedactText(text).Trim();
         if (clean.Length == 0) return;
@@ -541,6 +546,7 @@ public sealed class AppState : INotifyPropertyChanged
         }
         IsReplyStreaming = false;
         ReplyAnchorPoint = anchor;
+        ReplyAvoidRect = avoidRect;
         ReplyText = clean;
 
         if (speak && VoiceReplyChoice != DarianVoiceChoice.Off)
@@ -589,6 +595,7 @@ public sealed class AppState : INotifyPropertyChanged
                 {
                     ReplyText = null;
                     ReplyAnchorPoint = null;
+                    ReplyAvoidRect = null;
                 }
             }
             catch (OperationCanceledException) { }
@@ -602,6 +609,7 @@ public sealed class AppState : INotifyPropertyChanged
         IsReplyStreaming = false;
         ReplyText = null;
         ReplyAnchorPoint = null;
+        ReplyAvoidRect = null;
     }
 
     public void DismissReply() => HideReply();

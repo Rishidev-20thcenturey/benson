@@ -380,6 +380,26 @@ public sealed class SttAccuracyTests
     }
 
     [Test]
+    public void V053_UnanchoredReplyAvoidsFocusedArea()
+    {
+        const double w = 1512, h = 982, cardW = 350, cardH = 160;
+        var (cx, _) = OrchestratorHelpers.UnanchoredReplyTopLeft(null, cardW, cardH, 0, 0, w, h, 120);
+        Assert.That(cx, Is.EqualTo((w - cardW) * 0.5).Within(0.5));
+
+        var composeModal = new RectD(455, 155, 600, 335);
+        var (rx, _) = OrchestratorHelpers.UnanchoredReplyTopLeft(composeModal, cardW, cardH, 0, 0, w, h, 120);
+        Assert.That(rx, Is.GreaterThan(composeModal.Right));
+
+        var rightModal = new RectD(760, 155, 700, 360);
+        var (lx, _) = OrchestratorHelpers.UnanchoredReplyTopLeft(rightModal, cardW, cardH, 0, 0, w, h, 120);
+        Assert.That(lx + cardW, Is.LessThan(rightModal.Left));
+
+        var fullPage = new RectD(0, 80, 1512, 880);
+        var (fx, _) = OrchestratorHelpers.UnanchoredReplyTopLeft(fullPage, cardW, cardH, 0, 0, w, h, 120);
+        Assert.That(fx, Is.EqualTo((w - cardW) * 0.5).Within(0.5));
+    }
+
+    [Test]
     public void Earlybird_ShouldRefineWithParakeet_AlwaysRefinesNonTrivialAndSkipsTrivialAt098()
     {
         const string nonTrivial = "draft an email to design about release";

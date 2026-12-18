@@ -128,6 +128,52 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
         lock (_lock) return _liveExcludedApps;
     }
 
+    public RectD? GetFocusedElementBounds(IReadOnlySet<string>? excludedAppNames = null, bool privacyShieldEnabled = true)
+    {
+        try
+        {
+            var front = GetFrontmostApp();
+            if (front.Pid <= 0 || front.MainWindowHandle == IntPtr.Zero) return null;
+            if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid)) return null;
+            var excluded = excludedAppNames ?? GetLiveExcludedApps();
+            if (privacyShieldEnabled && PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, excluded))
+                return null;
+
+            var sw = Stopwatch.StartNew();
+            var focused = Uia.AutomationElement.FocusedElement;
+            if (focused is null) return null;
+            RectD? focusedRect = ToFiniteRect(focused.Current.BoundingRectangle);
+
+            var walker = Uia.TreeWalker.ControlViewWalker;
+            var current = focused;
+            int mainHwnd = unchecked((int)front.MainWindowHandle.ToInt64());
+            for (int i = 0; i < 5 && sw.ElapsedMilliseconds < 60; i++)
+            {
+                Uia.AutomationElement? parent;
+                try { parent = walker.GetParent(current); }
+                catch { break; }
+                if (parent is null || Equals(parent, Uia.AutomationElement.RootElement)) break;
+
+                Uia.AutomationElement.AutomationElementInformation cur;
+                try { cur = parent.Current; }
+                catch { break; }
+                if (cur.NativeWindowHandle == mainHwnd && mainHwnd != 0) break;
+
+                bool isDialog = (cur.ControlType.Id == Uia.ControlType.Window.Id && cur.NativeWindowHandle != mainHwnd)
+                    || (cur.LocalizedControlType?.Contains("dialog", StringComparison.OrdinalIgnoreCase) ?? false);
+                if (isDialog && ToFiniteRect(cur.BoundingRectangle) is { Width: >= 120 and <= 1400, Height: >= 80 and <= 1200 } dr)
+                    return dr;
+                current = parent;
+            }
+
+            return focusedRect is { Width: >= 16, Height: >= 12 } fr ? fr : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public bool IsSecureInputEnabled()
     {
         try

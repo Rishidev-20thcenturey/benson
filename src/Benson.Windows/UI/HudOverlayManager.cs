@@ -39,6 +39,7 @@ public sealed class HudOverlayManager : IDisposable
     private IReadOnlyList<HUDDrawing>? _lastDrawings;
     private string? _lastReplyText;
     private PointD? _lastReplyAnchor;
+    private RectD? _lastReplyAvoidRect;
     private bool _lastReplyLight;
     private bool _lastReplyStreaming;
     private bool _lastStatusWidgetActive;
@@ -154,6 +155,7 @@ public sealed class HudOverlayManager : IDisposable
             case nameof(AppState.Drawings):
             case nameof(AppState.ReplyText):
             case nameof(AppState.ReplyAnchorPoint):
+            case nameof(AppState.ReplyAvoidRect):
             case nameof(AppState.ReplyUseLightSurface):
             case nameof(AppState.IsReplyStreaming):
             case nameof(AppState.PendingConfirmation):
@@ -207,6 +209,7 @@ public sealed class HudOverlayManager : IDisposable
         var pending = _appState.PendingConfirmation;
         var replyText = pending is null ? _appState.ReplyText : null;
         var replyAnchor = _appState.ReplyAnchorPoint;
+        var replyAvoidRect = _appState.ReplyAvoidRect;
         var replyLight = _appState.ReplyUseLightSurface;
         var replyStreaming = _appState.IsReplyStreaming;
         var guideStep = _guide.CurrentStep;
@@ -220,6 +223,7 @@ public sealed class HudOverlayManager : IDisposable
         bool replyDirty = drawingsDirty
                           || !string.Equals(replyText, _lastReplyText, StringComparison.Ordinal)
                           || replyAnchor != _lastReplyAnchor
+                          || replyAvoidRect != _lastReplyAvoidRect
                           || replyLight != _lastReplyLight
                           || replyStreaming != _lastReplyStreaming
                           || statusActive != _lastStatusWidgetActive
@@ -231,6 +235,7 @@ public sealed class HudOverlayManager : IDisposable
         _lastPending = pending;
         _lastReplyText = replyText;
         _lastReplyAnchor = replyAnchor;
+        _lastReplyAvoidRect = replyAvoidRect;
         _lastReplyLight = replyLight;
         _lastReplyStreaming = replyStreaming;
         _lastStatusWidgetActive = statusActive;
@@ -259,12 +264,13 @@ public sealed class HudOverlayManager : IDisposable
         }
 
         if (replyDirty)
-            UpdateReplyWindow(replyText, replyAnchor, replyLight, replyStreaming, drawings, statusActive, hasPip);
+            UpdateReplyWindow(replyText, replyAnchor, replyAvoidRect, replyLight, replyStreaming, drawings, statusActive, hasPip);
     }
 
     private void UpdateReplyWindow(
         string? replyText,
         PointD? anchor,
+        RectD? avoidRect,
         bool useLightSurface,
         bool isStreaming,
         IReadOnlyList<HUDDrawing> drawings,
@@ -304,6 +310,17 @@ public sealed class HudOverlayManager : IDisposable
                 }
             }
         }
+        if (target is null && anchor is null && avoidRect is { } av && !av.IsEmpty)
+        {
+            foreach (var ov in _overlays)
+            {
+                if (!ov.Screen.PhysicalBounds.Intersect(av).IsEmpty)
+                {
+                    target = ov.Screen;
+                    break;
+                }
+            }
+        }
         var screen = target ?? _overlays.FirstOrDefault(o => o.Screen.IsPrimary)?.Screen ?? _overlays[0].Screen;
 
         _replyCard.SetText(replyText!, useLightSurface, isStreaming);
@@ -311,7 +328,7 @@ public sealed class HudOverlayManager : IDisposable
         double cardW = Math.Clamp(_replyCard.Root.DesiredSize.Width, 64.0, MaxReplyCardWidth);
         double cardH = Math.Clamp(_replyCard.Root.DesiredSize.Height, 36.0, MaxReplyCardHeight);
 
-        var (localLeft, localTop) = ClampedReplyTopLeft(screen, drawings, anchor, cardW, cardH, statusActive && screen.IsPrimary, hasPip && screen.IsPrimary);
+        var (localLeft, localTop) = ClampedReplyTopLeft(screen, drawings, anchor, avoidRect, cardW, cardH, statusActive && screen.IsPrimary, hasPip && screen.IsPrimary);
         double scale = screen.DpiScale;
         var winPhys = new RectD(
             screen.PhysicalBounds.X + (localLeft - ReplyShadowPad) * scale,
@@ -412,6 +429,7 @@ public sealed class HudOverlayManager : IDisposable
         ScreenDipInfo screen,
         IReadOnlyList<HUDDrawing> drawings,
         PointD? anchor,
+        RectD? avoidRect,
         double cardW,
         double cardH,
         bool statusActive,
@@ -495,8 +513,14 @@ public sealed class HudOverlayManager : IDisposable
         }
         else
         {
-            chosenLeft = waLeft + (screen.DipWorkArea.Width - cardW) * 0.5;
-            chosenTop = pillSafeTop;
+            RectD? avoidLocal = null;
+            if (avoidRect is { } av && !av.IsEmpty && !screen.PhysicalBounds.Intersect(av).IsEmpty)
+            {
+                var pt = screen.ToLocalDip(av.X, av.Y);
+                avoidLocal = new RectD(pt.X, pt.Y, av.Width / screen.DpiScale, av.Height / screen.DpiScale);
+            }
+            (chosenLeft, chosenTop) = OrchestratorHelpers.UnanchoredReplyTopLeft(
+                avoidLocal, cardW, cardH, waLeft, waTop, screen.DipWorkArea.Width, screen.DipWorkArea.Height, pillSafeTop);
         }
 
         chosenLeft = Math.Clamp(chosenLeft, minX, maxX);
