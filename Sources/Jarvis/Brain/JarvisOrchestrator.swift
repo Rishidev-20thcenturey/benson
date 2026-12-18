@@ -1791,6 +1791,7 @@ public final class JarvisOrchestrator {
             var streamAnyFailed = false
             var streamHitSecureInput = false
             var streamROIUnchanged = false
+            var streamStoppedOnFailure = false
             var streamLastClickPt: CGPoint? = nil
             var didStreamSay = false
             var preActionHash = ScreenVisionEngine.shared.currentRingHash()
@@ -1847,6 +1848,7 @@ public final class JarvisOrchestrator {
                         streamAnyFailed = runner.anyActionFailed
                         streamHitSecureInput = runner.hitSecureInput
                         streamROIUnchanged = runner.roiUnchanged
+                        streamStoppedOnFailure = runner.stoppedOnFailure
                         streamLastClickPt = runner.lastClickPoint
                     }
                     guard isTaskStillCurrent(taskID) else { return }
@@ -2031,6 +2033,7 @@ public final class JarvisOrchestrator {
                 streamAnyFailed = streamRunner.anyActionFailed
                 streamHitSecureInput = streamRunner.hitSecureInput
                 streamROIUnchanged = streamRunner.roiUnchanged
+                streamStoppedOnFailure = streamRunner.stoppedOnFailure
                 streamLastClickPt = streamRunner.lastClickPoint
             } else {
                 // Parallel Perception + Optional Jev/Gemini Triage (all off-MainActor simultaneously via `async let`!)
@@ -2672,6 +2675,7 @@ public final class JarvisOrchestrator {
                 streamAnyFailed = streamRunner.anyActionFailed
                 streamHitSecureInput = streamRunner.hitSecureInput
                 streamROIUnchanged = streamRunner.roiUnchanged
+                streamStoppedOnFailure = streamRunner.stoppedOnFailure
                 streamLastClickPt = streamRunner.lastClickPoint
             }
 
@@ -2809,7 +2813,10 @@ public final class JarvisOrchestrator {
                 ? Array(plan.actions.dropFirst(streamExecutedCount))
                 : []
 
-            if !remainingActions.isEmpty && !hitSecureInputBlocker && steeringQueue.isEmpty {
+            if streamStoppedOnFailure {
+                // A streamed step failed: report the rest as not executed instead of running it post-stream.
+                combinedResults.append(contentsOf: BatchExecutionPolicy.notExecutedLines(for: remainingActions))
+            } else if !remainingActions.isEmpty && !hitSecureInputBlocker && steeringQueue.isEmpty {
                 if fromOpenSession && !didStreamSay {
                     dismissStaleNonErrorReplyIfNeeded(wasErrorPhase: startedWithErrorReply)
                 }
@@ -4423,6 +4430,8 @@ public final class JarvisOrchestrator {
         private(set) var hitSecureInput = false
         private(set) var roiUnchanged = false
         private(set) var lastClickPoint: CGPoint?
+        /// True once a step failed or was skipped: the rest of the batch must not run (not even post-stream).
+        private(set) var stoppedOnFailure = false
 
         init(
             orchestrator: JarvisOrchestrator,
@@ -4480,6 +4489,7 @@ public final class JarvisOrchestrator {
             var lastActionWasClick = false
             var lastClickPrePID: pid_t = 0
             var lastClickPreWindowFrame: CGRect? = nil
+            var lastClickChangedNothing = false
 
             for await action in stream {
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
@@ -4525,13 +4535,30 @@ public final class JarvisOrchestrator {
                         preClickFrontPID: lastClickPrePID,
                         preClickWindowFrame: lastClickPreWindowFrame
                     ) {
-                        results.append("type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
+                        results.append("ERR type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
                         anyActionFailed = true
                         executedCount += 1
-                        lastActionWasClick = false
-                        pendingSettleNs = 0
-                        lastActionFinishedAt = CFAbsoluteTimeGetCurrent()
-                        continue
+                        stoppedOnFailure = true
+                        haltedForPostStream = true
+                        break
+                    }
+                }
+
+                // Never press keys after a click that visibly did nothing unless a text input holds focus.
+                if lastClickChangedNothing && BatchExecutionPolicy.keyPressOps.contains(action.op) {
+                    let focusIsInput = await Task.detached(priority: .high) {
+                        AccessibilityEngine.shared.isFocusedElementTextInput()
+                    }.value
+                    if BatchExecutionPolicy.shouldStopBeforeKeys(
+                        previousClickUnchanged: true,
+                        nextOp: action.op,
+                        focusIsTextInput: focusIsInput
+                    ) {
+                        results.append(BatchExecutionPolicy.unchangedClickBeforeKeysNote)
+                        anyActionFailed = true
+                        stoppedOnFailure = true
+                        haltedForPostStream = true
+                        break
                     }
                 }
 
@@ -4549,13 +4576,12 @@ public final class JarvisOrchestrator {
                     let dragEndPt = JarvisOrchestrator.dragEndLogicalPoint(for: action, frame: frame, coordinateSpace: coordinateSpace)
                     if StatusPillController.shared.overlapsActiveConfirmation(ptrPt)
                         || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
-                        results.append("\(action.op): Blocked pointer action overlapping active confirmation card")
+                        results.append("ERR \(action.op): Blocked pointer action overlapping active confirmation card")
                         anyActionFailed = true
                         executedCount += 1
-                        lastActionWasClick = false
-                        pendingSettleNs = 0
-                        lastActionFinishedAt = CFAbsoluteTimeGetCurrent()
-                        continue
+                        stoppedOnFailure = true
+                        haltedForPostStream = true
+                        break
                     }
                     state.liveStatusText = JarvisOrchestrator.narratingStatusLabel(for: action)
                     state.phase = .acting
@@ -4740,7 +4766,14 @@ public final class JarvisOrchestrator {
                         orchestrator.allowedWebHosts.formUnion(JarvisOrchestrator.extractHosts(from: exec.detail))
                     }
                 }
-                results.append("\(action.op): \(exec.detail)")
+                results.append(BatchExecutionPolicy.resultLine(op: action.op, detail: exec.detail, failed: exec.failed))
+
+                // Stop the batch at the first failed step: later steps were planned against a state that never happened.
+                if exec.failed {
+                    stoppedOnFailure = true
+                    haltedForPostStream = true
+                    break
+                }
 
                 if isClickForFocusGuard {
                     lastActionWasClick = true
@@ -4749,6 +4782,7 @@ public final class JarvisOrchestrator {
                 } else {
                     lastActionWasClick = false
                 }
+                lastClickChangedNothing = isClickForFocusGuard && exec.roiUnchanged
 
                 if exec.waitedForROI {
                     pendingSettleNs = 0
@@ -4859,9 +4893,18 @@ public final class JarvisOrchestrator {
         var lastActionWasClick = false
         var lastClickPrePID: pid_t = 0
         var lastClickPreWindowFrame: CGRect? = nil
+        var lastClickChangedNothing = false
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
         let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
+
+        /// Stop the batch at a failed or skipped step and report every later step as not executed.
+        func stopBatch(afterIndex idx: Int) {
+            anyActionFailed = true
+            if idx + 1 < actions.count {
+                log.append(contentsOf: BatchExecutionPolicy.notExecutedLines(for: Array(actions[(idx + 1)...])))
+            }
+        }
 
         func abortForHardBlock(_ risk: SafetyRisk) {
             log.append("BLOCKED by security policy: \(risk.reason)")
@@ -4907,10 +4950,24 @@ public final class JarvisOrchestrator {
                     preClickFrontPID: lastClickPrePID,
                     preClickWindowFrame: lastClickPreWindowFrame
                 ) {
-                    log.append("type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
-                    anyActionFailed = true
-                    lastActionWasClick = false
-                    continue
+                    log.append("ERR type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
+                    stopBatch(afterIndex: idx)
+                    break
+                }
+            }
+
+            if lastClickChangedNothing && BatchExecutionPolicy.keyPressOps.contains(action.op) {
+                let focusIsInput = await Task.detached(priority: .high) {
+                    AccessibilityEngine.shared.isFocusedElementTextInput()
+                }.value
+                if BatchExecutionPolicy.shouldStopBeforeKeys(
+                    previousClickUnchanged: true,
+                    nextOp: action.op,
+                    focusIsTextInput: focusIsInput
+                ) {
+                    log.append(BatchExecutionPolicy.unchangedClickBeforeKeysNote)
+                    stopBatch(afterIndex: idx - 1)
+                    break
                 }
             }
 
@@ -4929,10 +4986,9 @@ public final class JarvisOrchestrator {
                 let dragEndPt = Self.dragEndLogicalPoint(for: action, frame: frame, coordinateSpace: coordinateSpace)
                 if StatusPillController.shared.overlapsActiveConfirmation(ptrPt)
                     || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
-                    log.append("\(action.op): Blocked pointer action overlapping active confirmation card")
-                    anyActionFailed = true
-                    lastActionWasClick = false
-                    continue
+                    log.append("ERR \(action.op): Blocked pointer action overlapping active confirmation card")
+                    stopBatch(afterIndex: idx)
+                    break
                 }
 
                 state.liveStatusText = Self.narratingStatusLabel(for: action)
@@ -5019,10 +5075,9 @@ public final class JarvisOrchestrator {
                     }
                     if StatusPillController.shared.overlapsActiveConfirmation(ptrPt)
                         || (dragEndPt.map { StatusPillController.shared.overlapsActiveConfirmation($0) } ?? false) {
-                        log.append("\(action.op): Blocked pointer action overlapping active confirmation card")
-                        anyActionFailed = true
-                        lastActionWasClick = false
-                        continue
+                        log.append("ERR \(action.op): Blocked pointer action overlapping active confirmation card")
+                        stopBatch(afterIndex: idx)
+                        return (log, didNavOrSearch, didHover, anyActionFailed, false, roiUnchanged, lastClickPoint)
                     }
                     state.phase = .acting
                     state.liveStatusText = Self.narratingStatusLabel(for: action)
@@ -5184,7 +5239,13 @@ public final class JarvisOrchestrator {
                     allowedWebHosts.formUnion(Self.extractHosts(from: exec.detail))
                 }
             }
-            log.append("\(action.op): \(exec.detail)")
+            log.append(BatchExecutionPolicy.resultLine(op: action.op, detail: exec.detail, failed: exec.failed))
+
+            // Stop the batch at the first failed step: later steps were planned against a state that never happened.
+            if exec.failed {
+                stopBatch(afterIndex: idx)
+                break
+            }
 
             if isClickForFocusGuard {
                 lastActionWasClick = true
@@ -5193,6 +5254,7 @@ public final class JarvisOrchestrator {
             } else {
                 lastActionWasClick = false
             }
+            lastClickChangedNothing = isClickForFocusGuard && exec.roiUnchanged
 
             // Skip settle sleep on the final action of a batch or when ROI verification already waited 90 ms.
             if idx < actions.count - 1 && !exec.waitedForROI {
