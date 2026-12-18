@@ -733,25 +733,25 @@ public static class OrchestratorHelpers
         return msgs;
     }
 
-    public static (double X, double Y) ScaleModelToImage(double x, double y, double imageWidth, double imageHeight, CoordinateSpace space) => space switch
+    public static (double X, double Y) ScaleModelToImage(double x, double y, double imageWidth, double imageHeight, ModelCoordinateSpace space) => space switch
     {
-        CoordinateSpace.Normalized1000 => ((x / 1000.0) * imageWidth, (y / 1000.0) * imageHeight),
-        CoordinateSpace.Normalized1 => (x * imageWidth, y * imageHeight),
+        ModelCoordinateSpace.Normalized1000 => ((x / 1000.0) * imageWidth, (y / 1000.0) * imageHeight),
+        ModelCoordinateSpace.Normalized1 => (x * imageWidth, y * imageHeight),
         _ => (x, y)
     };
 
-    public static (double X, double Y) ScaleImageToModel(double x, double y, double imageWidth, double imageHeight, CoordinateSpace space)
+    public static (double X, double Y) ScaleImageToModel(double x, double y, double imageWidth, double imageHeight, ModelCoordinateSpace space)
     {
         if (imageWidth <= 0 || imageHeight <= 0) return (x, y);
         return space switch
         {
-            CoordinateSpace.Normalized1000 => ((x / imageWidth) * 1000.0, (y / imageHeight) * 1000.0),
-            CoordinateSpace.Normalized1 => (x / imageWidth, y / imageHeight),
+            ModelCoordinateSpace.Normalized1000 => ((x / imageWidth) * 1000.0, (y / imageHeight) * 1000.0),
+            ModelCoordinateSpace.Normalized1 => (x / imageWidth, y / imageHeight),
             _ => (x, y)
         };
     }
 
-    public static PointD ToLogicalPoint(CapturedFrame? frame, double x, double y, CoordinateSpace space)
+    public static PointD ToLogicalPoint(CapturedFrame? frame, double x, double y, ModelCoordinateSpace space)
     {
         if (frame is null) return new PointD(x, y);
         if (frame.EncodedSize.Width <= 0 || frame.EncodedSize.Height <= 0) return frame.ToLogicalPoint(x, y);
@@ -759,27 +759,27 @@ public static class OrchestratorHelpers
         return frame.ToLogicalPoint(ix, iy);
     }
 
-    public static (double Sx, double Sy) ModelScaleFactors(CapturedFrame? frame, CoordinateSpace space)
+    public static (double Sx, double Sy) ModelScaleFactors(CapturedFrame? frame, ModelCoordinateSpace space)
     {
         if (frame is null) return (1.0, 1.0);
         return space switch
         {
-            CoordinateSpace.Normalized1000 => (frame.LogicalBounds.Width / 1000.0, frame.LogicalBounds.Height / 1000.0),
-            CoordinateSpace.Normalized1 => (frame.LogicalBounds.Width, frame.LogicalBounds.Height),
+            ModelCoordinateSpace.Normalized1000 => (frame.LogicalBounds.Width / 1000.0, frame.LogicalBounds.Height / 1000.0),
+            ModelCoordinateSpace.Normalized1 => (frame.LogicalBounds.Width, frame.LogicalBounds.Height),
             _ => frame.EncodedSize is { Width: > 0, Height: > 0 }
                 ? (frame.LogicalBounds.Width / frame.EncodedSize.Width, frame.LogicalBounds.Height / frame.EncodedSize.Height)
                 : (1.0, 1.0)
         };
     }
 
-    public static SizeD? PromptCoordinateSize(CapturedFrame? frame, CoordinateSpace space)
+    public static SizeD? PromptCoordinateSize(CapturedFrame? frame, ModelCoordinateSpace space)
     {
         if (frame is null) return null;
-        return space == CoordinateSpace.Normalized1000 ? new SizeD(1000, 1000) : frame.EncodedSize;
+        return space == ModelCoordinateSpace.Normalized1000 ? new SizeD(1000, 1000) : frame.EncodedSize;
     }
 
-    public static string FormatModelPoint(PointD pt, CoordinateSpace space) =>
-        space == CoordinateSpace.Normalized1
+    public static string FormatModelPoint(PointD pt, ModelCoordinateSpace space) =>
+        space == ModelCoordinateSpace.Normalized1
             ? string.Create(CultureInfo.InvariantCulture, $"({pt.X:F3},{pt.Y:F3})")
             : $"({(int)Math.Round(pt.X)},{(int)Math.Round(pt.Y)})";
 
@@ -803,7 +803,7 @@ public static class OrchestratorHelpers
         IReadOnlyList<string>? extraUntrustedContext = null,
         string? memorySnippet = null,
         string? nonceOverride = null,
-        CoordinateSpace coordinateSpace = CoordinateSpace.Pixels)
+        ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels)
     {
         var parts = new List<string>();
         parts.Add(command is not null ? $"USER COMMAND: {command}" : $"OBSERVATION AFTER TURN {turn - 1}:");
@@ -874,8 +874,8 @@ public static class OrchestratorHelpers
             var scope = frame.IsWindowCrop ? "FOCUSED CROP" : "FULL DISPLAY";
             var spaceNote = coordinateSpace switch
             {
-                CoordinateSpace.Normalized1000 => "IMPORTANT: output normalized 0-1000 coordinates (0=left/top, 1000=right/bottom, x/y order) for click/hover/drag/zoom/annotate.",
-                CoordinateSpace.Normalized1 => "IMPORTANT: output normalized 0.0-1.0 coordinates (0=left/top, 1=right/bottom, x/y order) for click/hover/drag/zoom/annotate (AX node coords remain in px; prefer ax_press by id).",
+                ModelCoordinateSpace.Normalized1000 => "IMPORTANT: output normalized 0-1000 coordinates (0=left/top, 1000=right/bottom, x/y order) for click/hover/drag/zoom/annotate.",
+                ModelCoordinateSpace.Normalized1 => "IMPORTANT: output normalized 0.0-1.0 coordinates (0=left/top, 1=right/bottom, x/y order) for click/hover/drag/zoom/annotate (AX node coords remain in px; prefer ax_press by id).",
                 _ => "(use this exact pixel space for click/hover/drag/zoom/annotate)."
             };
             var shotLine = $"SCREENSHOT ATTACHED ({scope}): {(int)frame.EncodedSize.Width}x{(int)frame.EncodedSize.Height} px {spaceNote}";
@@ -950,7 +950,7 @@ public static class OrchestratorHelpers
     /// </summary>
     public static string ThinkingStatusLabel(string command) => "Thinking";
 
-    public static List<HUDDrawing> MapDrawings(IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame, CoordinateSpace coordinateSpace = CoordinateSpace.Pixels)
+    public static List<HUDDrawing> MapDrawings(IReadOnlyList<PlanAnnotation>? annotations, CapturedFrame? frame, ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels)
     {
         if (annotations is null || annotations.Count == 0) return [];
         var list = new List<HUDDrawing>(Math.Min(16, annotations.Count));

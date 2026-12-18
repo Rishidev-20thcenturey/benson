@@ -112,7 +112,7 @@ public enum ReasoningEffortLevel
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
-public enum CoordinateSpace
+public enum ModelCoordinateSpace
 {
     Auto,
     Pixels,
@@ -354,22 +354,22 @@ public static class CoreEnumExtensions
         };
     }
 
-    public static string ShortLabel(this CoordinateSpace space) => space switch
+    public static string ShortLabel(this ModelCoordinateSpace space) => space switch
     {
-        CoordinateSpace.Auto => "Auto",
-        CoordinateSpace.Pixels => "Pixels",
-        CoordinateSpace.Normalized1000 => "0-1000",
-        CoordinateSpace.Normalized1 => "0-1",
+        ModelCoordinateSpace.Auto => "Auto",
+        ModelCoordinateSpace.Pixels => "Pixels",
+        ModelCoordinateSpace.Normalized1000 => "0-1000",
+        ModelCoordinateSpace.Normalized1 => "0-1",
         _ => "Auto"
     };
 
-    public static CoordinateSpace Resolve(this CoordinateSpace space, string? modelId, string? baseUrl = null)
+    public static ModelCoordinateSpace Resolve(this ModelCoordinateSpace space, string? modelId, string? baseUrl = null)
     {
-        if (space != CoordinateSpace.Auto) return space;
+        if (space != ModelCoordinateSpace.Auto) return space;
         var m = (modelId ?? string.Empty).ToLowerInvariant();
         var u = (baseUrl ?? string.Empty).ToLowerInvariant();
         if (m.Contains("moondream", StringComparison.Ordinal))
-            return CoordinateSpace.Normalized1;
+            return ModelCoordinateSpace.Normalized1;
         bool is1000 = m.Contains("gemini", StringComparison.Ordinal)
             || u.Contains("googleapis.com", StringComparison.Ordinal)
             || u.Contains("gemini", StringComparison.Ordinal)
@@ -383,7 +383,7 @@ public static class CoreEnumExtensions
             || m.Contains("gui-owl", StringComparison.Ordinal)
             || m.Contains("mai-ui", StringComparison.Ordinal)
             || m.Contains("ui-venus", StringComparison.Ordinal);
-        return is1000 ? CoordinateSpace.Normalized1000 : CoordinateSpace.Pixels;
+        return is1000 ? ModelCoordinateSpace.Normalized1000 : ModelCoordinateSpace.Pixels;
     }
 
     public static bool SupportsThinkingToggle(string? modelId)

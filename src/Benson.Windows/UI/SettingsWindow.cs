@@ -149,7 +149,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.Button _presetLmStudioBtn;
     private readonly WpfControls.Button _presetOpenRouterBtn;
     private readonly WpfControls.Button _presetVllmBtn;
-    private readonly Dictionary<CoordinateSpace, WpfControls.Button> _customCoordButtons = [];
+    private readonly Dictionary<ModelCoordinateSpace, WpfControls.Button> _customCoordButtons = [];
     private readonly WpfControls.TextBlock _customCoordNoteText;
     private readonly WpfControls.Button _detectOllamaBtn;
     private readonly WpfControls.WrapPanel _ollamaModelsWrap;
@@ -758,7 +758,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 _customModelIdBox.Text = _appState.CustomModelId;
             foreach (var (cs, btn) in _customCoordButtons)
                 ApplySegmentStyle(btn, cs == _appState.CustomCoordinateSpace);
-            if (_appState.CustomCoordinateSpace == CoordinateSpace.Auto)
+            if (_appState.CustomCoordinateSpace == ModelCoordinateSpace.Auto)
             {
                 var resolvedSpace = _appState.CustomCoordinateSpace.Resolve(_appState.CustomModelId, _appState.CustomBaseUrl);
                 _customCoordNoteText.Text = $"Auto currently using: {resolvedSpace.ShortLabel()}";
@@ -1698,7 +1698,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         });
         var coordWrap = MakeSegmentedContainer();
         var coordGrid = (WpfControls.Grid)coordWrap.Child;
-        var coordSpaces = Enum.GetValues<CoordinateSpace>();
+        var coordSpaces = Enum.GetValues<ModelCoordinateSpace>();
         for (int i = 0; i < coordSpaces.Length; i++)
         {
             coordGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });

@@ -121,7 +121,7 @@ public sealed class JarvisOrchestrator : IDisposable
         }
     }
 
-    private sealed record ActiveDraft(string NormCmd, bool FromOpenSession, CancellationTokenSource Cts, SpeculativeStreamBridge Bridge, Task<LLMResponseResult?> Task, AccessibilitySnapshot Desktop, CapturedFrame? Frame, string? ImageBase64, string TurnText, string RouteLabel, CoordinateSpace CoordSpace);
+    private sealed record ActiveDraft(string NormCmd, bool FromOpenSession, CancellationTokenSource Cts, SpeculativeStreamBridge Bridge, Task<LLMResponseResult?> Task, AccessibilitySnapshot Desktop, CapturedFrame? Frame, string? ImageBase64, string TurnText, string RouteLabel, ModelCoordinateSpace CoordSpace);
     private ActiveDraft? _speculativeDraft;
 
     public bool HasRunningTask
@@ -1655,7 +1655,7 @@ public sealed class JarvisOrchestrator : IDisposable
 
     private sealed record SingleExecResult(bool Ok, string Output, bool ReusedTab = false, PointD? LastClickLogical = null, RectD? ZoomRect = null, bool AbortedPipeline = false, bool RoiUnchanged = false, bool WaitedForRoi = false);
 
-    private (SafetyRisk? Risk, RectD? TargetRect) EvaluateStepRisk(ActionStep step, CapturedFrame? frame, CoordinateSpace coordSpace = CoordinateSpace.Pixels)
+    private (SafetyRisk? Risk, RectD? TargetRect) EvaluateStepRisk(ActionStep step, CapturedFrame? frame, ModelCoordinateSpace coordSpace = ModelCoordinateSpace.Pixels)
     {
         if (step.Op is "click" or "double_click" or "right_click" or "hover")
         {
@@ -1777,7 +1777,7 @@ public sealed class JarvisOrchestrator : IDisposable
         return (risk, targetRect);
     }
 
-    private async Task<SingleExecResult> ExecuteSingleAsync(ActionStep step, CapturedFrame? frame, string userCommand, CancellationToken ct, string? confirmedRiskKey = null, CoordinateSpace coordSpace = CoordinateSpace.Pixels, ulong preRoiHash = 0)
+    private async Task<SingleExecResult> ExecuteSingleAsync(ActionStep step, CapturedFrame? frame, string userCommand, CancellationToken ct, string? confirmedRiskKey = null, ModelCoordinateSpace coordSpace = ModelCoordinateSpace.Pixels, ulong preRoiHash = 0)
     {
         PointD ToLogical(double x, double y) => OrchestratorHelpers.ToLogicalPoint(frame, x, y, coordSpace);
         var excluded = _state.ExcludedAppNameSet();
@@ -2022,8 +2022,8 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (step.X is not { } x || step.Y is not { } y) return new(false, "Missing zoom x/y");
                 var pt = ToLogical(x, y);
                 var (msxZ, msyZ) = OrchestratorHelpers.ModelScaleFactors(frame, coordSpace);
-                var rawW = step.Width is { } zw ? (coordSpace == CoordinateSpace.Normalized1 && zw <= 1.0 ? zw * msxZ : zw) : 640;
-                var rawH = step.Height is { } zh ? (coordSpace == CoordinateSpace.Normalized1 && zh <= 1.0 ? zh * msyZ : zh) : 640;
+                var rawW = step.Width is { } zw ? (coordSpace == ModelCoordinateSpace.Normalized1 && zw <= 1.0 ? zw * msxZ : zw) : 640;
+                var rawH = step.Height is { } zh ? (coordSpace == ModelCoordinateSpace.Normalized1 && zh <= 1.0 ? zh * msyZ : zh) : 640;
                 var w = Math.Clamp(rawW, 200, 1200);
                 var h = Math.Clamp(rawH, 160, 900);
                 return new(true, $"Zooming near ({(int)pt.X},{(int)pt.Y})", ZoomRect: new RectD(pt.X - w / 2, pt.Y - h / 2, w, h));
@@ -2982,7 +2982,7 @@ public sealed class JarvisOrchestrator : IDisposable
     private static string NormalizeCmd(string s) =>
         string.Join(" ", s.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
-    private (IJarvisLLMClient Client, string ApiKey, string ModelId, string Label, string? CustomBaseUrl, bool IsLocal, CoordinateSpace CoordSpace)? ResolveProviderRoute()
+    private (IJarvisLLMClient Client, string ApiKey, string ModelId, string Label, string? CustomBaseUrl, bool IsLocal, ModelCoordinateSpace CoordSpace)? ResolveProviderRoute()
     {
         var antKey = _secrets.Load(SecretAccount.Anthropic);
         var oaiKey = _secrets.Load(SecretAccount.OpenAI);
@@ -2992,9 +2992,9 @@ public sealed class JarvisOrchestrator : IDisposable
         bool hasCustomModel = !string.IsNullOrWhiteSpace(_state.CustomModelId);
         var customSpace = _state.CustomCoordinateSpace.Resolve(_state.CustomModelId, _state.CustomBaseUrl);
 
-        (IJarvisLLMClient, string, string, string, string?, bool, CoordinateSpace)? Ant() => !string.IsNullOrEmpty(antKey) ? (AnthropicClient.Shared, antKey!, _state.AnthropicFastModel, "Anthropic", null, false, CoordinateSpace.Pixels) : null;
-        (IJarvisLLMClient, string, string, string, string?, bool, CoordinateSpace)? Oai() => !string.IsNullOrEmpty(oaiKey) ? (OpenAIClient.Shared, oaiKey!, _state.OpenAIFastModel, "OpenAI", null, false, CoordinateSpace.Pixels) : null;
-        (IJarvisLLMClient, string, string, string, string?, bool, CoordinateSpace)? Cus() => hasCustomModel && (isLocalCustom || !string.IsNullOrEmpty(cusKey)) ? (CustomOpenAIClient.Shared, cusKey ?? string.Empty, _state.CustomModelId, "Custom", _state.CustomBaseUrl, isLocalCustom, customSpace) : null;
+        (IJarvisLLMClient, string, string, string, string?, bool, ModelCoordinateSpace)? Ant() => !string.IsNullOrEmpty(antKey) ? (AnthropicClient.Shared, antKey!, _state.AnthropicFastModel, "Anthropic", null, false, ModelCoordinateSpace.Pixels) : null;
+        (IJarvisLLMClient, string, string, string, string?, bool, ModelCoordinateSpace)? Oai() => !string.IsNullOrEmpty(oaiKey) ? (OpenAIClient.Shared, oaiKey!, _state.OpenAIFastModel, "OpenAI", null, false, ModelCoordinateSpace.Pixels) : null;
+        (IJarvisLLMClient, string, string, string, string?, bool, ModelCoordinateSpace)? Cus() => hasCustomModel && (isLocalCustom || !string.IsNullOrEmpty(cusKey)) ? (CustomOpenAIClient.Shared, cusKey ?? string.Empty, _state.CustomModelId, "Custom", _state.CustomBaseUrl, isLocalCustom, customSpace) : null;
 
         return _state.ProviderChoice switch
         {

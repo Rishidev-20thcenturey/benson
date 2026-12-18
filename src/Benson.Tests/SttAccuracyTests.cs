@@ -517,23 +517,23 @@ public sealed class SttAccuracyTests
     [Test]
     public void V055_CoordinateSpaceAndMissedFinalClickGuard()
     {
-        Assert.That(CoordinateSpace.Auto.Resolve("Qwen/Qwen3.8-27B"), Is.EqualTo(CoordinateSpace.Normalized1000));
-        Assert.That(CoordinateSpace.Auto.Resolve("qwen3.5:9b"), Is.EqualTo(CoordinateSpace.Normalized1000));
-        Assert.That(CoordinateSpace.Auto.Resolve("Hcompany/Holo3.1-35B-A3B"), Is.EqualTo(CoordinateSpace.Normalized1000));
-        Assert.That(CoordinateSpace.Auto.Resolve("GUI-Owl-1.5-4B"), Is.EqualTo(CoordinateSpace.Normalized1000));
-        Assert.That(CoordinateSpace.Auto.Resolve("google/gemini-2.5-flash"), Is.EqualTo(CoordinateSpace.Normalized1000));
-        Assert.That(CoordinateSpace.Auto.Resolve("moondream3"), Is.EqualTo(CoordinateSpace.Normalized1));
-        Assert.That(CoordinateSpace.Auto.Resolve("qwen2.5vl:7b"), Is.EqualTo(CoordinateSpace.Pixels));
-        Assert.That(CoordinateSpace.Auto.Resolve("anthropic/claude-haiku-5-5"), Is.EqualTo(CoordinateSpace.Pixels));
-        Assert.That(CoordinateSpace.Pixels.Resolve("Qwen/Qwen3.8-27B"), Is.EqualTo(CoordinateSpace.Pixels));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("Qwen/Qwen3.8-27B"), Is.EqualTo(ModelCoordinateSpace.Normalized1000));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("qwen3.5:9b"), Is.EqualTo(ModelCoordinateSpace.Normalized1000));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("Hcompany/Holo3.1-35B-A3B"), Is.EqualTo(ModelCoordinateSpace.Normalized1000));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("GUI-Owl-1.5-4B"), Is.EqualTo(ModelCoordinateSpace.Normalized1000));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("google/gemini-2.5-flash"), Is.EqualTo(ModelCoordinateSpace.Normalized1000));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("moondream3"), Is.EqualTo(ModelCoordinateSpace.Normalized1));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("qwen2.5vl:7b"), Is.EqualTo(ModelCoordinateSpace.Pixels));
+        Assert.That(ModelCoordinateSpace.Auto.Resolve("anthropic/claude-haiku-5-5"), Is.EqualTo(ModelCoordinateSpace.Pixels));
+        Assert.That(ModelCoordinateSpace.Pixels.Resolve("Qwen/Qwen3.8-27B"), Is.EqualTo(ModelCoordinateSpace.Pixels));
 
-        var (ix, iy) = OrchestratorHelpers.ScaleModelToImage(500, 250, 1200, 800, CoordinateSpace.Normalized1000);
+        var (ix, iy) = OrchestratorHelpers.ScaleModelToImage(500, 250, 1200, 800, ModelCoordinateSpace.Normalized1000);
         Assert.That(ix, Is.EqualTo(600).Within(0.5));
         Assert.That(iy, Is.EqualTo(200).Within(0.5));
-        var (ix1, iy1) = OrchestratorHelpers.ScaleModelToImage(0.5, 0.25, 1200, 800, CoordinateSpace.Normalized1);
+        var (ix1, iy1) = OrchestratorHelpers.ScaleModelToImage(0.5, 0.25, 1200, 800, ModelCoordinateSpace.Normalized1);
         Assert.That(ix1, Is.EqualTo(600).Within(0.5));
         Assert.That(iy1, Is.EqualTo(200).Within(0.5));
-        var (mx, my) = OrchestratorHelpers.ScaleImageToModel(600, 200, 1200, 800, CoordinateSpace.Normalized1000);
+        var (mx, my) = OrchestratorHelpers.ScaleImageToModel(600, 200, 1200, 800, ModelCoordinateSpace.Normalized1000);
         Assert.That(mx, Is.EqualTo(500).Within(0.5));
         Assert.That(my, Is.EqualTo(250).Within(0.5));
 
