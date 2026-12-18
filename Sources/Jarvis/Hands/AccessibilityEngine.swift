@@ -1771,13 +1771,17 @@ public final class AccessibilityEngine: @unchecked Sendable {
         if err == .success {
             return (true, snap?.center, "AXPress #\(id)")
         }
-        if let pt = liveOrCachedCenter(for: el, snap: snap) {
+        let fallback = fallbackClickPoint(for: el, snap: snap)
+        if let pt = fallback.point {
             if backgroundOnly {
                 InputInjector.shared.clickPreservingCursor(at: pt)
                 return (true, pt, "Background click-and-restore on AX #\(id)")
             }
             InputInjector.shared.click(at: pt)
             return (true, pt, "Clicked center of AX #\(id)")
+        }
+        if let staleReason = fallback.staleReason {
+            return (false, nil, staleReason)
         }
         return (false, nil, "AXPress #\(id) failed (\(err.rawValue))")
     }
@@ -1819,7 +1823,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
                 }
             }
         }
-        if let pt = liveOrCachedCenter(for: el, snap: snap) {
+        let fallback = fallbackClickPoint(for: el, snap: snap)
+        if fallback.point == nil, let staleReason = fallback.staleReason {
+            return (false, nil, staleReason)
+        }
+        if let pt = fallback.point {
             if InputInjector.shared.isSecureInputActive() {
                 return (false, pt, "Paused: macOS Secure Input active")
             }
@@ -1971,15 +1979,52 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return Self.extractFrame(posRaw: vals[0], sizeRaw: vals[1])
     }
 
-    private func liveOrCachedCenter(for el: AXUIElement, snap: AXNodeSnapshot?) -> CGPoint? {
+    private static func normalizedRole(_ role: String) -> String {
+        let low = role.lowercased()
+        return low.hasPrefix("ax") ? String(low.dropFirst(2)) : low
+    }
+
+    /// Whether the element now under a remembered centre still looks like the one that was listed there.
+    /// A matching title is enough (a hit-test often lands on the label inside a control); an untitled element
+    /// has to keep its role.
+    public nonisolated static func cachedCenterStillMatches(
+        snapshotRole: String,
+        snapshotTitle: String,
+        hitRole: String,
+        hitTitle: String
+    ) -> Bool {
+        let wanted = snapshotTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let found = hitTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !wanted.isEmpty {
+            guard !found.isEmpty else { return false }
+            return wanted == found || wanted.contains(found) || found.contains(wanted)
+        }
+        return normalizedRole(snapshotRole) == normalizedRole(hitRole)
+    }
+
+    /// Where to click when an AX action could not be performed directly. A live frame is always trusted. When the
+    /// element no longer answers (the UI re-rendered), its remembered centre is used only if the element there
+    /// still matches; otherwise the click is refused, because that spot may now hold a different control.
+    private func fallbackClickPoint(for el: AXUIElement, snap: AXNodeSnapshot?) -> (point: CGPoint?, staleReason: String?) {
         AXUIElementSetMessagingTimeout(el, 0.15)
         if let live = frameAttr(el),
            !live.isEmpty,
            live.origin.x.isFinite, live.origin.y.isFinite,
            live.width.isFinite, live.height.isFinite {
-            return CGPoint(x: live.midX, y: live.midY)
+            return (CGPoint(x: live.midX, y: live.midY), nil)
         }
-        return snap?.center
+        guard let snap else { return (nil, nil) }
+        let pt = snap.center
+        if let hit = hitTestElementDetailed(at: pt),
+           Self.cachedCenterStillMatches(
+               snapshotRole: snap.role,
+               snapshotTitle: snap.title,
+               hitRole: hit.role,
+               hitTitle: hit.title
+           ) {
+            return (pt, nil)
+        }
+        return (nil, "AX #\(snap.id) is gone: the screen changed since it was listed. Re-check the screen and use a current id or x/y.")
     }
 
     private func isSecureField(_ el: AXUIElement, snap: AXNodeSnapshot?) -> Bool {

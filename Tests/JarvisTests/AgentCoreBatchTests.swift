@@ -54,3 +54,96 @@ final class AgentCoreBatchTests: XCTestCase {
         ))
     }
 }
+
+/// Targets given as an element id, and clicks that fall back to a remembered position.
+final class AgentCoreTargetTests: XCTestCase {
+
+    private func node(id: Int = 7, role: String = "Button", title: String = "Send") -> AXNodeSnapshot {
+        AXNodeSnapshot(id: id, role: role, title: title, value: nil, x: 600, y: 400, w: 80, h: 30)
+    }
+
+    private func frame() -> CapturedFrame {
+        CapturedFrame(
+            jpegData: Data(),
+            logicalBounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            encodedSize: CGSize(width: 1024, height: 665),
+            dHash: 0,
+            captureMs: 1,
+            isWindowCrop: false,
+            redactedCount: 0,
+            cursorInImage: nil
+        )
+    }
+
+    func testClickWithAnIDBecomesAnAccessibilityPress() {
+        let step = ActionStep(op: "click", id: 7, label: "Send")
+        let resolved = JarvisOrchestrator.resolveIDTargetedPointerAction(step, node: node(), frame: frame())
+        XCTAssertEqual(resolved.op, "ax_press")
+        XCTAssertEqual(resolved.id, 7)
+        XCTAssertEqual(resolved.label, "Send")
+        XCTAssertNil(resolved.x)
+        // Even when the id is not in the cache the step is routed to ax_press, which reports it clearly.
+        let unknown = JarvisOrchestrator.resolveIDTargetedPointerAction(step, node: nil, frame: frame())
+        XCTAssertEqual(unknown.op, "ax_press")
+    }
+
+    func testOtherPointerOpsAimAtTheElementCentreInModelSpace() throws {
+        let step = ActionStep(op: "double_click", id: 7)
+        let resolved = JarvisOrchestrator.resolveIDTargetedPointerAction(step, node: node(), frame: frame())
+        XCTAssertEqual(resolved.op, "double_click")
+        // Centre (640, 415) in logical points, projected into the 1024 px wide screenshot.
+        let scale = 1024.0 / 1512.0
+        XCTAssertEqual(try XCTUnwrap(resolved.x), 640.0 * scale, accuracy: 1.0)
+        XCTAssertEqual(try XCTUnwrap(resolved.y), 415.0 * (665.0 / 982.0), accuracy: 1.0)
+
+        // Without a screenshot the model works in logical points already.
+        let noFrame = JarvisOrchestrator.resolveIDTargetedPointerAction(ActionStep(op: "hover", id: 7), node: node(), frame: nil)
+        XCTAssertEqual(noFrame.x, 640)
+        XCTAssertEqual(noFrame.y, 415)
+
+        // Normalized coordinate models get normalized values.
+        let normalized = JarvisOrchestrator.resolveIDTargetedPointerAction(
+            ActionStep(op: "right_click", id: 7), node: node(), frame: frame(), coordinateSpace: .normalized1000
+        )
+        XCTAssertEqual(try XCTUnwrap(normalized.x), 640.0 / 1512.0 * 1000.0, accuracy: 2.0)
+    }
+
+    func testStepsWithCoordinatesOrWithoutAnIDAreLeftAlone() {
+        let withCoords = ActionStep(op: "click", id: 7, x: 10, y: 20)
+        XCTAssertEqual(JarvisOrchestrator.resolveIDTargetedPointerAction(withCoords, node: node(), frame: frame()).op, "click")
+        let noTarget = ActionStep(op: "click")
+        XCTAssertEqual(JarvisOrchestrator.resolveIDTargetedPointerAction(noTarget, node: nil, frame: frame()).op, "click")
+        let unknownID = ActionStep(op: "hover", id: 99)
+        let unresolved = JarvisOrchestrator.resolveIDTargetedPointerAction(unknownID, node: nil, frame: frame())
+        XCTAssertNil(unresolved.x)
+        XCTAssertTrue(JarvisOrchestrator.missingPointerTargetDetail(for: unresolved).contains("#99"))
+        XCTAssertTrue(JarvisOrchestrator.missingPointerTargetDetail(for: noTarget).contains("missing x/y"))
+        // Typing steps carry an id for ax_set_value and must never be rewritten.
+        let typing = ActionStep(op: "ax_set_value", id: 7, text: "hi")
+        XCTAssertEqual(JarvisOrchestrator.resolveIDTargetedPointerAction(typing, node: node(), frame: frame()).op, "ax_set_value")
+    }
+
+    func testARememberedCentreIsOnlyClickedWhenTheSameElementIsStillThere() {
+        // Same control (hit-test lands on the label inside the button).
+        XCTAssertTrue(AccessibilityEngine.cachedCenterStillMatches(
+            snapshotRole: "Button", snapshotTitle: "Send", hitRole: "AXStaticText", hitTitle: "Send"
+        ))
+        XCTAssertTrue(AccessibilityEngine.cachedCenterStillMatches(
+            snapshotRole: "Button", snapshotTitle: "Send message", hitRole: "AXButton", hitTitle: "send"
+        ))
+        // After a re-render a different control sits at the old spot: refuse.
+        XCTAssertFalse(AccessibilityEngine.cachedCenterStillMatches(
+            snapshotRole: "Button", snapshotTitle: "Send", hitRole: "AXButton", hitTitle: "Delete"
+        ))
+        XCTAssertFalse(AccessibilityEngine.cachedCenterStillMatches(
+            snapshotRole: "Button", snapshotTitle: "Send", hitRole: "AXGroup", hitTitle: ""
+        ))
+        // Untitled elements must at least keep their role.
+        XCTAssertTrue(AccessibilityEngine.cachedCenterStillMatches(
+            snapshotRole: "Button", snapshotTitle: "", hitRole: "AXButton", hitTitle: "anything"
+        ))
+        XCTAssertFalse(AccessibilityEngine.cachedCenterStillMatches(
+            snapshotRole: "Button", snapshotTitle: "", hitRole: "AXLink", hitTitle: ""
+        ))
+    }
+}

@@ -4706,6 +4706,39 @@ public final class JarvisOrchestrator {
         return frame?.toLogicalPoint(modelX: x, modelY: y, space: coordinateSpace) ?? CGPoint(x: x, y: y)
     }
 
+    private nonisolated static let idTargetablePointerOps: Set<String> = ["click", "double_click", "right_click", "hover"]
+
+    /// Models often answer with the element `id` from the accessibility list instead of coordinates.
+    /// A plain `click {id}` becomes `ax_press {id}` (pressed through the live element, checked by SafetyGate
+    /// against its real title). Other pointer ops are aimed at the element's centre in the model's own
+    /// coordinate space. Steps that already carry x/y, or whose id is unknown, are returned unchanged.
+    nonisolated static func resolveIDTargetedPointerAction(
+        _ action: ActionStep,
+        node: AXNodeSnapshot?,
+        frame: CapturedFrame?,
+        coordinateSpace: ModelCoordinateSpace = .pixels
+    ) -> ActionStep {
+        guard idTargetablePointerOps.contains(action.op),
+              action.x == nil || action.y == nil,
+              action.id != nil else {
+            return action
+        }
+        if action.op == "click" {
+            return action.retargeted(op: "ax_press", x: nil, y: nil)
+        }
+        guard let node else { return action }
+        let center = node.center
+        guard let frame else {
+            return action.retargeted(op: action.op, x: Double(center.x), y: Double(center.y))
+        }
+        guard frame.logicalBounds.contains(center),
+              let img = frame.toImagePoint(logicalPoint: center), img.x.isFinite, img.y.isFinite else {
+            return action
+        }
+        let model = frame.toModelPoint(imagePoint: img, space: coordinateSpace)
+        return action.retargeted(op: action.op, x: Double(model.x), y: Double(model.y))
+    }
+
     private nonisolated static func dragEndLogicalPoint(
         for action: ActionStep,
         frame: CapturedFrame?,
@@ -4831,10 +4864,16 @@ public final class JarvisOrchestrator {
             var lastClickPreWindowFrame: CGRect? = nil
             var lastClickChangedNothing = false
 
-            for await action in stream {
+            for await rawAction in stream {
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
                 }
+                let action = JarvisOrchestrator.resolveIDTargetedPointerAction(
+                    rawAction,
+                    node: rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
+                    frame: frame,
+                    coordinateSpace: coordinateSpace
+                )
                 if !orchestrator.steeringQueue.isEmpty {
                     haltedForPostStream = true
                     break
@@ -5267,12 +5306,18 @@ public final class JarvisOrchestrator {
             }
         }
 
-        for (idx, action) in actions.enumerated() {
+        for (idx, rawAction) in actions.enumerated() {
             if !isTaskStillCurrent(taskID) { break }
             if !steeringQueue.isEmpty {
                 log.append("Paused remaining batch steps to apply live user steering")
                 break
             }
+            let action = Self.resolveIDTargetedPointerAction(
+                rawAction,
+                node: rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
+                frame: frame,
+                coordinateSpace: coordinateSpace
+            )
 
             if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {
                 log.append("PAUSED: macOS Secure Input (password field) is active.")
@@ -6012,7 +6057,9 @@ public final class JarvisOrchestrator {
             return SingleExecResult("OCR did not find '\(target)'", failed: true)
 
         case "hover":
-            guard let x = a.x, let y = a.y else { return SingleExecResult("missing x/y", failed: true) }
+            guard let x = a.x, let y = a.y else {
+                return SingleExecResult(Self.missingPointerTargetDetail(for: a), failed: true)
+            }
             let pt = mapPoint(x, y)
             if StatusPillController.shared.overlapsActiveConfirmation(pt) {
                 return SingleExecResult("Blocked hover overlapping active confirmation card", failed: true)
@@ -6038,7 +6085,9 @@ public final class JarvisOrchestrator {
             return SingleExecResult("hovered \(formatFeedbackPoint(pt, submittedX: a.x, submittedY: a.y))")
 
         case "click", "double_click", "right_click":
-            guard let x = a.x, let y = a.y else { return SingleExecResult("missing x/y", failed: true) }
+            guard let x = a.x, let y = a.y else {
+                return SingleExecResult(Self.missingPointerTargetDetail(for: a), failed: true)
+            }
             let pt = mapPoint(x, y)
             if StatusPillController.shared.overlapsActiveConfirmation(pt) {
                 return SingleExecResult("Blocked \(a.op) overlapping active confirmation card", failed: true)
@@ -6254,6 +6303,14 @@ public final class JarvisOrchestrator {
         default:
             return SingleExecResult("unknown op '\(a.op)' (use top-level 'annotate' array to draw on screen)", failed: true)
         }
+    }
+
+    /// Why a pointer step could not run without x/y: an `id` that is no longer listed, or no target at all.
+    nonisolated static func missingPointerTargetDetail(for action: ActionStep) -> String {
+        if let id = action.id {
+            return "element #\(id) is not in the current accessibility list (ids change every turn). Use a current id, a label, or x/y."
+        }
+        return "missing x/y (or an element id)"
     }
 
     // MARK: - Helpers & Routing

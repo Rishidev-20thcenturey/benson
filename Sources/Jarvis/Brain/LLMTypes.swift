@@ -375,6 +375,43 @@ public struct ActionStep: Codable, Sendable {
     }
 }
 
+public extension ActionStep {
+    /// The same step with a different op and pointer target (used when a target is resolved at execution time).
+    func retargeted(op newOp: String, x newX: Double?, y newY: Double?) -> ActionStep {
+        ActionStep(
+            op: newOp,
+            id: id,
+            x: newX,
+            y: newY,
+            end_x: end_x,
+            end_y: end_y,
+            dx: dx,
+            dy: dy,
+            text: text,
+            key: key,
+            keys: keys,
+            target: target,
+            url: url,
+            query: query,
+            script: script,
+            command: command,
+            ms: ms,
+            label: label,
+            width: width,
+            height: height,
+            steps: steps,
+            condition: condition,
+            then_command: then_command,
+            kind: kind,
+            color: color,
+            persist: persist,
+            ax_id: ax_id,
+            target_text: target_text,
+            end_target_text: end_target_text
+        )
+    }
+}
+
 public struct ModelPlanResponse: Codable, Sendable {
     public let say: String?
     public let annotate: [PlanAnnotation]?
