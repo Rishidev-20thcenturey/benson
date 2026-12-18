@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using Benson.Core.Audio;
+using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Networking;
 using Benson.Core.Security;
@@ -303,6 +304,53 @@ public sealed class SttAccuracyTests
         Assert.That(UpdateChecker.ExtractNewerTag(Encoding.UTF8.GetBytes("{\"tag_name\":\"v0.6\",\"draft\":false,\"prerelease\":true}"), "0.5.0"), Is.Null);
         Assert.That(UpdateChecker.ExtractNewerTag(Encoding.UTF8.GetBytes("{\"tag_name\":\"v0.6\",\"draft\":true,\"prerelease\":false}"), "0.5.0"), Is.Null);
         Assert.That(UpdateChecker.ExtractNewerTag(Encoding.UTF8.GetBytes("{\"tag_name\":\"v0.5\",\"draft\":false,\"prerelease\":false}"), "0.5.0"), Is.Null);
+    }
+
+    [Test]
+    public void V051_DrawingAutoClear_PreOpen_LabelTrim_And_Clarification()
+    {
+        var tmpSettings = Path.Combine(Path.GetTempPath(), $"benson-v051-{Guid.NewGuid():N}.json");
+        var tmpLog = Path.Combine(Path.GetTempPath(), $"benson-v051-{Guid.NewGuid():N}.log");
+        try
+        {
+            var secrets = new InMemorySecretStore();
+            var state = new AppState(secrets, settingsPath: tmpSettings, eventsLogPath: tmpLog);
+            var box = new HUDDrawing(Guid.NewGuid(), HUDDrawingKind.Box, 10, 10, 60, 40, 50, 30, "Test", "#63B3FF", Persist: true);
+
+            state.AddDrawings([box], ownerPid: 1001);
+            state.HandleForegroundAppChanged(activePid: 9999, ownPid: 9999);
+            Assert.That(state.Drawings.Count, Is.EqualTo(1));
+            state.HandleForegroundAppChanged(activePid: 1001, ownPid: 9999);
+            Assert.That(state.Drawings.Count, Is.EqualTo(1));
+            state.HandleForegroundAppChanged(activePid: 2002, ownPid: 9999);
+            Assert.That(state.Drawings.Count, Is.EqualTo(0));
+
+            state.SetDrawings([box], ownerPid: 1001);
+            state.HandleForegroundAppChanged(activePid: 1001, terminatedPid: 1001, ownPid: 9999);
+            Assert.That(state.Drawings.Count, Is.EqualTo(0));
+
+            Assert.That(VoiceCommandParsers.IsEarlybirdConfidentForSpeculativePreOpen(null), Is.True);
+            var lowConf = new EarlybirdUpdate(0.5, "go to notes", [new EarlybirdWord("go", 0.9f), new EarlybirdWord("notes", 0.13f)], []);
+            Assert.That(VoiceCommandParsers.IsEarlybirdConfidentForSpeculativePreOpen(lowConf), Is.False);
+            var highConf = new EarlybirdUpdate(0.5, "open youtube", [new EarlybirdWord("open", 0.92f), new EarlybirdWord("youtube", 0.88f)], []);
+            Assert.That(VoiceCommandParsers.IsEarlybirdConfidentForSpeculativePreOpen(highConf), Is.True);
+            Assert.That(VoiceCommandParsers.ExtractSpeculativeTarget("go to google flights to london"), Is.Null);
+
+            const string flightLabel = "Recommended: Kenya Airways is cheapest ZAR 14,797 but 2 stops; KLM 1-stop ZAR 14,945";
+            Assert.That(OrchestratorHelpers.TrimDrawingLabel(flightLabel), Is.EqualTo(flightLabel));
+            Assert.That(
+                OrchestratorHelpers.TrimDrawingLabel("Recommended flight is KLM at ZAR 14,945 with one short stop", maxLength: 36),
+                Is.EqualTo("Recommended flight is KLM at ZAR\u2026"));
+
+            Assert.That(OrchestratorHelpers.LooksLikeClarificationOrWait("Which dates should I search?"), Is.True);
+            Assert.That(OrchestratorHelpers.LooksLikeClarificationOrWait("I am waiting for your dates."), Is.True);
+            Assert.That(OrchestratorHelpers.LooksLikeClarificationOrWait("Opened YouTube."), Is.False);
+        }
+        finally
+        {
+            try { File.Delete(tmpSettings); } catch { }
+            try { File.Delete(tmpLog); } catch { }
+        }
     }
 
     [Test]

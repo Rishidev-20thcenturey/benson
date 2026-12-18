@@ -61,6 +61,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private OnboardingWindow? _onboarding;
 
     private readonly WpfThreading.DispatcherTimer _memoryPollTimer;
+    private readonly WpfThreading.DispatcherTimer _drawingWatchTimer;
     private WpfThreading.DispatcherTimer? _firstRunTimer;
 
     private string _lastLiveBufferKey = string.Empty;
@@ -258,6 +259,24 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             }
         };
 
+        _drawingWatchTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(350)
+        };
+        _drawingWatchTimer.Tick += (_, _) =>
+        {
+            if (_disposed || _state.Drawings.Count == 0)
+            {
+                _drawingWatchTimer.Stop();
+                return;
+            }
+            try
+            {
+                _state.HandleForegroundAppChanged(_ax.GetFrontmostApp().Pid, ownPid: Environment.ProcessId);
+            }
+            catch { }
+        };
+
         WireEvents();
     }
 
@@ -339,6 +358,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private void WireEvents()
     {
         _state.RegionLuminanceSampler = rect => _vision.RegionLuminance(rect);
+        _state.GetFrontmostPid = () => { try { return _ax.GetFrontmostApp().Pid; } catch { return 0; } };
+        _state.DrawingsChanged += OnDrawingsChanged;
         _state.ReplySpeakRequested += OnReplySpeakRequested;
         _state.VoiceReplyDisabled += OnVoiceReplyDisabled;
         _state.PropertyChanged += OnAppStatePropertyChanged;
@@ -397,6 +418,8 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private void UnwireEvents()
     {
         _state.RegionLuminanceSampler = null;
+        _state.GetFrontmostPid = null;
+        _state.DrawingsChanged -= OnDrawingsChanged;
         _state.ReplySpeakRequested -= OnReplySpeakRequested;
         _state.VoiceReplyDisabled -= OnVoiceReplyDisabled;
         _state.PropertyChanged -= OnAppStatePropertyChanged;
@@ -863,6 +886,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         _disposed = true;
 
         try { _memoryPollTimer.Stop(); } catch { }
+        try { _drawingWatchTimer.Stop(); } catch { }
         try { _firstRunTimer?.Stop(); _firstRunTimer = null; } catch { }
         UnwireEvents();
 
@@ -915,5 +939,24 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     public void Dispose()
     {
         CleanupResources();
+    }
+
+    private void OnDrawingsChanged()
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
+        void Sync()
+        {
+            if (_disposed) return;
+            if (_state.Drawings.Count > 0)
+            {
+                if (!_drawingWatchTimer.IsEnabled) _drawingWatchTimer.Start();
+            }
+            else if (_drawingWatchTimer.IsEnabled)
+            {
+                _drawingWatchTimer.Stop();
+            }
+        }
+        if (_dispatcher.CheckAccess()) Sync();
+        else _dispatcher.BeginInvoke(Sync);
     }
 }

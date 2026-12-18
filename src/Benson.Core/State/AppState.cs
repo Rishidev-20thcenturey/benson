@@ -168,6 +168,8 @@ public sealed class AppState : INotifyPropertyChanged
     public PopoverMetricsState PopoverMetrics { get; } = new();
     public CursorOverlayState CursorOverlay { get; } = new();
     public Func<RectD, double?>? RegionLuminanceSampler { get; set; }
+    public Func<int>? GetFrontmostPid { get; set; }
+    private int _drawingsOwnerPid;
 
     public AppState(ISecretStore secrets, bool earlybirdAvailable = false, string? settingsPath = null, string? eventsLogPath = null)
     {
@@ -568,8 +570,29 @@ public sealed class AppState : INotifyPropertyChanged
 
     public void DismissReply() => HideReply();
 
-    public void SetDrawings(IReadOnlyList<HUDDrawing> items, double ephemeralFadeSeconds = DefaultDrawingFadeSeconds)
+    private int SafeGetFrontmostPid()
     {
+        try { return GetFrontmostPid?.Invoke() ?? 0; }
+        catch { return 0; }
+    }
+
+    public void SetDrawings(
+        IReadOnlyList<HUDDrawing> items,
+        double ephemeralFadeSeconds = DefaultDrawingFadeSeconds,
+        int? ownerPid = null,
+        bool trackOwner = true)
+    {
+        if (items.Count == 0 || !trackOwner)
+        {
+            _drawingsOwnerPid = 0;
+        }
+        else
+        {
+            int own = Environment.ProcessId;
+            int resolved = ownerPid ?? SafeGetFrontmostPid();
+            if (resolved > 0 && resolved != own)
+                _drawingsOwnerPid = resolved;
+        }
         Drawings = items;
         _drawingsHideCts?.Cancel();
         _drawingsFadeAt = DateTimeOffset.MinValue;
@@ -577,7 +600,11 @@ public sealed class AppState : INotifyPropertyChanged
             ScheduleEphemeralDrawingsFade(ephemeralFadeSeconds);
     }
 
-    public void AddDrawings(IReadOnlyList<HUDDrawing> items, double ephemeralFadeSeconds = DefaultDrawingFadeSeconds)
+    public void AddDrawings(
+        IReadOnlyList<HUDDrawing> items,
+        double ephemeralFadeSeconds = DefaultDrawingFadeSeconds,
+        int? ownerPid = null,
+        bool trackOwner = true)
     {
         if (items.Count == 0) return;
         var combined = new List<HUDDrawing>(Drawings.Count + items.Count);
@@ -585,7 +612,7 @@ public sealed class AppState : INotifyPropertyChanged
         combined.AddRange(items);
         if (combined.Count > 24)
             combined.RemoveRange(0, combined.Count - 24);
-        SetDrawings(combined, ephemeralFadeSeconds);
+        SetDrawings(combined, ephemeralFadeSeconds, ownerPid, trackOwner);
     }
 
     public void ExtendEphemeralDrawings(double fadeSeconds)
@@ -611,7 +638,9 @@ public sealed class AppState : INotifyPropertyChanged
                 if (!cts.IsCancellationRequested)
                 {
                     _drawingsFadeAt = DateTimeOffset.MinValue;
-                    Drawings = Drawings.Where(d => d.Persist).ToList();
+                    var remaining = Drawings.Where(d => d.Persist).ToList();
+                    if (remaining.Count == 0) _drawingsOwnerPid = 0;
+                    Drawings = remaining;
                 }
             }
             catch (OperationCanceledException) { }
@@ -622,8 +651,9 @@ public sealed class AppState : INotifyPropertyChanged
     {
         _drawingsHideCts?.Cancel();
         _drawingsFadeAt = DateTimeOffset.MinValue;
-        if (Drawings.Count == 0) return;
+        if (Drawings.Count == 0) { _drawingsOwnerPid = 0; return; }
         var remaining = Drawings.Where(d => d.Persist).ToList();
+        if (remaining.Count == 0) _drawingsOwnerPid = 0;
         if (remaining.Count != Drawings.Count)
             Drawings = remaining;
     }
@@ -632,8 +662,28 @@ public sealed class AppState : INotifyPropertyChanged
     {
         _drawingsHideCts?.Cancel();
         _drawingsFadeAt = DateTimeOffset.MinValue;
+        _drawingsOwnerPid = 0;
         if (Drawings.Count > 0)
             Drawings = [];
+    }
+
+    /// <summary>
+    /// Auto-clears on-screen annotations when the app they were drawn on loses focus or exits (ignoring Benson itself).
+    /// </summary>
+    public void HandleForegroundAppChanged(int activePid, int? terminatedPid = null, int? ownPid = null)
+    {
+        int owner = _drawingsOwnerPid;
+        if (Drawings.Count == 0 || owner <= 0) return;
+        if (terminatedPid is > 0 && terminatedPid.Value == owner)
+        {
+            ClearDrawings();
+            return;
+        }
+        int selfPid = ownPid ?? Environment.ProcessId;
+        if (activePid > 0 && activePid != selfPid && activePid != owner)
+        {
+            ClearDrawings();
+        }
     }
 
     public bool IsDemoRunning { get; private set; }
@@ -669,7 +719,8 @@ public sealed class AppState : INotifyPropertyChanged
                     "#63B3FF",
                     Persist: false)
             ],
-            ephemeralFadeSeconds: 7.5);
+            ephemeralFadeSeconds: 7.5,
+            trackOwner: false);
         ShowReply(
             "Offline Demo\nThis is how Benson highlights regions on screen and displays live answers. Add an API key in Settings whenever you are ready.",
             autoHideAfter: 6.5,

@@ -1086,13 +1086,14 @@ public sealed class WakeAndSttController : IDisposable
         SpeculativeTarget? emitted = null;
         lock (_stateLock)
         {
-            if (!_isCommandActive || _isSteeringCapture || _isLiveDictating || _hasFiredSpeculativeTarget || _latestCommandText.Length == 0)
+            if (!_isCommandActive || _isSteeringCapture || _isLiveDictating || _hasFiredSpeculativeTarget || _latestCommandText.Length == 0 ||
+                !VoiceCommandParsers.IsEarlybirdConfidentForSpeculativePreOpen(update))
                 return;
 
             var confident = new List<string>(update.Guess.Count);
             foreach (var g in update.Guess)
             {
-                if (g.Confidence < 0.70f) break;
+                if (g.Confidence < 0.85f) break;
                 if (!string.IsNullOrWhiteSpace(g.Text)) confident.Add(g.Text);
             }
             if (confident.Count == 0) return;
@@ -1416,7 +1417,8 @@ public sealed class WakeAndSttController : IDisposable
                         }
                     }
 
-                    if (!_isSteeringCapture && !_isLiveDictating && !_isLiveScrollingPure && !_hasFiredSpeculativeTarget)
+                    if (!_isSteeringCapture && !_isLiveDictating && !_isLiveScrollingPure && !_hasFiredSpeculativeTarget &&
+                        VoiceCommandParsers.IsEarlybirdConfidentForSpeculativePreOpen(_latestEarlybirdUpdate))
                     {
                         var target = VoiceCommandParsers.ExtractSpeculativeTarget(cmd);
                         if (target is not null)
@@ -1580,7 +1582,8 @@ public sealed class WakeAndSttController : IDisposable
             {
                 ProcessLiveScrollPartialLocked(_latestCommandText, baseline.Length == 0 ? _latestCommandText : baseline, _lastCommandChangedAt, events);
             }
-            if (!_isLiveDictating && !_isLiveScrollingPure)
+            if (!_isLiveDictating && !_isLiveScrollingPure &&
+                VoiceCommandParsers.IsEarlybirdConfidentForSpeculativePreOpen(_latestEarlybirdUpdate))
             {
                 var target = VoiceCommandParsers.ExtractSpeculativeTarget(_latestCommandText);
                 if (target is not null)

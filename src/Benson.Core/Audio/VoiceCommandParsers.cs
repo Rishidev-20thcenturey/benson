@@ -1210,6 +1210,25 @@ public static class VoiceCommandParsers
         return true;
     }
 
+    private static readonly HashSet<string> GoogleSubProducts = new(StringComparer.Ordinal)
+    {
+        "flights", "maps", "docs", "sheets", "slides", "drive", "calendar",
+        "meet", "mail", "translate", "scholar", "news", "photos", "keep",
+        "store", "tv", "music", "books", "pay", "cloud", "classroom", "finance"
+    };
+
+    /// <summary>
+    /// Gates mid-speech speculative pre-opening so low-confidence Earlybird partial drafts
+    /// do not jump focus away before the user finishes speaking. Returns true when Earlybird is inactive.
+    /// </summary>
+    public static bool IsEarlybirdConfidentForSpeculativePreOpen(EarlybirdUpdate? update)
+    {
+        if (update is null) return true;
+        int count = update.Words.Count;
+        if (count < 2) return false;
+        return update.Words[count - 1].Confidence >= 0.80f && update.Words[count - 2].Confidence >= 0.80f;
+    }
+
     public static SpeculativeTarget? ExtractSpeculativeTarget(string raw)
     {
         var low = (raw ?? string.Empty).ToLowerInvariant().Trim();
@@ -1232,8 +1251,15 @@ public static class VoiceCommandParsers
             int spaceIdx = candidate.IndexOf(' ');
             if (spaceIdx >= 2)
             {
-                resolved = ResolveSiteOrAppTarget(candidate[..spaceIdx]);
-                if (resolved is not null) return resolved;
+                var firstWord = candidate[..spaceIdx];
+                var rest = candidate[(spaceIdx + 1)..].TrimStart();
+                int nextSpace = rest.IndexOf(' ');
+                var secondWord = nextSpace >= 0 ? rest[..nextSpace] : rest;
+                if (!(firstWord == "google" && GoogleSubProducts.Contains(secondWord)))
+                {
+                    resolved = ResolveSiteOrAppTarget(firstWord);
+                    if (resolved is not null) return resolved;
+                }
             }
         }
 

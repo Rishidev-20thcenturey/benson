@@ -366,11 +366,20 @@ public static class OrchestratorHelpers
                low.Contains("teach me how", StringComparison.Ordinal);
     }
 
+    public static bool LooksLikeClarificationOrWait(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (text.Contains('?')) return true;
+        var low = text.ToLowerInvariant();
+        string[] cues = ["waiting", "let me know", "tell me", "what date", "missing", "invalid", "step limit"];
+        return cues.Any(c => low.Contains(c, StringComparison.Ordinal));
+    }
+
     public static bool ShouldDisplayReply(string text, bool actionsRan, bool hasDrawings)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         if (!actionsRan || hasDrawings) return true;
-        if (text.Contains('?')) return true;
+        if (LooksLikeClarificationOrWait(text)) return true;
         var low = text.ToLowerInvariant();
         string[] errorCues = ["couldn't", "could not", "unable", "failed", "error", "need ", "please ", "which ", "sorry", "not found", "password", "blocked"];
         return errorCues.Any(c => low.Contains(c, StringComparison.Ordinal));
@@ -820,7 +829,7 @@ public static class OrchestratorHelpers
                 }
             }
 
-            string? safeLabel = a.Label is not null ? Truncate(PrivacyRedactor.RedactText(a.Label), 80) : null;
+            string? safeLabel = a.Label is not null ? TrimDrawingLabel(PrivacyRedactor.RedactText(a.Label)) : null;
             list.Add(new HUDDrawing(
                 Guid.NewGuid(),
                 kind,
@@ -852,6 +861,28 @@ public static class OrchestratorHelpers
             }
         }
         return set;
+    }
+
+    /// <summary>
+    /// Trims a HUD drawing label cleanly at a word boundary so prices/words are not chopped in half.
+    /// </summary>
+    public static string TrimDrawingLabel(string raw, int maxLength = 120)
+    {
+        var trimmed = (raw ?? string.Empty).Trim();
+        if (maxLength < 4 || trimmed.Length <= maxLength) return trimmed;
+        int cutoff = maxLength - 1;
+        string slice = trimmed[..cutoff];
+        if (!char.IsWhiteSpace(trimmed[cutoff]))
+        {
+            int spaceIdx = -1;
+            for (int i = slice.Length - 1; i >= 0; i--)
+            {
+                if (char.IsWhiteSpace(slice[i])) { spaceIdx = i; break; }
+            }
+            if (spaceIdx >= maxLength / 2)
+                slice = slice[..spaceIdx];
+        }
+        return slice.TrimEnd(' ', '\t', '\r', '\n', ',', ';', ':', '-') + "\u2026";
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];

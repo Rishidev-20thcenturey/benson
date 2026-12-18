@@ -97,6 +97,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly KeyRowControls _openAIKeyRow;
     private readonly WpfControls.StackPanel _customKeyCardPanel;
     private readonly KeyRowControls _customKeyCardRow;
+    private readonly WpfControls.TextBlock _providerCompatNote;
     private readonly WpfControls.TextBlock _keyStatusNote;
     private readonly Dictionary<ReasoningEffortLevel, WpfControls.Button> _effortButtons = [];
 
@@ -281,7 +282,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         contentStack.Children.Add(sessionBar);
 
         // 3. API Keys card
-        var apiCard = BuildApiCard(out _modelBadge, out _modelBadgeText, out _anthropicKeyRow, out _openAIKeyRow, out _customKeyCardPanel, out _customKeyCardRow, out _keyStatusNote);
+        var apiCard = BuildApiCard(out _modelBadge, out _modelBadgeText, out _anthropicKeyRow, out _openAIKeyRow, out _customKeyCardPanel, out _customKeyCardRow, out _providerCompatNote, out _keyStatusNote);
         apiCard.Margin = new Wpf.Thickness(0, 0, 0, 10);
         contentStack.Children.Add(apiCard);
 
@@ -568,16 +569,38 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             {
                 _modelBadgeText.Text = "Claude Haiku 5.5";
                 _modelBadge.Background = WpfHelpers.HexBrush("#243A9BFF");
+                _providerCompatNote.Visibility = Wpf.Visibility.Collapsed;
             }
             else if (provider == LLMProviderChoice.OpenAI)
             {
-                _modelBadgeText.Text = "GPT-6 Luna";
+                _modelBadgeText.Text = "GPT-6 Luna \u00B7 Experimental";
                 _modelBadge.Background = WpfHelpers.HexBrush("#18FFFFFF");
+                _providerCompatNote.Text = "Experimental \u00B7 Tuned for Claude Haiku 5.5; OpenAI may miss more clicks.";
+                _providerCompatNote.Visibility = Wpf.Visibility.Visible;
             }
             else
             {
-                _modelBadgeText.Text = string.IsNullOrWhiteSpace(_appState.CustomModelId) ? _appState.CustomBaseUrl : _appState.CustomModelId;
+                var customUrl = _appState.CustomBaseUrl ?? string.Empty;
+                var customModel = _appState.CustomModelId ?? string.Empty;
+                _modelBadgeText.Text = string.IsNullOrWhiteSpace(customModel) ? customUrl : customModel;
                 _modelBadge.Background = WpfHelpers.HexBrush("#18FFFFFF");
+                bool isGemini = customUrl.Contains("googleapis.com", StringComparison.OrdinalIgnoreCase)
+                    || customUrl.Contains("gemini", StringComparison.OrdinalIgnoreCase)
+                    || customModel.Contains("gemini", StringComparison.OrdinalIgnoreCase);
+                if (isGemini)
+                {
+                    _providerCompatNote.Text = "Gemini isn't supported as the main brain yet (it uses 0-1000 coords instead of exact pixels). Use Claude Haiku 5.5.";
+                    _providerCompatNote.Visibility = Wpf.Visibility.Visible;
+                }
+                else if (!customModel.Contains("haiku-5-5", StringComparison.OrdinalIgnoreCase))
+                {
+                    _providerCompatNote.Text = "Experimental \u00B7 Tuned for Claude Haiku 5.5 (on OpenRouter, pick anthropic/claude-haiku-5-5).";
+                    _providerCompatNote.Visibility = Wpf.Visibility.Visible;
+                }
+                else
+                {
+                    _providerCompatNote.Visibility = Wpf.Visibility.Collapsed;
+                }
             }
 
             UpdateKeyRow(_anthropicKeyRow, _appState.HasAnthropicKey, "sk-ant-...");
@@ -1001,6 +1024,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out KeyRowControls openAIRow,
         out WpfControls.StackPanel customPanel,
         out KeyRowControls customRow,
+        out WpfControls.TextBlock providerCompatNote,
         out WpfControls.TextBlock keyNote)
     {
         var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
@@ -1011,8 +1035,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         var providers = new[]
         {
             (LLMProviderChoice.Anthropic, "Anthropic"),
-            (LLMProviderChoice.OpenAI, "OpenAI"),
-            (LLMProviderChoice.Custom, "Custom")
+            (LLMProviderChoice.OpenAI, "OpenAI (Beta)"),
+            (LLMProviderChoice.Custom, "Custom (Beta)")
         };
         for (int i = 0; i < providers.Length; i++)
         {
@@ -1094,6 +1118,16 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         stack.Children.Add(anthropicRow.Row);
         stack.Children.Add(openAIRow.Row);
         stack.Children.Add(customPanel);
+
+        providerCompatNote = new WpfControls.TextBlock
+        {
+            FontSize = 10,
+            Foreground = WpfHelpers.AccentAmberBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(0, 5, 0, 0),
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        stack.Children.Add(providerCompatNote);
 
         keyNote = new WpfControls.TextBlock
         {
@@ -1543,7 +1577,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         // 1. Model & Speed
         var modelBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
         var (ucRow, ucCb, _) = MakeToggleRow(
-            "Use Local / Custom Endpoint (Vercel, Ollama, LM Studio, OpenRouter)",
+            "Use Local / Custom Endpoint (Experimental)",
             null,
             _appState.ProviderChoice == LLMProviderChoice.Custom,
             on => { if (!_isSyncing) _appState.ProviderChoice = on ? LLMProviderChoice.Custom : LLMProviderChoice.Anthropic; });

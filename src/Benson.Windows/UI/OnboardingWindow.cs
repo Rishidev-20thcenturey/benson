@@ -315,7 +315,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         var stack = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 18, 0, 0) };
         stack.Children.Add(MakeStepHeader(
             "Connect a model",
-            "Use your own API key, or point Benson at a local model."));
+            "Tuned for Claude Haiku 5.5. OpenAI and local models are experimental."));
 
         // Segmented control
         var segGrid = new WpfControls.Grid();
@@ -385,9 +385,10 @@ internal sealed class OnboardingWindow : Wpf.Window
             stack.Children.Add(modelCont);
             stack.Children.Add(new WpfControls.TextBlock
             {
-                Text = "No API key required for localhost endpoints (Ollama, LM Studio).",
-                FontSize = 11.5,
-                Foreground = WpfHelpers.TextMutedBrush,
+                Text = "Experimental. No API key needed for localhost (Ollama, LM Studio). Tuned for Claude Haiku 5.5; smaller local models miss clicks more often.",
+                FontSize = 11.2,
+                Foreground = WpfHelpers.AccentAmberBrush,
+                TextWrapping = Wpf.TextWrapping.Wrap,
                 Margin = new Wpf.Thickness(0, 8, 0, 0)
             });
         }
@@ -396,8 +397,8 @@ internal sealed class OnboardingWindow : Wpf.Window
             string name = _provider == LLMProviderChoice.Anthropic ? "Anthropic" : "OpenAI";
             string ph = _provider == LLMProviderChoice.Anthropic ? "sk-ant-api03-..." : "sk-proj-...";
             string hint = _provider == LLMProviderChoice.Anthropic
-                ? "Recommended. Uses Claude Haiku 5.5 by default."
-                : "Uses GPT-6 Luna by default with prompt caching.";
+                ? "Recommended. Benson is tuned for Claude Haiku 5.5."
+                : "Experimental. Uses GPT-6 Luna; Benson is tuned for Claude Haiku 5.5 and may miss more clicks on OpenAI.";
 
             stack.Children.Add(new WpfControls.TextBlock
             {
@@ -435,7 +436,8 @@ internal sealed class OnboardingWindow : Wpf.Window
             {
                 Text = hint,
                 FontSize = 11.5,
-                Foreground = WpfHelpers.TextMutedBrush,
+                Foreground = _provider == LLMProviderChoice.OpenAI ? WpfHelpers.AccentAmberBrush : WpfHelpers.TextMutedBrush,
+                TextWrapping = Wpf.TextWrapping.Wrap,
                 Margin = new Wpf.Thickness(0, 7, 0, 0)
             });
         }

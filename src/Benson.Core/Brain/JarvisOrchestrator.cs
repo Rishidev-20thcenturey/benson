@@ -987,6 +987,27 @@ public sealed class JarvisOrchestrator : IDisposable
         bool isMultiPart = !VoiceCommandParsers.IsSingleStepCommand(command);
         string activeUserCommand = command;
         bool pendingScrollSettle = shouldSettleScroll;
+        bool finishedWithOutcome = false;
+        string? lastUnsentSay = null;
+
+        void MarkMemoReplyShown(ConversationMessage target, string shownSay, string actionsPart)
+        {
+            var redacted = PrivacyRedactor.RedactText(shownSay);
+            var updatedText = string.IsNullOrEmpty(actionsPart)
+                ? $"Replied: {redacted}"
+                : $"Replied: {redacted} | {actionsPart}";
+            lock (_lock)
+            {
+                for (int i = _sessionMessages.Count - 1; i >= 0; i--)
+                {
+                    if (ReferenceEquals(_sessionMessages[i], target))
+                    {
+                        _sessionMessages[i] = new ConversationMessage(ConversationRole.Assistant, updatedText);
+                        break;
+                    }
+                }
+            }
+        }
 
         for (int turn = 1; turn <= MaxTurns; turn++)
         {
@@ -1346,13 +1367,11 @@ public sealed class JarvisOrchestrator : IDisposable
                 return;
             }
 
-            var safeSay = !string.IsNullOrWhiteSpace(plan.Say) ? PrivacyRedactor.RedactText(plan.Say) : null;
-            var memo = !string.IsNullOrWhiteSpace(safeSay)
-                ? $"Replied: {safeSay}"
-                : $"Ran: {string.Join(", ", plan.Actions.Select(a => a.Op))}";
+            var actionsMemo = plan.Actions.Count > 0 ? $"Ran: {string.Join(", ", plan.Actions.Select(a => a.Op))}" : string.Empty;
+            var memoMsg = new ConversationMessage(ConversationRole.Assistant, string.IsNullOrEmpty(actionsMemo) ? "Observed screen." : actionsMemo);
             lock (_lock)
             {
-                _sessionMessages.Add(new ConversationMessage(ConversationRole.Assistant, memo));
+                _sessionMessages.Add(memoMsg);
                 var compacted = OrchestratorHelpers.PruneAndCompact(_sessionMessages, _state.ScreenshotHistoryTurns);
                 _sessionMessages.Clear();
                 _sessionMessages.AddRange(compacted);
@@ -1381,16 +1400,24 @@ public sealed class JarvisOrchestrator : IDisposable
                     continue;
                 }
                 emptyObserveStreak++;
+                bool showedEmptyTurnSay = false;
                 if (!string.IsNullOrWhiteSpace(plan.Say))
                 {
+                    var trimmedSay = plan.Say.Trim();
                     PointD? anchor = drawings.Count > 0 ? new PointD(drawings[0].X, drawings[0].Y) : null;
-                    _state.ShowReply(plan.Say, 6.0, speak: true, anchor: anchor);
+                    double hideAfter = OrchestratorHelpers.LooksLikeClarificationOrWait(trimmedSay) ? 20.0 : 6.0;
+                    MarkMemoReplyShown(memoMsg, trimmedSay, actionsMemo);
+                    lastUnsentSay = null;
+                    _state.AppendLog($"Jarvis: {trimmedSay}");
+                    _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor);
+                    showedEmptyTurnSay = true;
                 }
                 else if (didStreamSay || _state.IsReplyStreaming)
                 {
                     _state.HideReply();
                 }
-                if (plan.Done || emptyObserveStreak >= 2) break;
+                if (plan.Done) { finishedWithOutcome = true; break; }
+                if (emptyObserveStreak >= 2) { if (showedEmptyTurnSay) finishedWithOutcome = true; break; }
                 forceScreenshot = true;
                 continue;
             }
@@ -1484,15 +1511,26 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (!string.IsNullOrWhiteSpace(plan.Say) &&
                     OrchestratorHelpers.ShouldDisplayReply(plan.Say, plan.Actions.Count > 0, drawings.Count > 0))
                 {
+                    var trimmedSay = plan.Say.Trim();
                     PointD? anchor = drawings.Count > 0 ? new PointD(drawings[0].X, drawings[0].Y) : null;
-                    _state.ShowReply(plan.Say, 6.0, speak: true, anchor: anchor);
+                    double hideAfter = OrchestratorHelpers.LooksLikeClarificationOrWait(trimmedSay) ? 20.0 : 6.0;
+                    MarkMemoReplyShown(memoMsg, trimmedSay, actionsMemo);
+                    lastUnsentSay = null;
+                    _state.AppendLog($"Jarvis: {trimmedSay}");
+                    _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor);
                 }
-                else if (didStreamSay || _state.IsReplyStreaming)
+                else
                 {
-                    _state.HideReply();
+                    if (!string.IsNullOrWhiteSpace(plan.Say))
+                        _state.AppendLog($"Jarvis (hidden): {OrchestratorHelpers.TrimDrawingLabel(plan.Say, 120)}");
+                    if (didStreamSay || _state.IsReplyStreaming)
+                        _state.HideReply();
                 }
+                finishedWithOutcome = true;
                 break;
             }
+
+            lastUnsentSay = !string.IsNullOrWhiteSpace(plan.Say) ? plan.Say.Trim() : null;
 
             if (didStreamSay || _state.IsReplyStreaming)
                 _state.HideReply();
@@ -1513,6 +1551,19 @@ public sealed class JarvisOrchestrator : IDisposable
             forceScreenshot = true;
             _state.Phase = JarvisPhase.Thinking;
             _state.LiveStatusText = "Checking screen";
+        }
+
+        if (!finishedWithOutcome && !ct.IsCancellationRequested)
+        {
+            var fallback = lastUnsentSay ?? "Stopped before finishing this step. Let me know if you want me to keep going.";
+            var safeFallback = PrivacyRedactor.RedactText(fallback);
+            lock (_lock)
+            {
+                _sessionMessages.Add(new ConversationMessage(ConversationRole.Assistant, $"Replied: {safeFallback}"));
+                _state.SessionTurnCount = _sessionMessages.Count;
+            }
+            _state.AppendLog($"Jarvis: {fallback}");
+            _state.ShowReply(fallback, 16.0, speak: true);
         }
 
         var undoSummary = _journal.FinishTask();
