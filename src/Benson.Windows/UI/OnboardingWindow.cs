@@ -318,7 +318,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         var stack = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 18, 0, 0) };
         stack.Children.Add(MakeStepHeader(
             "Connect a model",
-            "Tuned for Claude Haiku 5.5. OpenAI and local models are experimental."));
+            "Tuned best for Claude Haiku 5.5. Local models are experimental."));
 
         // Segmented control
         var segGrid = new WpfControls.Grid();
@@ -401,7 +401,7 @@ internal sealed class OnboardingWindow : Wpf.Window
             string ph = _provider == LLMProviderChoice.Anthropic ? "sk-ant-api03-..." : "sk-proj-...";
             string hint = _provider == LLMProviderChoice.Anthropic
                 ? "Recommended. Benson is tuned for Claude Haiku 5.5."
-                : "Experimental. Uses GPT-6 Luna; Benson is tuned for Claude Haiku 5.5 and may miss more clicks on OpenAI.";
+                : "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5.";
 
             stack.Children.Add(new WpfControls.TextBlock
             {
@@ -439,7 +439,7 @@ internal sealed class OnboardingWindow : Wpf.Window
             {
                 Text = hint,
                 FontSize = 11.5,
-                Foreground = _provider == LLMProviderChoice.OpenAI ? WpfHelpers.AccentAmberBrush : WpfHelpers.TextMutedBrush,
+                Foreground = WpfHelpers.TextMutedBrush,
                 TextWrapping = Wpf.TextWrapping.Wrap,
                 Margin = new Wpf.Thickness(0, 7, 0, 0)
             });

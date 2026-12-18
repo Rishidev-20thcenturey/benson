@@ -573,19 +573,21 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
             if (provider == LLMProviderChoice.Anthropic)
             {
-                _modelBadgeText.Text = "Claude Haiku 5.5";
+                _modelBadgeText.Text = "Claude Haiku 5.5 \u00B7 Recommended";
                 _modelBadge.Background = WpfHelpers.HexBrush("#243A9BFF");
                 _providerCompatNote.Visibility = Wpf.Visibility.Collapsed;
             }
             else if (provider == LLMProviderChoice.OpenAI)
             {
-                _modelBadgeText.Text = "GPT-6 Luna \u00B7 Experimental";
+                _modelBadgeText.Text = "GPT-6 Luna";
                 _modelBadge.Background = WpfHelpers.HexBrush("#18FFFFFF");
-                _providerCompatNote.Text = "Experimental \u00B7 Tuned for Claude Haiku 5.5; OpenAI may miss more clicks.";
+                _providerCompatNote.Foreground = WpfHelpers.TextMutedBrush;
+                _providerCompatNote.Text = "Benson is tuned best for Claude Haiku 5.5.";
                 _providerCompatNote.Visibility = Wpf.Visibility.Visible;
             }
             else
             {
+                _providerCompatNote.Foreground = WpfHelpers.AccentAmberBrush;
                 var customUrl = _appState.CustomBaseUrl ?? string.Empty;
                 var customModel = _appState.CustomModelId ?? string.Empty;
                 _modelBadgeText.Text = string.IsNullOrWhiteSpace(customModel) ? customUrl : customModel;
@@ -1067,7 +1069,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         var providers = new[]
         {
             (LLMProviderChoice.Anthropic, "Anthropic"),
-            (LLMProviderChoice.OpenAI, "OpenAI (Beta)"),
+            (LLMProviderChoice.OpenAI, "OpenAI"),
             (LLMProviderChoice.Custom, "Custom (Beta)")
         };
         for (int i = 0; i < providers.Length; i++)
