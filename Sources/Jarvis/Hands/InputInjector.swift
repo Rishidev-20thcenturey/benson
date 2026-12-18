@@ -23,6 +23,19 @@ public final class InputInjector: @unchecked Sendable {
     public var onPushToTalkUp: (@Sendable () -> Void)?
     /// C10: Non-blocking observer for user physical clicks (used by Interactive Guide Mode).
     public var onUserClickObserved: (@Sendable (CGPoint) -> Void)?
+    /// Keyboard answer to a pending confirmation card: `true` = confirm (Control+Option+Return),
+    /// `false` = cancel (Control+Option+Escape). Only registered while a confirmation is pending.
+    public var onConfirmationHotkey: (@Sendable (Bool) -> Void)?
+
+    /// State of the listen-only event tap behind Esc twice, push-to-talk and mouse takeover.
+    public enum EventTapHealth: String, Sendable {
+        case notStarted
+        case running
+        /// The system disabled the tap (it is re-enabled on the next event, but may stay off).
+        case disabled
+        /// The tap could not be created: the app lacks Accessibility and Input Monitoring.
+        case failed
+    }
 
     private struct TapState: Sendable {
         var isAgentActing: Bool = false
@@ -37,7 +50,12 @@ public final class InputInjector: @unchecked Sendable {
         var rightCmdHeld: Bool = false
         var rightOptionHeld: Bool = false
         var carbonNotchHotkeyActive: Bool = false
+        var carbonAbortHotkeyActive: Bool = false
         var lastNotchTriggerAt: CFAbsoluteTime = 0
+        var lastAbortTriggerAt: CFAbsoluteTime = 0
+        /// When Benson last posted a synthetic key event (the confirm hotkey ignores presses near it).
+        var lastSyntheticKeyAt: CFAbsoluteTime = 0
+        var tapCreationFailed: Bool = false
     }
 
     private final class ClipboardRestoreState: @unchecked Sendable {
@@ -174,8 +192,76 @@ public final class InputInjector: @unchecked Sendable {
     private var tapThread: Thread?
     private var carbonHotKeyHandler: EventHandlerRef?
     private var carbonNotchHotKeyRef: EventHotKeyRef?
+    private var carbonAbortHotKeyRef: EventHotKeyRef?
+    private var carbonConfirmHotKeyRef: EventHotKeyRef?
+    private var carbonCancelHotKeyRef: EventHotKeyRef?
     private static let carbonHotKeySignature: OSType = 0x424E_534E // 'BNSN'
     private static let carbonNotchHotKeyID: UInt32 = 1
+    private static let carbonAbortHotKeyID: UInt32 = 2
+    private static let carbonConfirmHotKeyID: UInt32 = 3
+    private static let carbonCancelHotKeyID: UInt32 = 4
+    /// A real key press this soon after one of Benson's own synthetic key events is ignored by the
+    /// confirm hotkey, so the agent can never approve its own action.
+    static let syntheticKeyGuardSeconds: Double = 0.5
+
+    /// Carbon spec for the single-press abort hotkey, or nil when only Esc twice is configured
+    /// (a bare Escape cannot be registered globally without breaking Escape everywhere).
+    public static func carbonAbortHotKeySpec(for hotkey: AbortHotkey) -> (keyCode: UInt32, modifiers: UInt32)? {
+        switch hotkey {
+        case .optionEsc:
+            return (UInt32(kVK_Escape), UInt32(optionKey))
+        case .ctrlEsc:
+            return (UInt32(kVK_Escape), UInt32(controlKey))
+        case .doubleEscOnly:
+            return nil
+        }
+    }
+
+    /// Control+Option+Return confirms and Control+Option+Escape cancels a pending confirmation card.
+    public static let confirmHotKeySpec: (keyCode: UInt32, modifiers: UInt32) = (UInt32(kVK_Return), UInt32(controlKey | optionKey))
+    public static let cancelConfirmHotKeySpec: (keyCode: UInt32, modifiers: UInt32) = (UInt32(kVK_Escape), UInt32(controlKey | optionKey))
+
+    /// Pure guard for the keyboard confirm: the card must have been up long enough to read, and
+    /// the press must not follow one of Benson's own key events.
+    public static func shouldAcceptConfirmHotkey(
+        now: CFAbsoluteTime,
+        lastSyntheticKeyAt: CFAbsoluteTime,
+        secondsSinceCardAppeared: Double?
+    ) -> Bool {
+        guard let shown = secondsSinceCardAppeared, shown >= 0.30 else { return false }
+        if lastSyntheticKeyAt > 0 && (now - lastSyntheticKeyAt) < syntheticKeyGuardSeconds { return false }
+        return true
+    }
+
+    /// Time of Benson's last synthetic key event (0 if none yet).
+    public var lastSyntheticKeyEventAt: CFAbsoluteTime {
+        tapState.withLock { $0.lastSyntheticKeyAt }
+    }
+
+    /// Whether the event tap behind Esc twice and push-to-talk is alive.
+    public var eventTapHealth: EventTapHealth {
+        let tap = lifecycleLock.withLock { eventTap }
+        guard let tap else {
+            return tapState.withLock { $0.tapCreationFailed } ? .failed : .notStarted
+        }
+        return CGEvent.tapIsEnabled(tap: tap) ? .running : .disabled
+    }
+
+    /// True when macOS lets this app listen to keyboard events (Input Monitoring).
+    public static func hasInputMonitoringAccess() -> Bool {
+        CGPreflightListenEventAccess()
+    }
+
+    /// Shows the system Input Monitoring prompt once (user-initiated only).
+    @discardableResult
+    public static func requestInputMonitoringAccess() -> Bool {
+        CGRequestListenEventAccess()
+    }
+
+    /// Pure summary for the permissions card: do the tap-based shortcuts work right now?
+    public static func tapShortcutsWork(health: EventTapHealth, hasListenAccess: Bool, hasAccessibility: Bool) -> Bool {
+        health == .running && (hasListenAccess || hasAccessibility)
+    }
 
     /// Maps a `NotchBarHotkey` to its Carbon `RegisterEventHotKey` `(keyCode, modifiers)` pair.
     public static func carbonHotKeySpec(for hotkey: NotchBarHotkey) -> (keyCode: UInt32, modifiers: UInt32) {
@@ -256,6 +342,151 @@ public final class InputInjector: @unchecked Sendable {
             onPushToTalkUp?()
         }
         registerCarbonNotchHotKey(notch)
+        registerCarbonAbortHotKey()
+    }
+
+    private func triggerAbortDebounced() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let allowed: Bool = tapState.withLock { state in
+            if now - state.lastAbortTriggerAt < 0.18 {
+                return false
+            }
+            state.lastAbortTriggerAt = now
+            return true
+        }
+        if allowed {
+            releaseAllModifiers()
+            onDoubleEscapeAbort?()
+        }
+    }
+
+    private func handleConfirmationHotKey(approved: Bool) {
+        onConfirmationHotkey?(approved)
+    }
+
+    /// Installs the shared Carbon hot-key handler once. Must run on the main thread with `lifecycleLock` held.
+    private func installCarbonHandlerIfNeededLocked() {
+        guard carbonHotKeyHandler == nil else { return }
+        var eventSpec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        var handlerRef: EventHandlerRef?
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, userInfo -> OSStatus in
+                guard let userInfo, let event else { return OSStatus(eventNotHandledErr) }
+                var hkID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                guard status == noErr, hkID.signature == InputInjector.carbonHotKeySignature else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let injector = Unmanaged<InputInjector>.fromOpaque(userInfo).takeUnretainedValue()
+                switch hkID.id {
+                case InputInjector.carbonNotchHotKeyID:
+                    injector.triggerNotchBarDebounced()
+                case InputInjector.carbonAbortHotKeyID:
+                    injector.triggerAbortDebounced()
+                case InputInjector.carbonConfirmHotKeyID:
+                    injector.handleConfirmationHotKey(approved: true)
+                case InputInjector.carbonCancelHotKeyID:
+                    injector.handleConfirmationHotKey(approved: false)
+                default:
+                    return OSStatus(eventNotHandledErr)
+                }
+                return noErr
+            },
+            1,
+            &eventSpec,
+            selfPtr,
+            &handlerRef
+        )
+        if installStatus == noErr {
+            carbonHotKeyHandler = handlerRef
+        }
+    }
+
+    /// Registers one Carbon hot key. Must run on the main thread with `lifecycleLock` held.
+    private func registerCarbonHotKeyLocked(id: UInt32, keyCode: UInt32, modifiers: UInt32) -> EventHotKeyRef? {
+        guard carbonHotKeyHandler != nil else { return nil }
+        let hkID = EventHotKeyID(signature: Self.carbonHotKeySignature, id: id)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(keyCode, modifiers, hkID, GetApplicationEventTarget(), 0, &ref)
+        return (status == noErr) ? ref : nil
+    }
+
+    private func runOnMain(_ work: @escaping @Sendable () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    /// Registers the single-press abort hotkey (Option+Esc or Control+Esc) through Carbon, so the
+    /// kill switch works without Input Monitoring. Esc twice still relies on the event tap.
+    private func registerCarbonAbortHotKey() {
+        runOnMain { [weak self] in
+            guard let self else { return }
+            let latest = self.tapState.withLock { $0.abortHotkey }
+            self.lifecycleLock.lock()
+            if let existing = self.carbonAbortHotKeyRef {
+                UnregisterEventHotKey(existing)
+                self.carbonAbortHotKeyRef = nil
+            }
+            if let spec = Self.carbonAbortHotKeySpec(for: latest) {
+                self.installCarbonHandlerIfNeededLocked()
+                self.carbonAbortHotKeyRef = self.registerCarbonHotKeyLocked(
+                    id: Self.carbonAbortHotKeyID,
+                    keyCode: spec.keyCode,
+                    modifiers: spec.modifiers
+                )
+            }
+            let abortRegistered = (self.carbonAbortHotKeyRef != nil)
+            self.lifecycleLock.unlock()
+            self.tapState.withLock { $0.carbonAbortHotkeyActive = abortRegistered }
+        }
+    }
+
+    /// Registers Control+Option+Return (confirm) and Control+Option+Escape (cancel) only while a
+    /// confirmation card is pending, and removes them the moment it resolves, so the chord is
+    /// never taken from other apps at any other time.
+    public func setConfirmationHotkeysActive(_ active: Bool) {
+        runOnMain { [weak self] in
+            guard let self else { return }
+            self.lifecycleLock.lock()
+            if let existing = self.carbonConfirmHotKeyRef {
+                UnregisterEventHotKey(existing)
+                self.carbonConfirmHotKeyRef = nil
+            }
+            if let existing = self.carbonCancelHotKeyRef {
+                UnregisterEventHotKey(existing)
+                self.carbonCancelHotKeyRef = nil
+            }
+            if active {
+                self.installCarbonHandlerIfNeededLocked()
+                self.carbonConfirmHotKeyRef = self.registerCarbonHotKeyLocked(
+                    id: Self.carbonConfirmHotKeyID,
+                    keyCode: Self.confirmHotKeySpec.keyCode,
+                    modifiers: Self.confirmHotKeySpec.modifiers
+                )
+                self.carbonCancelHotKeyRef = self.registerCarbonHotKeyLocked(
+                    id: Self.carbonCancelHotKeyID,
+                    keyCode: Self.cancelConfirmHotKeySpec.keyCode,
+                    modifiers: Self.cancelConfirmHotKeySpec.modifiers
+                )
+            }
+            self.lifecycleLock.unlock()
+        }
     }
 
     private func triggerNotchBarDebounced() {
@@ -275,7 +506,7 @@ public final class InputInjector: @unchecked Sendable {
     /// Registers the Notch Command Bar hotkey via Carbon `RegisterEventHotKey` so it works globally
     /// without requiring macOS Input Monitoring permission and consumes the keystroke cleanly.
     private func registerCarbonNotchHotKey(_: NotchBarHotkey) {
-        let work: @Sendable () -> Void = { [weak self] in
+        runOnMain { [weak self] in
             guard let self else { return }
             let latestHotkey = self.tapState.withLock { $0.notchHotkey }
             self.lifecycleLock.lock()
@@ -283,74 +514,16 @@ public final class InputInjector: @unchecked Sendable {
                 UnregisterEventHotKey(existing)
                 self.carbonNotchHotKeyRef = nil
             }
-            if self.carbonHotKeyHandler == nil {
-                var eventSpec = EventTypeSpec(
-                    eventClass: OSType(kEventClassKeyboard),
-                    eventKind: UInt32(kEventHotKeyPressed)
-                )
-                let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-                var handlerRef: EventHandlerRef?
-                let installStatus = InstallEventHandler(
-                    GetApplicationEventTarget(),
-                    { _, event, userInfo -> OSStatus in
-                        guard let userInfo, let event else { return OSStatus(eventNotHandledErr) }
-                        var hkID = EventHotKeyID()
-                        let status = GetEventParameter(
-                            event,
-                            EventParamName(kEventParamDirectObject),
-                            EventParamType(typeEventHotKeyID),
-                            nil,
-                            MemoryLayout<EventHotKeyID>.size,
-                            nil,
-                            &hkID
-                        )
-                        guard status == noErr,
-                              hkID.signature == InputInjector.carbonHotKeySignature,
-                              hkID.id == InputInjector.carbonNotchHotKeyID else {
-                            return OSStatus(eventNotHandledErr)
-                        }
-                        let injector = Unmanaged<InputInjector>.fromOpaque(userInfo).takeUnretainedValue()
-                        injector.triggerNotchBarDebounced()
-                        return noErr
-                    },
-                    1,
-                    &eventSpec,
-                    selfPtr,
-                    &handlerRef
-                )
-                if installStatus == noErr {
-                    self.carbonHotKeyHandler = handlerRef
-                }
-            }
-
-            guard self.carbonHotKeyHandler != nil else {
-                self.lifecycleLock.unlock()
-                self.tapState.withLock { $0.carbonNotchHotkeyActive = false }
-                return
-            }
-
+            self.installCarbonHandlerIfNeededLocked()
             let spec = Self.carbonHotKeySpec(for: latestHotkey)
-            let hkID = EventHotKeyID(signature: Self.carbonHotKeySignature, id: Self.carbonNotchHotKeyID)
-            var ref: EventHotKeyRef?
-            let regStatus = RegisterEventHotKey(
-                spec.keyCode,
-                spec.modifiers,
-                hkID,
-                GetApplicationEventTarget(),
-                0,
-                &ref
+            self.carbonNotchHotKeyRef = self.registerCarbonHotKeyLocked(
+                id: Self.carbonNotchHotKeyID,
+                keyCode: spec.keyCode,
+                modifiers: spec.modifiers
             )
-            let isActive = (regStatus == noErr && ref != nil)
-            self.carbonNotchHotKeyRef = isActive ? ref : nil
+            let notchRegistered = (self.carbonNotchHotKeyRef != nil)
             self.lifecycleLock.unlock()
-
-            self.tapState.withLock { $0.carbonNotchHotkeyActive = isActive }
-        }
-
-        if Thread.isMainThread {
-            work()
-        } else {
-            DispatchQueue.main.async(execute: work)
+            self.tapState.withLock { $0.carbonNotchHotkeyActive = notchRegistered }
         }
     }
 
@@ -370,6 +543,7 @@ public final class InputInjector: @unchecked Sendable {
     public func startHardwareMonitor() {
         let currentNotch = tapState.withLock { $0.notchHotkey }
         registerCarbonNotchHotKey(currentNotch)
+        registerCarbonAbortHotKey()
 
         lifecycleLock.lock()
         if eventTap != nil || isStartingTap {
@@ -415,6 +589,7 @@ public final class InputInjector: @unchecked Sendable {
             self.isStartingTap = false
             self.tapThread = nil
             lifecycleLock.unlock()
+            tapState.withLock { $0.tapCreationFailed = true }
             return
         }
 
@@ -422,6 +597,7 @@ public final class InputInjector: @unchecked Sendable {
         self.eventTap = tap
         self.isStartingTap = false
         lifecycleLock.unlock()
+        tapState.withLock { $0.tapCreationFailed = false }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
@@ -521,9 +697,12 @@ public final class InputInjector: @unchecked Sendable {
         if type == .keyDown {
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             let flags = event.flags
-            let (notchHot, abortHot) = tapState.withLock { ($0.notchHotkey, $0.abortHotkey) }
+            let (notchHot, abortHot, carbonAbortActive) = tapState.withLock {
+                ($0.notchHotkey, $0.abortHotkey, $0.carbonAbortHotkeyActive)
+            }
 
-            // Configurable single-press instant hard abort
+            // Configurable single-press instant hard abort. Carbon delivers it when registered
+            // (no Input Monitoring needed); the tap is the fallback and shares its debounce.
             if keyCode == Int64(kVK_Escape) {
                 let singlePressMatch: Bool
                 switch abortHot {
@@ -535,8 +714,9 @@ public final class InputInjector: @unchecked Sendable {
                     singlePressMatch = false
                 }
                 if singlePressMatch {
-                    releaseAllModifiers()
-                    onDoubleEscapeAbort?()
+                    if !carbonAbortActive {
+                        triggerAbortDebounced()
+                    }
                     return
                 }
 
@@ -578,6 +758,10 @@ public final class InputInjector: @unchecked Sendable {
     private func tagAndPost(_ event: CGEvent?) {
         guard let event else { return }
         event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+        if event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged {
+            let now = CFAbsoluteTimeGetCurrent()
+            tapState.withLock { $0.lastSyntheticKeyAt = now }
+        }
         event.post(tap: .cghidEventTap)
     }
 

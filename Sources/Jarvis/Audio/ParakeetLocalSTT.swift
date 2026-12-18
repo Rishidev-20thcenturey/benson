@@ -204,6 +204,30 @@ private actor ParakeetModelWorker {
     }
 }
 
+/// Rate limiter for download-progress callbacks, which arrive on arbitrary queues many times a second.
+final class DownloadProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastFraction: Double = -1
+    private var lastLabelPrefix: String = ""
+    private var lastEmitAt: CFAbsoluteTime = 0
+
+    /// True when the change is worth a UI update: a new phase, at least 1% of progress, or completion.
+    func shouldEmit(fraction: Double, label: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
+        lock.withLock {
+            let prefix = String(label.prefix(12))
+            let phaseChanged = prefix != lastLabelPrefix
+            let moved = fraction - lastFraction >= 0.01
+            let finished = fraction >= 1.0 && lastFraction < 1.0
+            let spaced = (now - lastEmitAt) >= 0.15
+            guard phaseChanged || finished || (moved && spaced) else { return false }
+            lastFraction = fraction
+            lastLabelPrefix = prefix
+            lastEmitAt = now
+            return true
+        }
+    }
+}
+
 /// Optional 100% offline CoreML Apple Neural Engine transcription engine powered by FluidAudio (`Parakeet Ultra`):
 /// - Runs purely post-VAD on the 16 kHz PCM ring buffer (~80–110 ms on M-series ANE, 2.13% WER, 25 languages).
 /// - User-initiated one-click download in Settings (never downloads ~600 MB silently on launch).
@@ -315,6 +339,7 @@ public final class ParakeetLocalSTT {
 
         let state = AppState.shared
         state.isParakeetDownloading = false
+        state.parakeetDownloadFraction = nil
         state.parakeetStatusNote = ""
         let installed = Self.refreshDownloadedCache(for: choice)
         state.isParakeetInstalled = installed
@@ -343,7 +368,8 @@ public final class ParakeetLocalSTT {
         let version = Self.asrVersion(for: choice)
         let name = choice.shortName
         state.isParakeetDownloading = true
-        state.parakeetStatusNote = "Downloading & compiling \(name) (~630 MB)…"
+        state.parakeetDownloadFraction = 0
+        state.parakeetStatusNote = "Downloading \(name) (~630 MB)…"
         state.appendLog("\(name): starting one-time CoreML download & ANE compile")
         if state.useSileroVAD && !SileroVADController.isModelCachedOnDisk() {
             SileroVADController.shared.downloadAndLoad()
@@ -353,8 +379,17 @@ public final class ParakeetLocalSTT {
         downloadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
+                let throttle = DownloadProgressThrottle()
                 let models = try await Task.detached(priority: .userInitiated) {
-                    try await AsrModels.downloadAndLoad(version: version)
+                    try await AsrModels.downloadAndLoad(version: version, progressHandler: { progress in
+                        // Called on an arbitrary queue, often: forward at most a few updates per second.
+                        let fraction = min(1.0, max(0.0, progress.fractionCompleted))
+                        let label = ParakeetLocalSTT.progressLabel(for: progress.phase, fraction: fraction, name: name)
+                        guard throttle.shouldEmit(fraction: fraction, label: label) else { return }
+                        Task { @MainActor in
+                            ParakeetLocalSTT.shared.applyDownloadProgress(fraction: fraction, label: label, choice: choice)
+                        }
+                    })
                 }.value
 
                 if Task.isCancelled { return }
@@ -375,6 +410,7 @@ public final class ParakeetLocalSTT {
 
                 AppState.shared.isParakeetInstalled = true
                 AppState.shared.isParakeetDownloading = false
+                AppState.shared.parakeetDownloadFraction = nil
                 AppState.shared.parakeetStatusNote = ""
                 AppState.shared.appendLog("\(name) ready (auto-loads on wake, auto-unloads on sleep)")
                 AppState.shared.refreshMemoryUsage()
@@ -383,11 +419,35 @@ public final class ParakeetLocalSTT {
             } catch {
                 guard Self.activeChoice == choice else { return }
                 AppState.shared.isParakeetDownloading = false
+                AppState.shared.parakeetDownloadFraction = nil
                 AppState.shared.isParakeetInstalled = Self.refreshDownloadedCache(for: choice)
                 AppState.shared.parakeetStatusNote = "Download failed: \(error.localizedDescription)"
                 AppState.shared.appendLog("\(name) download error: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Human-readable progress for the voice-pack download ("Downloading Parakeet v2: 42%").
+    public nonisolated static func progressLabel(for phase: DownloadPhase, fraction: Double, name: String) -> String {
+        let percent = Int((min(1.0, max(0.0, fraction)) * 100.0).rounded())
+        switch phase {
+        case .listing:
+            return "Preparing \(name) download…"
+        case .downloading(let completedFiles, let totalFiles):
+            if totalFiles > 0 {
+                return "Downloading \(name): \(percent)% (\(completedFiles) of \(totalFiles) files)"
+            }
+            return "Downloading \(name): \(percent)%"
+        case .compiling:
+            return "Preparing \(name) for the Neural Engine: \(percent)%"
+        }
+    }
+
+    private func applyDownloadProgress(fraction: Double, label: String, choice: ParakeetModelChoice) {
+        let state = AppState.shared
+        guard Self.activeChoice == choice, state.isParakeetDownloading else { return }
+        state.parakeetDownloadFraction = fraction
+        state.parakeetStatusNote = label
     }
 
     /// Warm-load cached CoreML bundles onto the Neural Engine while the user starts speaking (~200–350 ms).
