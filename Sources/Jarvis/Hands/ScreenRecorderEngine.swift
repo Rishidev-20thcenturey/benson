@@ -224,7 +224,7 @@ public final class ScreenRecorderEngine {
     public func startRecording(countdownSeconds: Int) {
         let clampedCountdown = max(0, min(60, countdownSeconds))
         guard ScreenVisionEngine.shared.hasScreenRecordingPermission() else {
-            AppState.shared.showReply("Grant Screen Recording permission in Jarvis menu to record your screen.", autoHideAfter: 4.5)
+            AppState.shared.showReply("Grant Screen Recording permission from the Benson menu to record your screen.", autoHideAfter: 4.5)
             return
         }
 

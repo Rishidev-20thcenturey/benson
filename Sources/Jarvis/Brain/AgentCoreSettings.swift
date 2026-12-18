@@ -1,0 +1,77 @@
+import Foundation
+import SwiftUI
+
+/// Agent-core settings. They live on `AppState` like every other setting, but are declared here as
+/// UserDefaults-backed computed properties so adding one never touches `AppState`'s initializer.
+/// Each setter publishes a change, so `$appState.someSetting` bindings work in SwiftUI as usual.
+public extension AppState {
+    private func agentCoreBool(_ key: String, default fallback: Bool) -> Bool {
+        (UserDefaults.standard.object(forKey: key) as? Bool) ?? fallback
+    }
+
+    private func setAgentCoreBool(_ value: Bool, key: String) {
+        objectWillChange.send()
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
+    /// Whether the model may run `shell` and `applescript` actions at all (each still asks first unless it is a
+    /// read-only command in an untainted session). Separate from "Instant App & Tab Shortcuts", which only
+    /// controls Benson's own tab-reuse scripts. Until it is set, it follows that older toggle.
+    var allowShellCommands: Bool {
+        get { agentCoreBool("jarvis.allowShellCommands", default: enableShellAndAppleScript) }
+        set { setAgentCoreBool(newValue, key: "jarvis.allowShellCommands") }
+    }
+
+    /// Show a 3-second countdown (with the text and where it is going) before Return, Cmd+Return or a Send
+    /// button delivers a message Benson typed in a chat or mail app. Default ON.
+    var confirmSends: Bool {
+        get { agentCoreBool("jarvis.confirmSends", default: true) }
+        set { setAgentCoreBool(newValue, key: "jarvis.confirmSends") }
+    }
+
+    /// Show a 3-second countdown before opening a link to a site the user did not ask for while web or
+    /// message content is on screen. Default ON.
+    var guardUnrequestedLinks: Bool {
+        get { agentCoreBool("jarvis.guardUnrequestedLinks", default: true) }
+        set { setAgentCoreBool(newValue, key: "jarvis.guardUnrequestedLinks") }
+    }
+}
+
+/// Toggle rows for the agent-core settings, kept next to the settings themselves so the Settings window only
+/// needs one line to show them.
+public struct AgentCoreSettingsRows: View {
+    @ObservedObject private var appState: AppState
+
+    public init(appState: AppState) {
+        self.appState = appState
+    }
+
+    private func row(_ title: String, _ detail: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    public var body: some View {
+        row(
+            "Terminal & AppleScript Commands",
+            "Lets Benson run shell and AppleScript steps (each one still asks first)",
+            isOn: $appState.allowShellCommands
+        )
+        row(
+            "Countdown Before Sending Messages",
+            "Shows the message and where it is going, then sends after 3 seconds unless you cancel",
+            isOn: $appState.confirmSends
+        )
+        row(
+            "Countdown Before Unrequested Links",
+            "After reading web or message content, links to sites you did not name wait 3 seconds",
+            isOn: $appState.guardUnrequestedLinks
+        )
+    }
+}

@@ -1018,7 +1018,7 @@ private struct SkydiveStatusWidgetView: View {
         .overlay(alignment: .bottom) {
             DrainingHairlineBar(
                 startedAt: SafetyGate.shared.confirmationStartedAt ?? confirmArmedAt,
-                duration: SafetyGate.confirmationTimeoutSeconds,
+                duration: SafetyGate.shared.activeConfirmationTimeoutSeconds,
                 isPaused: !visibility.isVisible,
                 color: Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.85)
             )

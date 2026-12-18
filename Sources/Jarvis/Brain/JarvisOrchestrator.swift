@@ -255,6 +255,18 @@ private final class HoistedLinkDetector: @unchecked Sendable {
         self.detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
     }
 
+    func extractURLs(from text: String) -> [URL] {
+        guard let detector else { return [] }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return lock.withLock {
+            detector.matches(in: text, range: range).compactMap { m in
+                guard let url = m.url, let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" else { return nil }
+                return url
+            }
+        }
+    }
+
     func extractURLHosts(from text: String) -> [String] {
         guard let detector else { return [] }
         let range = NSRange(location: 0, length: (text as NSString).length)
@@ -324,6 +336,11 @@ public final class JarvisOrchestrator {
     private var backgroundCDPTabID: String?
     /// Active user command text for the current task (used to prevent unrequested `watch_screen`/`guide_steps` triggers).
     private var activeUserCommand: String = ""
+    /// Text typed by the agent that has not been sent yet, with when and where, so Return in a chat or mail
+    /// app can be recognized as a send and shown with a countdown.
+    private var pendingTypedText: (text: String, at: Date, bundleID: String)?
+    /// Exact URLs returned by `web_search` this session (safe to open: an attacker cannot shape them).
+    private var searchResultURLKeys: Set<String> = []
     /// When Benson last asked something, said it was waiting, or was told to hold on. For a short while after,
     /// whatever the user says is part of that exchange and can never be dropped as side talk.
     private var lastEngagementAt: Date?
@@ -1468,6 +1485,8 @@ public final class JarvisOrchestrator {
         sessionMessages.removeAll()
         lastLLMCallAt = nil
         lastEngagementAt = nil
+        pendingTypedText = nil
+        searchResultURLKeys.removeAll()
         sessionWebTainted = false
         allowedWebHosts.removeAll()
         lastSpeculativePreOpen = nil
@@ -2071,7 +2090,7 @@ public final class JarvisOrchestrator {
                     liveSteering: pendingSteer,
                     unchangedStreak: unchangedScreenStreak,
                     repetitionHint: nil,
-                    shellAllowed: state.enableShellAndAppleScript,
+                    shellAllowed: state.allowShellCommands,
                     backgroundMode: state.backgroundModeEnabled,
                     privacyEnabled: privacyEnabled,
                     coordinateSpace: route.coordinateSpace,
@@ -2589,7 +2608,7 @@ public final class JarvisOrchestrator {
                     liveSteering: pendingSteer,
                     unchangedStreak: unchangedScreenStreak,
                     repetitionHint: pendingToolCallNudge ? TurnReasoningPolicy.toolCallNudge : repetitionHint,
-                    shellAllowed: state.enableShellAndAppleScript,
+                    shellAllowed: state.allowShellCommands,
                     backgroundMode: state.backgroundModeEnabled,
                     privacyEnabled: privacyEnabled,
                     extraUntrustedContext: extraUntrusted,
@@ -4654,7 +4673,8 @@ public final class JarvisOrchestrator {
         excludedAppNames: Set<String>,
         webTainted: Bool,
         allowedWebHosts: Set<String>,
-        privacyShieldEnabled: Bool
+        privacyShieldEnabled: Bool,
+        outbound: SafetyOutboundContext = SafetyOutboundContext()
     ) -> SafetyRisk? {
         if let risk = SafetyGate.evaluateRisk(
             for: action,
@@ -4666,7 +4686,8 @@ public final class JarvisOrchestrator {
             excludedAppNames: excludedAppNames,
             webTainted: webTainted,
             allowedWebHosts: allowedWebHosts,
-            privacyShieldEnabled: privacyShieldEnabled
+            privacyShieldEnabled: privacyShieldEnabled,
+            outbound: outbound
         ) {
             return risk
         }
@@ -4681,7 +4702,8 @@ public final class JarvisOrchestrator {
                 excludedAppNames: excludedAppNames,
                 webTainted: webTainted,
                 allowedWebHosts: allowedWebHosts,
-                privacyShieldEnabled: privacyShieldEnabled
+                privacyShieldEnabled: privacyShieldEnabled,
+                outbound: outbound
             )
         }
         return nil
@@ -4907,6 +4929,7 @@ public final class JarvisOrchestrator {
                 let liveFrontApp = frontApp?.localizedName ?? initialFrontmostApp
                 let liveFrontBundle = frontApp?.bundleIdentifier ?? initialFrontmostBundleID
                 let stepPreFrontPID = frontApp?.processIdentifier ?? 0
+                let outbound = await orchestrator.outboundSafetyContext(for: action, frontPID: stepPreFrontPID)
 
                 if action.op == "type_text" && lastActionWasClick {
                     if await orchestrator.shouldSkipTypeAfterClick(
@@ -4981,7 +5004,8 @@ public final class JarvisOrchestrator {
                             excludedAppNames: excludedApps,
                             webTainted: self.orchestrator.sessionWebTainted,
                             allowedWebHosts: self.orchestrator.allowedWebHosts,
-                            privacyShieldEnabled: privacyOn
+                            privacyShieldEnabled: privacyOn,
+                            outbound: outbound
                         ) {
                             return .needsSafety(risk, target.rect, target)
                         }
@@ -5003,7 +5027,8 @@ public final class JarvisOrchestrator {
                                 excludedAppNames: excludedApps,
                                 webTainted: self.orchestrator.sessionWebTainted,
                                 allowedWebHosts: self.orchestrator.allowedWebHosts,
-                                privacyShieldEnabled: privacyOn
+                                privacyShieldEnabled: privacyOn,
+                                outbound: outbound
                             ) {
                                 return .needsSafety(endRisk, endTarget.rect, target)
                             }
@@ -5074,7 +5099,8 @@ public final class JarvisOrchestrator {
                         excludedAppNames: excludedApps,
                         webTainted: orchestrator.sessionWebTainted,
                         allowedWebHosts: orchestrator.allowedWebHosts,
-                        privacyShieldEnabled: privacyOn
+                        privacyShieldEnabled: privacyOn,
+                        outbound: outbound
                     ) != nil {
                         haltedForPostStream = true
                         break
@@ -5328,6 +5354,7 @@ public final class JarvisOrchestrator {
             let liveFrontApp = frontApp?.localizedName ?? initialFrontmostApp
             let liveFrontBundle = frontApp?.bundleIdentifier ?? initialFrontmostBundleID
             let stepPreFrontPID = frontApp?.processIdentifier ?? 0
+            let outbound = await outboundSafetyContext(for: action, frontPID: stepPreFrontPID)
 
             if action.op == "type_text" && lastActionWasClick {
                 if await shouldSkipTypeAfterClick(
@@ -5389,7 +5416,8 @@ public final class JarvisOrchestrator {
                         excludedAppNames: excludedApps,
                         webTainted: self.sessionWebTainted,
                         allowedWebHosts: self.allowedWebHosts,
-                        privacyShieldEnabled: privacyOn
+                        privacyShieldEnabled: privacyOn,
+                        outbound: outbound
                     ) {
                         return .needsSafety(risk, target.rect, target)
                     }
@@ -5411,7 +5439,8 @@ public final class JarvisOrchestrator {
                             excludedAppNames: excludedApps,
                             webTainted: self.sessionWebTainted,
                             allowedWebHosts: self.allowedWebHosts,
-                            privacyShieldEnabled: privacyOn
+                            privacyShieldEnabled: privacyOn,
+                            outbound: outbound
                         ) {
                             return .needsSafety(endRisk, endTarget.rect, target)
                         }
@@ -5545,7 +5574,8 @@ public final class JarvisOrchestrator {
                     excludedAppNames: excludedApps,
                     webTainted: sessionWebTainted,
                     allowedWebHosts: allowedWebHosts,
-                    privacyShieldEnabled: privacyOn
+                    privacyShieldEnabled: privacyOn,
+                    outbound: outbound
                 ) {
                     if risk.hardBlocked {
                         abortForHardBlock(risk)
@@ -5708,6 +5738,7 @@ public final class JarvisOrchestrator {
             let q = a.query ?? a.text ?? a.target ?? ""
             let r = await WebSearchEngine.shared.search(q)
             let cleaned = privacyOn ? PrivacyRedactor.redactText(r.output) : r.output
+            if r.ok { noteSearchResults(r.output) }
             return SingleExecResult(await applyJevInjectionGuardIfEnabled(cleaned), failed: !r.ok)
 
         case "fetch_url":
@@ -5769,6 +5800,7 @@ public final class JarvisOrchestrator {
             let ok = await Task.detached(priority: .high) {
                 InputInjector.shared.pasteReplacingSelection(txt)
             }.value
+            if ok { noteTypedText(txt) }
             return SingleExecResult(ok ? "replaced selection (\(txt.count) chars)" : "failed to replace selection", failed: !ok)
 
         case "guide_steps":
@@ -5898,6 +5930,7 @@ public final class JarvisOrchestrator {
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
             }
+            if r.ok { noteTypedText(text) }
             return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok)
 
         case "ocr_click":
@@ -5907,6 +5940,10 @@ public final class JarvisOrchestrator {
                 if StatusPillController.shared.overlapsActiveConfirmation(pt) {
                     return SingleExecResult("Blocked OCR click overlapping active confirmation card", failed: true)
                 }
+                let outbound = await outboundSafetyContext(
+                    for: a,
+                    frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                )
                 let displayCoords = formatFeedbackPoint(pt, submittedX: nil, submittedY: nil)
                 let outcome: OCRDodgeOutcome = await withOverlayDodge(for: pt) {
                     let liveHit = await Self.hitTestElementDetailedOffMain(at: pt)
@@ -5927,7 +5964,8 @@ public final class JarvisOrchestrator {
                         excludedAppNames: excludedApps,
                         webTainted: self.sessionWebTainted,
                         allowedWebHosts: self.allowedWebHosts,
-                        privacyShieldEnabled: privacyOn
+                        privacyShieldEnabled: privacyOn,
+                        outbound: outbound
                     ) {
                         return .risk(risk, safetyTarget.rect)
                     }
@@ -6205,6 +6243,7 @@ public final class JarvisOrchestrator {
             await Task.detached(priority: .high) {
                 InputInjector.shared.typeText(txt)
             }.value
+            noteTypedText(txt)
             return SingleExecResult("typed \(txt.count) chars")
 
         case "hotkey":
@@ -6212,6 +6251,7 @@ public final class JarvisOrchestrator {
             let ok = await Task.detached(priority: .high) {
                 InputInjector.shared.pressHotkey(keys)
             }.value
+            if ok && SafetyGate.isSendKeyAction(a) { pendingTypedText = nil }
             return SingleExecResult(ok ? "hotkey \(keys.joined(separator: "+"))" : "unknown hotkey \(keys.joined(separator: "+"))", failed: !ok)
 
         case "key":
@@ -6219,6 +6259,7 @@ public final class JarvisOrchestrator {
             let ok = await Task.detached(priority: .high) {
                 InputInjector.shared.pressKey(key)
             }.value
+            if ok && SafetyGate.isSendKeyAction(a) { pendingTypedText = nil }
             return SingleExecResult(ok ? "key \(key)" : "unknown key '\(key)' (use delete, return, escape, tab, etc.)", failed: !ok)
 
         case "open_app":
@@ -6281,12 +6322,12 @@ public final class JarvisOrchestrator {
             return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(r.output) : r.output, failed: !r.ok)
 
         case "applescript":
-            guard state.enableShellAndAppleScript, let script = a.script else { return SingleExecResult("AppleScript disabled", failed: true) }
+            guard state.allowShellCommands, let script = a.script else { return SingleExecResult("AppleScript disabled", failed: true) }
             let r = await SystemToolsEngine.shared.runAppleScript(script)
             return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(r.output) : r.output, failed: !r.ok)
 
         case "shell":
-            guard state.enableShellAndAppleScript, let cmd = a.command else { return SingleExecResult("Shell disabled", failed: true) }
+            guard state.allowShellCommands, let cmd = a.command else { return SingleExecResult("Shell disabled", failed: true) }
             let r = await SystemToolsEngine.shared.runShell(cmd)
             return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(r.output) : r.output, failed: !r.ok)
 
@@ -6303,6 +6344,55 @@ public final class JarvisOrchestrator {
         default:
             return SingleExecResult("unknown op '\(a.op)' (use top-level 'annotate' array to draw on screen)", failed: true)
         }
+    }
+
+    // MARK: - Outbound safety context (sends and unrequested links)
+
+    private static let pendingTypedTextLifetime: TimeInterval = 180
+
+    private func noteTypedText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        // Several type steps into the same app build up one message.
+        if let existing = pendingTypedText,
+           existing.bundleID == bundle,
+           Date().timeIntervalSince(existing.at) < Self.pendingTypedTextLifetime {
+            pendingTypedText = (String((existing.text + " " + trimmed).suffix(600)), Date(), bundle)
+        } else {
+            pendingTypedText = (String(trimmed.suffix(600)), Date(), bundle)
+        }
+    }
+
+    private func noteSearchResults(_ output: String) {
+        for link in HoistedLinkDetector.shared.extractURLs(from: output) {
+            searchResultURLKeys.insert(SafetyGate.canonicalURLKey(link))
+        }
+        if searchResultURLKeys.count > 400 {
+            searchResultURLKeys = Set(searchResultURLKeys.prefix(200))
+        }
+    }
+
+    /// Everything SafetyGate needs to judge a send or a link for this step. The window title is only read when
+    /// the step could be a send and something was typed, so ordinary steps pay nothing for it.
+    private func outboundSafetyContext(for action: ActionStep, frontPID: pid_t) async -> SafetyOutboundContext {
+        let state = AppState.shared
+        var context = SafetyOutboundContext(
+            confirmSends: state.confirmSends,
+            guardUnrequestedLinks: state.guardUnrequestedLinks,
+            searchResultURLs: action.op == "open_url" ? searchResultURLKeys : []
+        )
+        guard state.confirmSends, let typed = pendingTypedText else { return context }
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        guard Date().timeIntervalSince(typed.at) < Self.pendingTypedTextLifetime, typed.bundleID == frontBundle else {
+            return context
+        }
+        let couldSend = SafetyGate.isSendKeyAction(action)
+            || ["click", "double_click", "ax_press", "ocr_click"].contains(action.op)
+        guard couldSend else { return context }
+        context.recentTypedText = typed.text
+        context.windowTitle = await Self.focusedWindowHintOffMain(for: frontPID)?.title ?? ""
+        return context
     }
 
     /// Why a pointer step could not run without x/y: an `id` that is no longer listed, or no target at all.

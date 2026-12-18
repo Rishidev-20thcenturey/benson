@@ -16,6 +16,12 @@ public struct SafetyRisk: Sendable, Equatable {
     public let allowSessionRemember: Bool
     /// Full untruncated payload string hashed into `sessionAllowKey` when `preview` is truncated (defaults to `preview`).
     public let fullPayload: String?
+    /// When set, the action is shown with a short countdown and proceeds by itself unless the user cancels
+    /// (used for sending a message and for opening an unrequested link). Nil means the user must approve.
+    public let autoProceedSeconds: Double?
+    /// True for prompt-injection guards (anything asked for after untrusted web or message content was on
+    /// screen). These are asked even when "Confirm Before Risky Actions" is off.
+    public let ignoresGlobalToggle: Bool
 
     public init(
         reason: String,
@@ -24,7 +30,9 @@ public struct SafetyRisk: Sendable, Equatable {
         hardBlocked: Bool = false,
         targetRect: CGRect? = nil,
         allowSessionRemember: Bool = true,
-        fullPayload: String? = nil
+        fullPayload: String? = nil,
+        autoProceedSeconds: Double? = nil,
+        ignoresGlobalToggle: Bool = false
     ) {
         self.reason = reason
         self.summary = summary
@@ -33,6 +41,8 @@ public struct SafetyRisk: Sendable, Equatable {
         self.targetRect = targetRect
         self.allowSessionRemember = hardBlocked ? false : allowSessionRemember
         self.fullPayload = fullPayload
+        self.autoProceedSeconds = hardBlocked ? nil : autoProceedSeconds
+        self.ignoresGlobalToggle = ignoresGlobalToggle
     }
 
     public func withTargetRect(_ rect: CGRect?) -> SafetyRisk {
@@ -43,8 +53,38 @@ public struct SafetyRisk: Sendable, Equatable {
             hardBlocked: hardBlocked,
             targetRect: rect ?? targetRect,
             allowSessionRemember: allowSessionRemember,
-            fullPayload: fullPayload
+            fullPayload: fullPayload,
+            autoProceedSeconds: autoProceedSeconds,
+            ignoresGlobalToggle: ignoresGlobalToggle
         )
+    }
+}
+
+/// What the gate needs to know about outbound actions beyond the single step it is judging.
+public struct SafetyOutboundContext: Sendable, Equatable {
+    /// Text typed earlier in this task that has not been sent yet (empty when nothing was typed).
+    public var recentTypedText: String
+    /// Title of the window the keys or click would land in (usually names the chat, channel or mail thread).
+    public var windowTitle: String
+    /// Show the send countdown before Return / Cmd+Return / a Send button delivers a typed message.
+    public var confirmSends: Bool
+    /// Show the link countdown before opening a URL on a site the user did not ask for in a tainted session.
+    public var guardUnrequestedLinks: Bool
+    /// Exact URLs returned by `web_search` in this session. An attacker cannot put session data into those.
+    public var searchResultURLs: Set<String>
+
+    public init(
+        recentTypedText: String = "",
+        windowTitle: String = "",
+        confirmSends: Bool = true,
+        guardUnrequestedLinks: Bool = true,
+        searchResultURLs: Set<String> = []
+    ) {
+        self.recentTypedText = recentTypedText
+        self.windowTitle = windowTitle
+        self.confirmSends = confirmSends
+        self.guardUnrequestedLinks = guardUnrequestedLinks
+        self.searchResultURLs = searchResultURLs
     }
 }
 
@@ -62,7 +102,11 @@ public final class SafetyGate {
     public static let shared = SafetyGate()
 
     public nonisolated static let confirmationTimeoutSeconds: TimeInterval = 15.0
+    /// Countdown before a send or an unrequested link proceeds by itself.
+    public nonisolated static let autoProceedCountdownSeconds: TimeInterval = 3.0
     public private(set) var confirmationStartedAt: Date?
+    /// Length of the countdown for the confirmation on screen (15 s to approve, or the short auto-proceed one).
+    public private(set) var activeConfirmationTimeoutSeconds: TimeInterval = SafetyGate.confirmationTimeoutSeconds
 
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var timeoutTask: Task<Void, Never>?
@@ -222,7 +266,8 @@ public final class SafetyGate {
         excludedAppNames: Set<String> = [],
         webTainted: Bool = false,
         allowedWebHosts: Set<String> = [],
-        privacyShieldEnabled: Bool = true
+        privacyShieldEnabled: Bool = true,
+        outbound: SafetyOutboundContext = SafetyOutboundContext()
     ) -> SafetyRisk? {
         let effectiveApp = targetAppName.isEmpty ? frontmostApp : targetAppName
         let effectiveBundle = targetBundleID.isEmpty ? frontmostBundleID : targetBundleID
@@ -293,7 +338,8 @@ public final class SafetyGate {
                     summary: "Run AppleScript action",
                     preview: String(raw.prefix(120)),
                     allowSessionRemember: false,
-                    fullPayload: raw
+                    fullPayload: raw,
+                    ignoresGlobalToggle: webTainted
                 )
             }
 
@@ -331,7 +377,8 @@ public final class SafetyGate {
                     summary: "Watch screen",
                     preview: String(preview.prefix(120)),
                     allowSessionRemember: !webTainted && thenCmd.isEmpty && !riskyCondition,
-                    fullPayload: preview
+                    fullPayload: preview,
+                    ignoresGlobalToggle: webTainted
                 )
             }
 
@@ -383,7 +430,8 @@ public final class SafetyGate {
                     reason: "Opening Terminal/scripting app after web content",
                     summary: "Open \(target)",
                     preview: target,
-                    allowSessionRemember: false
+                    allowSessionRemember: false,
+                    ignoresGlobalToggle: true
                 )
             }
 
@@ -404,7 +452,8 @@ public final class SafetyGate {
                     summary: "Copy text to clipboard",
                     preview: String(txt.prefix(80)),
                     allowSessionRemember: false,
-                    fullPayload: txt
+                    fullPayload: txt,
+                    ignoresGlobalToggle: true
                 )
             }
 
@@ -442,7 +491,8 @@ public final class SafetyGate {
                     summary: "Replace selected text",
                     preview: String(txt.prefix(80)),
                     allowSessionRemember: false,
-                    fullPayload: txt
+                    fullPayload: txt,
+                    ignoresGlobalToggle: true
                 )
             }
 
@@ -482,7 +532,8 @@ public final class SafetyGate {
                     reason: "Quitting application after web content requires confirmation",
                     summary: "Press Cmd+Q",
                     preview: keyList.joined(separator: "+"),
-                    allowSessionRemember: false
+                    allowSessionRemember: false,
+                    ignoresGlobalToggle: true
                 )
             }
             if webTainted && hasCmd && keyList.contains("space") {
@@ -490,7 +541,8 @@ public final class SafetyGate {
                     reason: "Launching Spotlight after web content",
                     summary: "Press Cmd+Space",
                     preview: keyList.joined(separator: "+"),
-                    allowSessionRemember: false
+                    allowSessionRemember: false,
+                    ignoresGlobalToggle: true
                 )
             }
             if terminalAndScriptingApps.contains(appLow) && webTainted {
@@ -502,9 +554,17 @@ public final class SafetyGate {
                         reason: "Pasting or executing inside \(effectiveApp) after web content",
                         summary: "Press \(keyList.joined(separator: "+")) in \(effectiveApp)",
                         preview: keyList.joined(separator: "+"),
-                        allowSessionRemember: false
+                        allowSessionRemember: false,
+                        ignoresGlobalToggle: true
                     )
                 }
+            }
+            // Return or Cmd+Return after typing in a chat or mail app sends the message: show who and what,
+            // and send after a short countdown unless the user cancels.
+            if outbound.confirmSends,
+               isSendKeyCombo(keyList),
+               let sendRisk = sendRiskIfMessaging(app: effectiveApp, outbound: outbound, via: keyList.joined(separator: "+")) {
+                return sendRisk
             }
 
         case "open_url":
@@ -541,8 +601,37 @@ public final class SafetyGate {
                         summary: "Open URL on \(url.host ?? "web")",
                         preview: String(normalized.prefix(100)),
                         allowSessionRemember: false,
-                        fullPayload: normalized
+                        fullPayload: normalized,
+                        ignoresGlobalToggle: true
                     )
+                }
+                // Short data can ride in a path, query or subdomain to a host the attacker controls. A URL the
+                // user named, or one that `web_search` itself returned, cannot carry session data and is let through.
+                if outbound.guardUnrequestedLinks,
+                   !isKnownHost,
+                   !outbound.searchResultURLs.contains(canonicalURLKey(url)) {
+                    if hostLooksLikeEncodedData(hostLow) {
+                        return SafetyRisk(
+                            reason: "Link to an unrequested site with an encoded-looking subdomain after web content",
+                            summary: "Open URL on \(url.host ?? "web")",
+                            preview: String(normalized.prefix(100)),
+                            allowSessionRemember: false,
+                            fullPayload: normalized,
+                            ignoresGlobalToggle: true
+                        )
+                    }
+                    let carriesPayload = !(url.path.isEmpty || url.path == "/") || !query.isEmpty || !fragment.isEmpty
+                    if carriesPayload {
+                        return SafetyRisk(
+                            reason: "Link to a site you did not ask for, opened after reading web content. It opens in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel.",
+                            summary: "Open \(url.host ?? "link")",
+                            preview: String(normalized.prefix(100)),
+                            allowSessionRemember: false,
+                            fullPayload: normalized,
+                            autoProceedSeconds: autoProceedCountdownSeconds,
+                            ignoresGlobalToggle: true
+                        )
+                    }
                 }
             }
 
@@ -573,7 +662,8 @@ public final class SafetyGate {
                         summary: "Fetch \(hostLow)",
                         preview: String(normalized.prefix(100)),
                         allowSessionRemember: false,
-                        fullPayload: normalized
+                        fullPayload: normalized,
+                        ignoresGlobalToggle: true
                     )
                 }
             }
@@ -600,6 +690,14 @@ public final class SafetyGate {
                 let matchedShortButton = rawCandidate.count <= 36
                     && shortButtonDangerousWords.contains { containsWholePhrase($0, in: low) }
                 if matchedUnambiguous || matchedShortButton {
+                    // A Send button after typing in a chat or mail app gets the same countdown as Return.
+                    if !matchedUnambiguous,
+                       outbound.confirmSends,
+                       rawCandidate.count <= 36,
+                       containsWholePhrase("send", in: low),
+                       let sendRisk = sendRiskIfMessaging(app: effectiveApp, outbound: outbound, via: "\"\(rawCandidate.prefix(24))\"") {
+                        return sendRisk
+                    }
                     return SafetyRisk(
                         reason: "Irreversible, privileged, or outbound UI action",
                         summary: "Click \"\(rawCandidate.prefix(40))\"",
@@ -636,7 +734,8 @@ public final class SafetyGate {
                         reason: "Destructive or outbound menu command requested in web-tainted session",
                         summary: "Menu \"\(rawCandidate.prefix(40))\"",
                         preview: rawCandidate,
-                        allowSessionRemember: false
+                        allowSessionRemember: false,
+                        ignoresGlobalToggle: true
                     )
                 }
             }
@@ -674,7 +773,8 @@ public final class SafetyGate {
                     summary: "Run browser script",
                     preview: String(raw.prefix(100)),
                     allowSessionRemember: false,
-                    fullPayload: raw
+                    fullPayload: raw,
+                    ignoresGlobalToggle: webTainted
                 )
             }
 
@@ -682,6 +782,104 @@ public final class SafetyGate {
             break
         }
         return nil
+    }
+
+    // MARK: - Sends and unrequested links
+
+    /// Native chat and mail apps where Return (or Cmd+Return) delivers what was typed.
+    private nonisolated static let messagingApps: Set<String> = [
+        "messages", "whatsapp", "slack", "discord", "telegram", "signal", "messenger", "wechat", "line",
+        "microsoft teams", "teams", "mail", "microsoft outlook", "outlook", "spark", "superhuman",
+        "mimestream", "airmail", "thunderbird", "beeper", "element", "google chat", "proton mail"
+    ]
+
+    /// Window-title cues for the same services running in a browser tab.
+    private nonisolated static let messagingWindowCues: [String] = [
+        "gmail", "inbox", "outlook", "whatsapp", "messenger", "slack", "discord", "telegram",
+        "direct message", "linkedin", "microsoft teams", "proton mail", "yahoo mail", "icloud mail",
+        "google chat", "new message", "signal"
+    ]
+
+    /// True for Return / Enter alone or with Cmd or Ctrl. Shift and Option variants insert a newline instead.
+    public nonisolated static func isSendKeyCombo(_ keys: [String]) -> Bool {
+        let low = keys.map { $0.lowercased() }
+        guard low.contains("return") || low.contains("enter") else { return false }
+        let newlineModifiers: Set<String> = ["shift", "⇧", "option", "opt", "alt", "⌥"]
+        if low.contains(where: { newlineModifiers.contains($0) }) { return false }
+        let allowed: Set<String> = ["return", "enter", "cmd", "command", "meta", "⌘", "ctrl", "control", "⌃"]
+        return low.allSatisfy { allowed.contains($0) }
+    }
+
+    /// True when `action` is a `key` / `hotkey` step that would send a typed message.
+    public nonisolated static func isSendKeyAction(_ action: ActionStep) -> Bool {
+        guard action.op == "key" || action.op == "hotkey" else { return false }
+        let tokens = (action.keys ?? (action.key.map { [$0] } ?? []))
+            .flatMap { token -> [String] in
+                let trimmed = token.trimmingCharacters(in: .whitespaces)
+                if trimmed.contains("+") && trimmed.count > 1 {
+                    return trimmed.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces) }
+                }
+                return [trimmed]
+            }
+        return isSendKeyCombo(tokens)
+    }
+
+    public nonisolated static func isMessagingContext(app: String, windowTitle: String) -> Bool {
+        let appLow = app.lowercased()
+        if messagingApps.contains(appLow) { return true }
+        guard browserApps.contains(appLow) else { return false }
+        let titleLow = windowTitle.lowercased()
+        return messagingWindowCues.contains { titleLow.contains($0) }
+    }
+
+    private nonisolated static func sendRiskIfMessaging(
+        app: String,
+        outbound: SafetyOutboundContext,
+        via trigger: String
+    ) -> SafetyRisk? {
+        let typed = outbound.recentTypedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, isMessagingContext(app: app, windowTitle: outbound.windowTitle) else { return nil }
+        let title = outbound.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let place = title.isEmpty ? app : "\(app): \(title.prefix(44))"
+        return SafetyRisk(
+            reason: "Sends this message. It goes out in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel.",
+            summary: "Send in \(place)",
+            preview: String(typed.prefix(280)),
+            allowSessionRemember: false,
+            fullPayload: "\(trigger)|\(typed)",
+            autoProceedSeconds: autoProceedCountdownSeconds
+        )
+    }
+
+    /// Stable comparison key for a URL: lowercased host, path without a trailing slash, and the query.
+    public nonisolated static func canonicalURLKey(_ url: URL) -> String {
+        let host = canonicalHost(url.host ?? "")
+        var path = url.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if path == "/" { path = "" }
+        let query = url.query.map { "?\($0)" } ?? ""
+        return "\(host)\(path)\(query)"
+    }
+
+    public nonisolated static func canonicalURLKey(_ raw: String) -> String? {
+        tryNormalizeHTTPURL(raw).map { canonicalURLKey($0) }
+    }
+
+    /// A subdomain label that reads like an encoded payload rather than a name: long, or a long hex or
+    /// letter-and-digit run. The registrable part (last two labels) is never judged.
+    public nonisolated static func hostLooksLikeEncodedData(_ host: String) -> Bool {
+        let labels = canonicalHost(host).split(separator: ".").map(String.init)
+        guard labels.count >= 3 else { return false }
+        for label in labels.dropLast(2) {
+            if label.count >= 24 { return true }
+            guard label.count >= 12 else { continue }
+            let digits = label.filter(\.isNumber).count
+            let letters = label.filter(\.isLetter).count
+            let isHex = label.allSatisfy { $0.isHexDigit }
+            if isHex && digits >= 2 { return true }
+            if digits >= 4 && letters >= 4 { return true }
+        }
+        return false
     }
 
     /// Normalize `www.` prefixes and match subdomains cleanly (e.g. `www.youtube.com` matches `youtube.com`).
@@ -1020,7 +1218,8 @@ public final class SafetyGate {
                 reason: "Command requested in web-tainted session (prompt-injection guard)",
                 summary: "Run \(sourceLabel): \(trimmed.prefix(60))",
                 preview: trimmed,
-                allowSessionRemember: false
+                allowSessionRemember: false,
+                ignoresGlobalToggle: true
             )
         }
         if matchesDangerousShellPattern(norm: norm, rawLow: rawLow) {
@@ -1066,11 +1265,19 @@ public final class SafetyGate {
         return nil
     }
 
+    /// Whether a risk is put to the user. With confirmations switched off, ordinary risks pass silently, but a
+    /// prompt-injection guard is always asked.
+    public nonisolated static func shouldAsk(for risk: SafetyRisk, confirmationsEnabled: Bool) -> Bool {
+        if risk.hardBlocked { return false }
+        return confirmationsEnabled || risk.ignoresGlobalToggle
+    }
+
     /// Pause hands-free and await verbal "confirm" or "cancel" (auto-cancels safely after 15s).
     public func requestVerbalConfirmation(for risk: SafetyRisk) async -> Bool {
         if risk.hardBlocked { return false }
         let state = AppState.shared
-        guard state.requireVoiceConfirmation else { return true }
+        // "Confirm Before Risky Actions" off skips ordinary confirmations, but never a prompt-injection guard.
+        guard Self.shouldAsk(for: risk, confirmationsEnabled: state.requireVoiceConfirmation) else { return true }
         if isAllowedForSession(risk) {
             state.appendLog("SafetyGate: auto-allowed for session (\(risk.summary))")
             return true
@@ -1091,11 +1298,16 @@ public final class SafetyGate {
             allowSessionRemember: risk.allowSessionRemember
         )
         SoundCuePlayer.shared.play(.confirm)
-        if state.voiceReplyChoice != .off {
+        // A 3-second countdown is over before a spoken prompt would finish, so only full confirmations are read out.
+        if state.voiceReplyChoice != .off && risk.autoProceedSeconds == nil {
             DarianTTSPlayer.shared.speak("Please confirm: \(risk.summary)", voice: state.voiceReplyChoice)
         }
 
-        let timeoutNs = UInt64(Self.confirmationTimeoutSeconds * 1_000_000_000)
+        // A countdown risk proceeds when its time runs out; everything else cancels safely after 15 s.
+        let proceedsOnTimeout = risk.autoProceedSeconds != nil
+        let timeoutSeconds = risk.autoProceedSeconds ?? Self.confirmationTimeoutSeconds
+        activeConfirmationTimeoutSeconds = timeoutSeconds
+        let timeoutNs = UInt64(timeoutSeconds * 1_000_000_000)
         let approved = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             self.confirmationContinuation?.resume(returning: false)
             self.confirmationContinuation = cont
@@ -1103,12 +1315,14 @@ public final class SafetyGate {
             self.timeoutTask?.cancel()
             self.timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: timeoutNs)
-                self?.resolveConfirmation(approved: false)
+                guard !Task.isCancelled else { return }
+                self?.resolveConfirmation(approved: proceedsOnTimeout)
             }
         }
 
         pendingRiskForSessionAllow = nil
         confirmationStartedAt = nil
+        activeConfirmationTimeoutSeconds = Self.confirmationTimeoutSeconds
         state.pendingConfirmation = nil
         return approved
     }

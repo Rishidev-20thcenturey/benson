@@ -1398,7 +1398,7 @@ public struct SettingsView: View {
         Toggle(isOn: $appState.enableShellAndAppleScript) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Instant App & Tab Shortcuts")
-                Text("Switches and reuses browser tabs fast (terminal commands still ask first)")
+                Text("Switches and reuses browser tabs fast")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1425,11 +1425,13 @@ public struct SettingsView: View {
         Toggle(isOn: $appState.requireVoiceConfirmation) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Confirm Before Risky Actions")
-                Text("Asks you to click Confirm (or say \"confirm\") before deleting, sending, or running commands")
+                Text("Asks you to click Confirm (or say \"confirm\") before deleting, sending, or running commands. Requests that follow web or message content always ask.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
+
+        AgentCoreSettingsRows(appState: appState)
 
         // C17a: Stealth on Screen Share
         Toggle(isOn: $appState.stealthOnScreenShare) {

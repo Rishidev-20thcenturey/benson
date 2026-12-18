@@ -9,7 +9,17 @@ import Foundation
 public enum JarvisMCPServer {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "benson-macos"
-    public static let serverVersion = "0.5.0"
+    /// Used when the binary runs outside the app bundle (for example `swift run`), where there is no Info.plist.
+    public static let fallbackServerVersion = "0.5.7"
+    /// The app's own version, so MCP clients always see the release they are talking to.
+    public static let serverVersion: String = resolveServerVersion(
+        bundleVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    )
+
+    static func resolveServerVersion(bundleVersion: String?) -> String {
+        let trimmed = bundleVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? fallbackServerVersion : trimmed
+    }
     public static let maxStdioLineBytes = 4 * 1024 * 1024
 
     /// Main-thread-safe stdio JSON-RPC 2.0 entry point (called from `JarvisEntry.main()` when `--mcp` is passed).
@@ -528,11 +538,14 @@ public enum JarvisMCPServer {
                 dx: nil, dy: nil, text: nil, key: nil, keys: nil, target: nil,
                 url: normalizedURL, query: nil, script: nil, command: nil, ms: nil, label: nil
             )
+            // The MCP client asked for this URL itself and there is no card to count down on, so the
+            // unrequested-link countdown does not apply here. Every other URL check still does.
             if let risk = SafetyGate.evaluateRisk(
                 for: step,
                 excludedAppNames: prefs.excludedApps,
                 webTainted: true,
-                privacyShieldEnabled: prefs.enabled
+                privacyShieldEnabled: prefs.enabled,
+                outbound: SafetyOutboundContext(confirmSends: false, guardUnrequestedLinks: false)
             ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
