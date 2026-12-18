@@ -801,12 +801,11 @@ private struct SkydiveStatusWidgetView: View {
         .padding(.trailing, 5.5)
         .padding(.vertical, 4.5)
         .background {
-            // Real Liquid Glass on macOS 26+ (adapts to Light/Dark, Reduce Transparency,
-            // Increase Contrast, and the system glass-transparency slider); painted
+            // Real Liquid Glass on macOS 26+, pinned dark with a near-black scrim so the white
+            // label stays readable in Light Mode (see `BensonGlass.darkBackdrop`); painted
             // frosted-dark fallback on macOS 14–25. HIG "Materials"/"Adopting Liquid Glass".
             if #available(macOS 26.0, *) {
-                Color.clear
-                    .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                BensonGlass.darkBackdrop(in: Capsule())
                     .overlay {
                         if appState.steeringNotedFlash {
                             Capsule()
@@ -872,8 +871,7 @@ private struct SkydiveStatusWidgetView: View {
         .padding(.vertical, 6)
         .background {
             if #available(macOS 26.0, *) {
-                Color.clear
-                    .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                BensonGlass.darkBackdrop(in: Capsule())
             } else {
                 ZStack {
                     DarkGlassPillBackdrop(cornerRadius: 18, isActive: visibility.isVisible)
@@ -908,8 +906,7 @@ private struct SkydiveStatusWidgetView: View {
             .padding(.vertical, 7)
             .background {
                 if #available(macOS 26.0, *) {
-                    Color.clear
-                        .glassEffect(BensonGlass.tintedRegular, in: Capsule())
+                    BensonGlass.darkBackdrop(in: Capsule())
                 } else {
                     Capsule()
                         .fill(.ultraThinMaterial)
@@ -1183,8 +1180,7 @@ private struct SkydiveStatusWidgetView: View {
     @ViewBuilder
     private func confirmCardBackground() -> some View {
         if #available(macOS 26.0, *) {
-            Color.clear
-                .glassEffect(BensonGlass.tintedRegular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            BensonGlass.darkBackdrop(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         } else {
             ZStack {
                 DarkGlassPillBackdrop(cornerRadius: 20, isActive: visibility.isVisible)

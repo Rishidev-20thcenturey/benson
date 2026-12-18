@@ -383,17 +383,15 @@ private struct NotchCommandBarView: View {
             // Real Liquid Glass on macOS 26+ (tinted near-black to keep the white foreground
             // legible and the notch-flush identity); painted-black fallback on macOS 14–25.
             if #available(macOS 26.0, *) {
-                Color.clear
-                    .glassEffect(
-                        BensonGlass.tintedRegular,
-                        in: UnevenRoundedRectangle(
-                            topLeadingRadius: 0,
-                            bottomLeadingRadius: 20,
-                            bottomTrailingRadius: 20,
-                            topTrailingRadius: 0,
-                            style: .continuous
-                        )
+                BensonGlass.darkBackdrop(
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 0,
+                        bottomLeadingRadius: 20,
+                        bottomTrailingRadius: 20,
+                        topTrailingRadius: 0,
+                        style: .continuous
                     )
+                )
             } else {
                 UnevenRoundedRectangle(
                     topLeadingRadius: 0,
