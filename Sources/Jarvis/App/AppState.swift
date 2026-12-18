@@ -150,6 +150,24 @@ public enum AbortHotkey: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// Where the floating status pill sits along the top of the screen. It can be dragged between
+/// the three slots so it never covers what the user is reading.
+public enum StatusPillPlacement: String, CaseIterable, Identifiable, Codable, Sendable {
+    case topLeft = "topLeft"
+    case topCenter = "topCenter"
+    case topRight = "topRight"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .topLeft: return "Top Left"
+        case .topCenter: return "Top Center"
+        case .topRight: return "Top Right"
+        }
+    }
+}
+
 public struct PendingConfirmation: Sendable, Equatable {
     public let summary: String
     public let reason: String
@@ -178,6 +196,9 @@ public struct PermissionStatus: Sendable, Equatable {
     public var speechRecognition: Bool = false
     public var accessibility: Bool = false
     public var screenRecording: Bool = false
+    /// Input Monitoring. Only the event-tap shortcuts need it (Esc twice, push-to-talk); the
+    /// Carbon hotkeys (command bar, Option+Esc) work without it.
+    public var inputMonitoring: Bool = false
 }
 
 public struct TokenUsageStats: Codable, Sendable, Equatable {
@@ -414,9 +435,38 @@ public final class AppState: ObservableObject {
     public static let shared = AppState()
 
     // Live runtime state
-    @Published public var phase: JarvisPhase = .sleeping
-    @Published public var isSessionAwake: Bool = false
-    @Published public var isWakeListeningEnabled: Bool = true
+    @Published public var phase: JarvisPhase = .sleeping {
+        didSet { if oldValue != phase { handlePhaseChanged(from: oldValue) } }
+    }
+    @Published public var isSessionAwake: Bool = false {
+        didSet {
+            if !isSessionAwake, openSessionDeadline != nil { openSessionDeadline = nil }
+        }
+    }
+    /// The master listening switch. Persisted, so turning it off survives a relaunch or login.
+    @Published public var isWakeListeningEnabled: Bool {
+        didSet { UserDefaults.standard.set(isWakeListeningEnabled, forKey: "jarvis.wakeListeningEnabled") }
+    }
+    /// When the open-mic window (follow-ups without the wake word) closes on its own; nil while dormant.
+    @Published public var openSessionDeadline: Date? = nil
+    /// Set while the microphone cannot be started, so the failure is visible instead of only logged.
+    @Published public var micFailureNote: String? = nil
+    /// Plain-language summary of the most recent failure, shown in the menu-bar tooltip.
+    @Published public var lastErrorSummary: String? = nil
+    public private(set) var lastErrorAt: Date? = nil
+    /// Short label for the pill's error state ("Key rejected", "Offline"); cleared when the pill hides.
+    @Published public var errorPillLabel: String? = nil
+    /// The most recent voice command as heard, shown when hovering the status pill. RAM only.
+    @Published public var lastHeardCommand: String = ""
+    public private(set) var lastHeardCommandAt: Date? = nil
+    /// One-line stage timings for the last finished turn (endpoint, STT, first token, first action, done).
+    @Published public var lastTurnTimingSummary: String = ""
+    /// 0...1 while the voice pack is downloading; nil otherwise.
+    @Published public var parakeetDownloadFraction: Double? = nil
+    /// True while listening is paused because the Mac is locked or the display is asleep.
+    @Published public var isListeningPausedForLock: Bool = false
+    /// True when open-mic follow-ups are being held back because media is playing through the speakers.
+    @Published public var isOpenMicHeldForMedia: Bool = false
 
     /// Backwards-compatible accessors routed to isolated `PopoverMetricsState` (zero `AppState` invalidations!).
     public var lastHeardPreview: String {
@@ -458,7 +508,17 @@ public final class AppState: ObservableObject {
 
     @Published public var pendingConfirmation: PendingConfirmation?
     /// C16a: Deterministic single-line status narration shown inside the top pill (0 extra tokens).
-    @Published public var liveStatusText: String = ""
+    @Published public var liveStatusText: String = "" {
+        didSet {
+            if liveStatusText != oldValue, phase == .acting, !liveStatusText.isEmpty,
+               liveStatusText != "Noted", liveStatusText != "Thinking" {
+                StageTimingRecorder.shared.mark(.firstAction)
+            }
+        }
+    }
+    /// Optional known target for the pill's verb ("YouTube" in "Opening YouTube"). Only ever an app
+    /// or site name Benson resolved itself, never transcript or on-screen text.
+    @Published public var liveStatusTarget: String = ""
     /// Brief (~1 s) emerald stroke flash on the status pill acknowledging a live steering note.
     @Published public var steeringNotedFlash: Bool = false
     /// C13: Compact clickable Mini-PiP preview of background CDP browser actions.
@@ -483,7 +543,13 @@ public final class AppState: ObservableObject {
         get { PopoverMetricsState.shared.memoryMB }
         set { PopoverMetricsState.shared.memoryMB = newValue }
     }
-    @Published public var lastLatencyMs: Int = 0
+    @Published public var lastLatencyMs: Int = 0 {
+        didSet {
+            // Instant local commands from the open mic never change `phase`, so the task-latency
+            // update is their "done" signal for stage timings.
+            if phase == .sleeping { finishStageTimingIfDispatched() }
+        }
+    }
     @Published public var sessionTurnCount: Int = 0
     @Published public var usageStats = TokenUsageStats()
     @Published public var monthlyUsageStats = TokenUsageStats()
@@ -528,7 +594,7 @@ public final class AppState: ObservableObject {
     @Published public var enableChimes: Bool {
         didSet { UserDefaults.standard.set(enableChimes, forKey: "jarvis.enableChimes") }
     }
-    /// Optional local Darian voice replies (Off / Pico / Nano / Clear — 0 MB RAM when Off or idle).
+    /// Spoken replies: Off, the macOS system voice, or a local Darian voice (0 MB RAM when Off or idle).
     @Published public var voiceReplyChoice: DarianVoiceChoice {
         didSet {
             UserDefaults.standard.set(voiceReplyChoice.rawValue, forKey: "jarvis.voiceReplyChoice")
@@ -643,6 +709,31 @@ public final class AppState: ObservableObject {
     @Published public var autoEffortBump: Bool {
         didSet { UserDefaults.standard.set(autoEffortBump, forKey: "jarvis.autoEffortBump") }
     }
+    /// Local "was that meant for me" check on open-mic speech (default ON; needs no cloud key).
+    @Published public var useLocalAddresseeFilter: Bool {
+        didSet { UserDefaults.standard.set(useLocalAddresseeFilter, forKey: "jarvis.useLocalAddresseeFilter") }
+    }
+    /// Require the wake word while another app is playing audio through the speakers (default OFF).
+    @Published public var requireWakeWordDuringMedia: Bool {
+        didSet { UserDefaults.standard.set(requireWakeWordDuringMedia, forKey: "jarvis.requireWakeWordDuringMedia") }
+    }
+    /// Core Audio UID of the microphone to listen on; empty follows the macOS default input.
+    @Published public var preferredInputDeviceUID: String {
+        didSet { UserDefaults.standard.set(preferredInputDeviceUID, forKey: "jarvis.preferredInputDeviceUID") }
+    }
+    /// Listen on the built-in mic while Bluetooth headphones are connected, so they stay in
+    /// high-quality playback mode (default OFF).
+    @Published public var preferBuiltInMicWithBluetooth: Bool {
+        didSet { UserDefaults.standard.set(preferBuiltInMicWithBluetooth, forKey: "jarvis.preferBuiltInMicWithBluetooth") }
+    }
+    /// Pause wake listening while the Mac is locked or the display sleeps (default ON).
+    @Published public var pauseListeningWhenLocked: Bool {
+        didSet { UserDefaults.standard.set(pauseListeningWhenLocked, forKey: "jarvis.pauseListeningWhenLocked") }
+    }
+    /// Where the status pill sits along the top of the screen (default center).
+    @Published public var statusPillPlacement: StatusPillPlacement {
+        didSet { UserDefaults.standard.set(statusPillPlacement.rawValue, forKey: "jarvis.statusPillPlacement") }
+    }
 
     // Verified Dec 2026 model IDs + Custom OpenAI-compatible provider (OpenRouter, Gemini, Groq, Ollama/MLX)
     @Published public var openAIFastModel: String {
@@ -691,6 +782,7 @@ public final class AppState: ObservableObject {
 
     private init() {
         let defaults = UserDefaults.standard
+        self.isWakeListeningEnabled = defaults.object(forKey: "jarvis.wakeListeningEnabled") as? Bool ?? true
         let savedProvider = LLMProviderChoice(rawValue: defaults.string(forKey: "jarvis.providerChoice") ?? "")
         self.providerChoice = (savedProvider == nil || savedProvider == .auto) ? .anthropic : savedProvider!
         self.reasoningEffort = ReasoningEffortLevel(rawValue: defaults.string(forKey: "jarvis.reasoningEffort") ?? "") ?? .lowest
@@ -732,6 +824,12 @@ public final class AppState: ObservableObject {
         self.abortHotkey = AbortHotkey(rawValue: defaults.string(forKey: "jarvis.abortHotkey") ?? "") ?? .optionEsc
         self.enableTTSBargeIn = defaults.object(forKey: "jarvis.enableTTSBargeIn") as? Bool ?? false
         self.autoEffortBump = defaults.object(forKey: "jarvis.autoEffortBump") as? Bool ?? true
+        self.useLocalAddresseeFilter = defaults.object(forKey: "jarvis.useLocalAddresseeFilter") as? Bool ?? true
+        self.requireWakeWordDuringMedia = defaults.object(forKey: "jarvis.requireWakeWordDuringMedia") as? Bool ?? false
+        self.preferredInputDeviceUID = defaults.string(forKey: "jarvis.preferredInputDeviceUID") ?? ""
+        self.preferBuiltInMicWithBluetooth = defaults.object(forKey: "jarvis.preferBuiltInMicWithBluetooth") as? Bool ?? false
+        self.pauseListeningWhenLocked = defaults.object(forKey: "jarvis.pauseListeningWhenLocked") as? Bool ?? true
+        self.statusPillPlacement = StatusPillPlacement(rawValue: defaults.string(forKey: "jarvis.statusPillPlacement") ?? "") ?? .topCenter
 
         self.openAIFastModel = "gpt-6-luna"
         self.openAIVisionModel = "gpt-6-luna"
@@ -766,6 +864,86 @@ public final class AppState: ObservableObject {
             self.monthlyUsageBuckets = pruned
             self.monthlyUsageStats = RollingUsageLedger.aggregate(pruned)
         }
+    }
+
+    // MARK: - Phase changes (stage timings, error presentation, VoiceOver)
+
+    private var errorPillTask: Task<Void, Never>?
+    /// How long the pill stays up in its error state before hiding again.
+    public nonisolated static let errorPillSeconds: Double = 7.0
+
+    private func finishStageTimingIfDispatched() {
+        guard StageTimingRecorder.shared.hasDispatchedTurn,
+              let timing = StageTimingRecorder.shared.finishTurn() else { return }
+        let line = StageTimingRecorder.summaryLine(timing)
+        lastTurnTimingSummary = line
+        appendLog("Timing: \(line)")
+    }
+
+    private func handlePhaseChanged(from old: JarvisPhase) {
+        if phase == .sleeping || phase == .error {
+            finishStageTimingIfDispatched()
+        }
+        if phase != .acting, !liveStatusTarget.isEmpty {
+            liveStatusTarget = ""
+        }
+        if phase == .error {
+            SoundCuePlayer.shared.play(.error)
+            if errorPillLabel == nil { errorPillLabel = "Error" }
+            errorPillTask?.cancel()
+            errorPillTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(Self.errorPillSeconds * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.errorPillLabel = nil
+                self.errorPillTask = nil
+                StatusPillController.shared.syncNow(appState: self)
+            }
+        } else if old == .error || errorPillLabel != nil {
+            // Any new activity replaces the error state.
+            if phase != .sleeping || old != .error {
+                errorPillTask?.cancel()
+                errorPillTask = nil
+                errorPillLabel = nil
+            }
+        }
+        AccessibilityAnnouncer.phaseChanged(from: old, to: phase)
+    }
+
+    /// Records the most recent failure for the menu-bar tooltip and diagnostics.
+    public func recordError(_ summary: String) {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastErrorSummary = trimmed
+        lastErrorAt = Date()
+    }
+
+    public func clearLastError() {
+        lastErrorSummary = nil
+        lastErrorAt = nil
+    }
+
+    /// Remembers what was heard for the pill's hover text and for error and question cards.
+    public func noteHeardCommand(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastHeardCommand = PrivacyRedactor.redactText(trimmed)
+        lastHeardCommandAt = Date()
+    }
+
+    /// The heard command, if it is recent enough to belong to the reply being shown.
+    public func recentHeardCommand(within seconds: Double = 90, now: Date = Date()) -> String? {
+        guard let at = lastHeardCommandAt, now.timeIntervalSince(at) <= seconds, !lastHeardCommand.isEmpty else {
+            return nil
+        }
+        return lastHeardCommand
+    }
+
+    /// Appends a "Heard: ..." line to error and question cards so a mis-hearing is visible at a glance.
+    public nonisolated static func replyWithHeardLine(_ reply: String, heard: String?) -> String {
+        guard let heard = heard?.trimmingCharacters(in: .whitespacesAndNewlines), !heard.isEmpty,
+              !reply.contains("\nHeard: \"") else { return reply }
+        let clipped = heard.count > 80 ? String(heard.prefix(79)) + "…" : heard
+        return "\(reply)\nHeard: \"\(clipped)\""
     }
 
     public func excludedAppNameSet() -> Set<String> {
@@ -973,6 +1151,10 @@ public final class AppState: ObservableObject {
         if self.replyText != trimmed {
             self.replyText = trimmed
         }
+        // Speak each sentence as soon as it is complete instead of waiting for the whole reply.
+        if voiceReplyChoice != .off {
+            DarianTTSPlayer.shared.speakStreamingSnapshot(trimmed, voice: voiceReplyChoice)
+        }
     }
 
     private var isReplyHoverPaused: Bool = false
@@ -1152,28 +1334,65 @@ public final class AppState: ObservableObject {
         actionLabel: String? = nil,
         action: (@MainActor () -> Void)? = nil
     ) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTrimmed.isEmpty else { return }
+
+        // Raw provider failures become one plain sentence with one action; the detail stays in the log.
+        var spokenText = rawTrimmed
+        var resolvedActionLabel = actionLabel
+        var resolvedAction = action
+        var minimumSeconds: Double = 0
+        let friendly = ErrorPresenter.present(rawReply: rawTrimmed, provider: providerChoice)
+        if let friendly {
+            spokenText = friendly.message
+            recordError(friendly.message)
+            if phase == .error { errorPillLabel = friendly.pillLabel }
+            if let target = friendly.action, let label = friendly.actionLabel, resolvedAction == nil || friendly.kind != .missingKey {
+                resolvedActionLabel = label
+                resolvedAction = { ErrorPresenter.perform(target) }
+            }
+            minimumSeconds = 9.0
+        } else if phase == .error {
+            recordError(rawTrimmed)
+        }
+        // Errors and questions show what was heard, so a mis-hearing is obvious.
+        let invitesAnswer = ShortAnswerWindow.replyInvitesAnswer(spokenText)
+        let trimmed = (friendly != nil || invitesAnswer)
+            ? Self.replyWithHeardLine(spokenText, heard: recentHeardCommand())
+            : spokenText
+
         if let rect = Self.replySamplingRect(for: anchor),
            let luma = ScreenVisionEngine.shared.regionLuminance(in: rect) {
             self.replyUseLightSurface = Self.shouldUseLightReplyCard(backgroundLuminance: luma)
         } else {
             self.replyUseLightSurface = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         }
-        let cleanedActionLabel = actionLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasValidAction = (cleanedActionLabel?.isEmpty == false) && action != nil
+        let cleanedActionLabel = resolvedActionLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidAction = (cleanedActionLabel?.isEmpty == false) && resolvedAction != nil
         self.replyAnchorPoint = anchor
         self.replyAvoidRect = avoidRect
         self.replyActionLabel = hasValidAction ? cleanedActionLabel : nil
-        self.replyAction = hasValidAction ? action : nil
+        self.replyAction = hasValidAction ? resolvedAction : nil
         self.isReplyStreaming = false
         self.replyText = trimmed
         self.lastReplyText = trimmed
         if speak && voiceReplyChoice != .off {
-            DarianTTSPlayer.shared.speak(trimmed, voice: voiceReplyChoice)
+            // Continues a reply that was already being spoken sentence by sentence while it streamed.
+            DarianTTSPlayer.shared.finishStreamingReply(spokenText, voice: voiceReplyChoice)
+        } else {
+            DarianTTSPlayer.shared.endStreamingReplySilently()
+            // With no spoken voice, VoiceOver users still need to hear the reply.
+            AccessibilityAnnouncer.announce(spokenText, highPriority: friendly != nil)
+        }
+        // While Benson's own question is on screen, a one-word answer is an answer, not noise.
+        if invitesAnswer, friendly == nil {
+            ShortAnswerWindow.open(forSeconds: max(seconds ?? 20.0, 12.0))
+        } else {
+            ShortAnswerWindow.close()
         }
         replyHideTask?.cancel()
-        if let seconds {
+        if let rawSeconds = seconds {
+            let seconds = max(rawSeconds, minimumSeconds)
             let readTime = max(seconds, min(14.0, Double(trimmed.count) * 0.045 + 2.5))
             self.lastReplyReadTime = readTime
             // Keep any active non-persistent annotations visible for the full duration of the reply card
@@ -1204,6 +1423,7 @@ public final class AppState: ObservableObject {
         replyAvoidRect = nil
         replyActionLabel = nil
         replyAction = nil
+        ShortAnswerWindow.close()
         DarianTTSPlayer.shared.stop()
     }
 

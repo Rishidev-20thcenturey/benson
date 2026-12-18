@@ -3413,7 +3413,7 @@ public final class JarvisOrchestrator {
                     return ("Can't use \"\(trigger)\" — that trigger is reserved.", nil)
                 }
                 if let saved = JarvisShortcutStore.shared.save(trigger: trigger, action: action, wakeWord: wakeWord) {
-                    return ("Saved shortcut: \"\(saved.trigger)\"", nil)
+                    return ("Saved shortcut: \"\(saved.trigger)\" runs \(saved.action)", nil)
                 }
                 return ("Couldn't save shortcut.", nil)
             case .delete(let trigger):

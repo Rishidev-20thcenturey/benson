@@ -489,7 +489,45 @@ public final class SpeakerVerifierController {
         guard score.isFinite else {
             return (true, nil)
         }
-        return (score >= defaultThreshold, score)
+        let threshold = Self.acceptanceThreshold(
+            base: defaultThreshold,
+            clipSeconds: Double(pcm16k.count) / Double(Self.sampleRate)
+        )
+        return (score >= threshold, score)
+    }
+
+    /// Verifies a spoken approval. Unlike `verify`, a clip that is too short to embed is reported
+    /// as `.tooShort` instead of being accepted, so a quick "confirm" from another voice cannot
+    /// slip past an enrolled Voice ID.
+    public func verifyForApproval(
+        pcm16k: [Int16],
+        deviceID: String = "default"
+    ) async -> ApprovalCheck {
+        guard #available(macOS 15.0, *), isEnabled else {
+            return .unavailable
+        }
+        let key = Self.normalizedDeviceID(deviceID)
+        guard let profile = store.profiles[key],
+              profile.centroid.count == Self.embeddingDim else {
+            return .unavailable
+        }
+        guard pcm16k.count >= Self.minimumClipSamples else {
+            return .tooShort
+        }
+        guard await ensureModelLoadedIfInstalled(),
+              let emb = await worker.extractEmbedding(pcm16k: pcm16k),
+              emb.count == Self.embeddingDim else {
+            return .unavailable
+        }
+        let score = Self.cosineSimilarity(emb, profile.centroid)
+        guard score.isFinite else {
+            return .unavailable
+        }
+        let threshold = Self.acceptanceThreshold(
+            base: defaultThreshold,
+            clipSeconds: Double(pcm16k.count) / Double(Self.sampleRate)
+        )
+        return score >= threshold ? .accepted(score: score) : .rejected(score: score)
     }
 
     /// Slowly adapts an existing device centroid (`alpha = 0.05` EMA) from an explicitly verified
@@ -609,8 +647,52 @@ public final class SpeakerVerifierController {
             && !isStopOrScroll
     }
 
+    /// Shortest clip (seconds) an embedding can be extracted from.
+    public nonisolated static let minimumClipSeconds: Double = 0.5
+    /// How much the similarity threshold relaxes for clips shorter than `minimumEnforceDurationSeconds`,
+    /// where the embedding is noisier. Keeps short commands gated without rejecting the owner.
+    public nonisolated static let shortClipThresholdRelief: Float = 0.07
+
+    /// Open-mic policy once Voice ID is enrolled: every utterance that can be embedded is verified,
+    /// including short ones ("open X", "yes"). Push-to-Talk and manual triggers are physical and
+    /// stay exempt, and anyone may say "stop".
+    public nonisolated static func shouldEnforceOpenMic(
+        clipSeconds: Double,
+        isPTT: Bool,
+        isManual: Bool,
+        isStop: Bool
+    ) -> Bool {
+        clipSeconds.isFinite
+            && clipSeconds >= minimumClipSeconds
+            && !isPTT
+            && !isManual
+            && !isStop
+    }
+
+    /// Similarity threshold for a clip of `clipSeconds`.
+    public nonisolated static func acceptanceThreshold(base: Float, clipSeconds: Double) -> Float {
+        guard clipSeconds.isFinite, clipSeconds < minimumEnforceDurationSeconds else { return base }
+        return max(0.30, base - shortClipThresholdRelief)
+    }
+
+    /// Outcome of verifying a spoken approval ("confirm").
+    public enum ApprovalCheck: Equatable, Sendable {
+        case accepted(score: Float)
+        case rejected(score: Float)
+        /// Enrolled for this microphone, but the clip is too short to verify. The approval must be
+        /// repeated or clicked; it is never waved through.
+        case tooShort
+        /// Voice ID cannot run here (not enrolled for this microphone, or the model is unavailable).
+        case unavailable
+    }
+
     /// Reads the CoreAudio default input device UID, falling back to `"default"`.
+    /// When Benson is pinned to a specific microphone, that device's UID is returned instead, so
+    /// voice profiles stay tied to the microphone actually in use.
     public nonisolated static func currentDefaultInputDeviceUID() -> String {
+        if let pinned = AudioInputDevices.activeOverrideUID, !pinned.isEmpty {
+            return pinned
+        }
         var deviceID = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         var addr = AudioObjectPropertyAddress(

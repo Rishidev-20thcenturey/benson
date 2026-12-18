@@ -59,6 +59,13 @@ if [[ -f "${ROOT_DIR}/Resources/Earlybird/earlybird.safetensors" ]]; then
   cp "${ROOT_DIR}/Resources/Earlybird/tokenizer.json" "${CONTENTS_DIR}/Resources/Earlybird/"
 fi
 
+# Bundle the shared voice data (control words, wake and endpoint constants, golden vectors).
+# The app falls back to its built-in copy if these are missing, so this never blocks a build.
+if [[ -d "${ROOT_DIR}/Resources/Shared" ]]; then
+  mkdir -p "${CONTENTS_DIR}/Resources/Shared"
+  cp "${ROOT_DIR}/Resources/Shared/"*.json "${CONTENTS_DIR}/Resources/Shared/"
+fi
+
 # Bundle standalone zero-Python Darian voice binaries (pico / nano / clear) if staged inside repo Resources/Darian
 HELPERS_DIR="${CONTENTS_DIR}/Helpers"
 mkdir -p "${HELPERS_DIR}"

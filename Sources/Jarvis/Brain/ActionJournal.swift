@@ -450,13 +450,17 @@ public final class JarvisShortcutStore: @unchecked Sendable {
             }
         }
 
-        if let r = cleaned.range(of: "when i say ", options: [.caseInsensitive, .anchored]) {
-            let rest = String(cleaned[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            for sep in [", then ", ", ", " then ", ","] {
-                if let sr = rest.range(of: sep, options: .caseInsensitive) {
-                    let trig = String(rest[..<sr.lowerBound]).trimmingCharacters(in: trigTrim)
-                    let act = String(rest[sr.upperBound...])
-                        .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
+        // "when I say X, Y". Speech recognizers add a comma after "say" ("When I say, good morning, ...")
+        // or drop every comma, so the lead is matched without relying on the punctuation after it.
+        if let r = cleaned.range(of: "when i say", options: [.caseInsensitive, .anchored]) {
+            let after = cleaned[r.upperBound...]
+            let leadEnded = after.isEmpty || after.first.map { $0.isWhitespace || $0 == "," || $0 == ":" } == true
+            if leadEnded {
+                let rest = String(after)
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",:")))
+                if let parts = splitTriggerAndAction(rest) {
+                    let trig = parts.trigger.trimmingCharacters(in: trigTrim)
+                    let act = normalizeSpokenSteps(parts.action)
                     if !trig.isEmpty && !act.isEmpty {
                         return .save(trigger: trig, action: act)
                     }
@@ -476,6 +480,134 @@ public final class JarvisShortcutStore: @unchecked Sendable {
             }
         }
 
+        return nil
+    }
+
+    /// Splits "good morning, open Mail then open Calendar" into its trigger and action.
+    /// Order of preference: a quoted trigger, then the earliest separator (a comma or " then "),
+    /// then the first action verb when the recognizer produced no punctuation at all.
+    static func splitTriggerAndAction(_ rest: String) -> (trigger: String, action: String)? {
+        let actionTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ","))
+        guard !rest.isEmpty else { return nil }
+
+        // 1. Quoted trigger: when I say "lights, camera" open Photo Booth
+        let openers: [Character: Character] = ["\"": "\"", "“": "”", "‘": "’"]
+        if let first = rest.first, let closer = openers[first] {
+            let afterOpen = rest.index(after: rest.startIndex)
+            if let closeIdx = rest[afterOpen...].firstIndex(of: closer) {
+                let trigger = String(rest[afterOpen..<closeIdx])
+                var action = String(rest[rest.index(after: closeIdx)...]).trimmingCharacters(in: actionTrim)
+                if let thenRange = action.range(of: "then ", options: [.caseInsensitive, .anchored]) {
+                    action = String(action[thenRange.upperBound...]).trimmingCharacters(in: actionTrim)
+                }
+                if !trigger.isEmpty && !action.isEmpty {
+                    return (trigger, action)
+                }
+            }
+        }
+
+        // 2. Earliest separator wins (longest first on a tie), so a later " then " inside the action
+        // never swallows part of it into the trigger.
+        var best: (range: Range<String.Index>, length: Int)?
+        for sep in [", then ", " then ", ", ", ","] {
+            guard let found = rest.range(of: sep, options: .caseInsensitive) else { continue }
+            if let current = best {
+                if found.lowerBound < current.range.lowerBound
+                    || (found.lowerBound == current.range.lowerBound && sep.count > current.length) {
+                    best = (found, sep.count)
+                }
+            } else {
+                best = (found, sep.count)
+            }
+        }
+        if let best {
+            let trigger = String(rest[..<best.range.lowerBound])
+            let action = String(rest[best.range.upperBound...]).trimmingCharacters(in: actionTrim)
+            if !trigger.trimmingCharacters(in: .whitespaces).isEmpty && !action.isEmpty {
+                return (trigger, action)
+            }
+        }
+
+        // 3. No punctuation: the action starts at the first action verb after at least one trigger word.
+        let words = rest.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard words.count >= 2 else { return nil }
+        let verbs = VoiceLexicon.active.coreActionVerbs
+        let punct = CharacterSet.punctuationCharacters
+        for idx in 1..<words.count {
+            let bare = words[idx].lowercased().trimmingCharacters(in: punct)
+            if verbs.contains(bare) {
+                let trigger = words[..<idx].joined(separator: " ")
+                let action = words[idx...].joined(separator: " ")
+                return (trigger, action)
+            }
+        }
+        return nil
+    }
+
+    /// Spoken step lists use "then"; stored shortcuts separate steps with ";".
+    static func normalizeSpokenSteps(_ action: String) -> String {
+        var out = action.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",")))
+        for spoken in [", and then ", " and then ", ", then ", " then "] {
+            out = out.replacingOccurrences(of: spoken, with: "; ", options: .caseInsensitive)
+        }
+        return out
+    }
+
+    private static func compactTrigger(_ normalized: String) -> String {
+        String(normalized.filter { $0.isLetter || $0.isNumber })
+    }
+
+    /// Conservative fuzzy match for a spoken trigger, used only when no exact match exists.
+    /// It tolerates what speech recognition actually does to a phrase (a split or joined word such
+    /// as "set up" for "setup", a dropped hyphen, a same-sounding spelling) and nothing looser,
+    /// because a false match runs the shortcut's actions. Ambiguous matches return nil.
+    static func fuzzyMatch(_ spokenNormalized: String, in candidates: [VoiceShortcut]) -> VoiceShortcut? {
+        let spokenCompact = compactTrigger(spokenNormalized)
+        guard spokenCompact.count >= 4 else { return nil }
+        let spokenTokens = spokenNormalized.split(separator: " ").map { compactTrigger(String($0)) }.filter { !$0.isEmpty }
+
+        var compactMatches: [VoiceShortcut] = []
+        var fuzzyMatches: [VoiceShortcut] = []
+        for candidate in candidates {
+            let trigNorm = normalizeTrigger(candidate.trigger)
+            let trigCompact = compactTrigger(trigNorm)
+            guard trigCompact.count >= 4 else { continue }
+            if trigCompact == spokenCompact {
+                compactMatches.append(candidate)
+                continue
+            }
+            guard trigCompact.count >= 6, spokenCompact.count >= 6 else { continue }
+            let trigTokens = trigNorm.split(separator: " ").map { compactTrigger(String($0)) }.filter { !$0.isEmpty }
+            if trigTokens.count == spokenTokens.count, !trigTokens.isEmpty {
+                var allClose = true
+                var inexact = 0
+                for (lhs, rhs) in zip(trigTokens, spokenTokens) {
+                    if lhs == rhs { continue }
+                    inexact += 1
+                    guard lhs.count >= 4, rhs.count >= 4 else {
+                        allClose = false
+                        break
+                    }
+                    let distance = WakeAndSTTManager.damerauLevenshtein(lhs, rhs)
+                    let samePhonetics = WakeAndSTTManager.phoneticCode(lhs) == WakeAndSTTManager.phoneticCode(rhs)
+                    if !((samePhonetics && distance <= 2) || (distance <= 1 && min(lhs.count, rhs.count) >= 5)) {
+                        allClose = false
+                        break
+                    }
+                }
+                // At most one word may differ, so two different commands never collapse into one.
+                if allClose && inexact == 1 {
+                    fuzzyMatches.append(candidate)
+                    continue
+                }
+            }
+            if min(trigCompact.count, spokenCompact.count) >= 8,
+               WakeAndSTTManager.damerauLevenshtein(trigCompact, spokenCompact) <= 1 {
+                fuzzyMatches.append(candidate)
+            }
+        }
+        if compactMatches.count == 1 { return compactMatches[0] }
+        if compactMatches.isEmpty && fuzzyMatches.count == 1 { return fuzzyMatches[0] }
         return nil
     }
 
@@ -588,7 +720,9 @@ public final class JarvisShortcutStore: @unchecked Sendable {
         guard !norm.isEmpty else { return nil }
         return lock.withLock {
             reloadUnlockedIfNeeded()
-            return cachedByTrigger[norm]
+            if let exact = cachedByTrigger[norm] { return exact }
+            guard !cachedOrdered.isEmpty else { return nil }
+            return Self.fuzzyMatch(norm, in: cachedOrdered)
         }
     }
 
