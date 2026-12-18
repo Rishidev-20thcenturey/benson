@@ -660,6 +660,15 @@ public final class ResilientLLMClient: JarvisLLMClient, @unchecked Sendable {
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: onSayDelta, onIgnoreKnown: { _ in })
+    }
+
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+    ) async throws -> LLMResponseResult {
         let emitted = OSAllocatedUnfairLock(initialState: false)
         let trackedAction: @Sendable (ActionStep) -> Void = { step in
             emitted.withLock { $0 = true }
@@ -673,7 +682,7 @@ public final class ResilientLLMClient: JarvisLLMClient, @unchecked Sendable {
         if let fallback, primaryIsCoolingDown {
             let rewritten = fallback.rewrite(payload)
             return try await LLMRetryPolicy.runStreaming(onActionReady: trackedAction, onSayDelta: trackedSay, sleeper: sleeper) { onA, onS in
-                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS)
+                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onIgnoreKnown)
             }
         }
 
@@ -684,7 +693,7 @@ public final class ResilientLLMClient: JarvisLLMClient, @unchecked Sendable {
                 sleeper: sleeper,
                 onRetry: { [weak self] a, d, e in self?.noteRetry(a, d, e) }
             ) { onA, onS in
-                try await self.primary.executePlanStreaming(payload, onActionReady: onA, onSayDelta: onS)
+                try await self.primary.executePlanStreaming(payload, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onIgnoreKnown)
             }
         } catch {
             guard let fallback,
@@ -697,7 +706,7 @@ public final class ResilientLLMClient: JarvisLLMClient, @unchecked Sendable {
             onNotice?("\(primaryLabel) is overloaded. Using \(fallback.label) for the next minute.")
             let rewritten = fallback.rewrite(payload)
             return try await LLMRetryPolicy.runStreaming(onActionReady: trackedAction, onSayDelta: trackedSay, sleeper: sleeper) { onA, onS in
-                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS)
+                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onIgnoreKnown)
             }
         }
     }

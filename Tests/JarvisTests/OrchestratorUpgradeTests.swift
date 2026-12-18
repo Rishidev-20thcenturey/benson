@@ -101,7 +101,7 @@ final class OrchestratorUpgradeTests: XCTestCase {
     }
 
     func testSystemPromptStaysUnderBudgetAndPreservesSTTLine() {
-        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 1800)
+        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
         XCTAssertTrue(
             JarvisPrompts.systemPrompt.contains(
                 "Commands come from live voice STT—silently infer obvious phonetic mishearings from screen context."

@@ -66,7 +66,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         guard useWebSocketMode, !apiKey.isEmpty, !modelID.isEmpty else { return }
         let fastMode = useFastMode
         let event = buildWebSocketPrewarmEvent(modelID: modelID, systemPrompt: systemPrompt, fastMode: fastMode)
-        guard let data = try? JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes, .sortedKeys]),
+        guard let data = try? LLMNetworking.serializeRequestBody(event),
               let json = String(data: data, encoding: .utf8) else {
             return
         }
@@ -144,6 +144,17 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: onSayDelta, onIgnoreKnown: { _ in })
+    }
+
+    /// The early `ignore` callback fires on the REST SSE transport. WebSocket mode never calls it, so an
+    /// open-mic first turn there keeps holding its actions until the response ends, as before.
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+    ) async throws -> LLMResponseResult {
         guard !payload.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         let clock = ContinuousClock()
@@ -198,7 +209,8 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     start: start,
                     clock: clock,
                     onActionReady: onActionReady,
-                    onSayDelta: onSayDelta
+                    onSayDelta: onSayDelta,
+                    onIgnoreKnown: onIgnoreKnown
                 )
             } catch LLMClientError.httpError(400, let errText) {
                 if !retriedDetail && hasImage && currentDetail == Self.defaultImageDetail && Self.isImageDetailError(errText) {
@@ -224,7 +236,8 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         start: ContinuousClock.Instant,
         clock: ContinuousClock,
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
-        onSayDelta: @escaping @Sendable (String) -> Void
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: (@Sendable (Bool) -> Void)? = nil
     ) async throws -> LLMResponseResult {
         var body = buildRequestBody(
             messages: payload.messages,
@@ -244,7 +257,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try LLMNetworking.serializeRequestBody(body)
 
         let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
         guard (200..<300).contains(status) else {
@@ -255,6 +268,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 
         var sseDecoder = SSELineDecoder()
         var accumulator = ResponsesStreamAccumulator()
+        accumulator.onIgnoreKnown = onIgnoreKnown
 
         for try await chunk in chunkStream {
             if Task.isCancelled { throw CancellationError() }
@@ -313,7 +327,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         req.assumesHTTP3Capable = true
         req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try LLMNetworking.serializeRequestBody(body)
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -429,7 +443,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         if canChain, let prevID = previousResponseID {
             event["previous_response_id"] = prevID
         }
-        let data = try JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes, .sortedKeys])
+        let data = try LLMNetworking.serializeRequestBody(event)
         guard let json = String(data: data, encoding: .utf8) else {
             throw LLMClientError.invalidResponse("Failed to encode OpenAI WebSocket frame")
         }
@@ -612,6 +626,9 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 private struct ResponsesStreamAccumulator {
     private var scanner = StreamingActionScanner()
     private var sayScanner = StreamingSayScanner()
+    private var ignoreScanner = StreamingIgnoreFlagScanner()
+    /// Fired at most once when the plan's top-level `ignore` flag has streamed in.
+    var onIgnoreKnown: (@Sendable (Bool) -> Void)?
     private var argBuffer = ""
     private var activeItemID: String?
     private var textBuffer = ""
@@ -647,6 +664,9 @@ private struct ResponsesStreamAccumulator {
             if (activeItemID == nil || itemID == nil || itemID == activeItemID),
                let delta = event["delta"] as? String {
                 argBuffer += delta
+                if let ignoreFlag = ignoreScanner.feed(delta) {
+                    onIgnoreKnown?(ignoreFlag)
+                }
                 for step in scanner.feed(delta) {
                     emittedStreamingOutput = true
                     onActionReady(step)

@@ -152,6 +152,56 @@ private final class LiveSayStreamGate: @unchecked Sendable {
     }
 }
 
+/// Thread-safe hold for streamed actions on an open-mic first turn: actions are buffered until the plan's
+/// `ignore` flag is known, released in order when it is false, and dropped when it is true.
+final class OpenMicActionGate: @unchecked Sendable {
+    private struct State {
+        var isOpen: Bool
+        var sealed: Bool = false
+        var buffered: [ActionStep] = []
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(open: Bool) {
+        state = OSAllocatedUnfairLock(initialState: State(isOpen: open))
+    }
+
+    /// Returns the steps to run now: the step itself when open, nothing while held or after a seal.
+    func offer(_ step: ActionStep) -> [ActionStep] {
+        state.withLock { s in
+            if s.sealed { return [] }
+            if s.isOpen { return [step] }
+            s.buffered.append(step)
+            return []
+        }
+    }
+
+    /// `ignore: false` arrived: open the gate and hand back everything held so far, in order.
+    func release() -> [ActionStep] {
+        state.withLock { s in
+            guard !s.sealed, !s.isOpen else { return [] }
+            s.isOpen = true
+            let held = s.buffered
+            s.buffered.removeAll()
+            return held
+        }
+    }
+
+    /// `ignore: true` arrived: nothing held or still to come may run.
+    func seal() {
+        state.withLock { s in
+            s.sealed = true
+            s.isOpen = false
+            s.buffered.removeAll()
+        }
+    }
+
+    var isOpen: Bool {
+        state.withLock { $0.isOpen }
+    }
+}
+
 /// Thread-safe SSE action bridge for speculative Turn-1 drafts: buffers streamed actions while speculative
 /// (executing ZERO UI actions) and flushes/forwards live into `LiveStreamBatchRunner` the instant promoted!
 private final class SpeculativeStreamBridge: @unchecked Sendable {
@@ -274,6 +324,9 @@ public final class JarvisOrchestrator {
     private var backgroundCDPTabID: String?
     /// Active user command text for the current task (used to prevent unrequested `watch_screen`/`guide_steps` triggers).
     private var activeUserCommand: String = ""
+    /// When Benson last asked something, said it was waiting, or was told to hold on. For a short while after,
+    /// whatever the user says is part of that exchange and can never be dropped as side talk.
+    private var lastEngagementAt: Date?
 
     private static let compactUtilityApps: Set<String> = [
         "calculator", "clock", "stickies", "system settings", "system preferences",
@@ -1414,6 +1467,7 @@ public final class JarvisOrchestrator {
         steeringQueue.removeAll()
         sessionMessages.removeAll()
         lastLLMCallAt = nil
+        lastEngagementAt = nil
         sessionWebTainted = false
         allowedWebHosts.removeAll()
         lastSpeculativePreOpen = nil
@@ -1628,6 +1682,14 @@ public final class JarvisOrchestrator {
         let state = AppState.shared
         let startedWithErrorReply = (state.phase == .error)
         activeUserCommand = command
+        // Snapshot before this command can refresh it: was a conversation with Benson already under way?
+        let engagedRecently = lastEngagementAt.map {
+            Date().timeIntervalSince($0) < IgnorePolicy.engagementWindowSeconds
+        } ?? false
+        let wakeWordForIgnore = state.wakeWord
+        if !untrustedOrigin && IgnorePolicy.isHoldInstruction(command) {
+            lastEngagementAt = Date()
+        }
 
         func cancelDraftIfUnused() {
             if let d = matchingDraft {
@@ -1790,6 +1852,7 @@ public final class JarvisOrchestrator {
         var turn = 0
         let maxTurns = 30
         var lastUnsentSay: String? = nil
+        var ignoreOverridden = false
 
         while !Task.isCancelled && isTaskStillCurrent(taskID) && turn < maxTurns {
             turn += 1
@@ -1935,8 +1998,14 @@ public final class JarvisOrchestrator {
                 frame = reuse.frame
                 lastFrame = reuse.frame
 
-                let stuckNow = needsRepetitionRecovery || unchangedScreenStreak >= 2 || consecutiveFailedTurns >= 2
-                if needsRepetitionRecovery || (stuckNow && !wasStuckTurn) {
+                // Re-checking or waiting without acting is a stall, not a failure: it gets a hint but no extra effort.
+                let stuckNow = IdleTurnPolicy.countsAsStuck(
+                    repetitionRecovery: needsRepetitionRecovery,
+                    observeStall: isObserveStallRecovery,
+                    unchangedStreak: unchangedScreenStreak,
+                    consecutiveFailedTurns: consecutiveFailedTurns
+                )
+                if (needsRepetitionRecovery && !isObserveStallRecovery) || (stuckNow && !wasStuckTurn) {
                     recoveryBumpCount += 1
                 }
                 if stuckNow {
@@ -1951,7 +2020,7 @@ public final class JarvisOrchestrator {
                     recoveryCount: recoveryBumpCount
                 )
                 if state.autoEffortBump && effectiveEffort != state.reasoningEffort
-                    && (needsRepetitionRecovery || unchangedScreenStreak == 3 || (stuckNow && !wasStuckTurn)) {
+                    && ((needsRepetitionRecovery && !isObserveStallRecovery) || unchangedScreenStreak == 3 || (stuckNow && !wasStuckTurn)) {
                     state.appendLog("Auto-boost effort: \(effectiveEffort.displayName) (stuck recovery)")
                 }
                 if boostTurnsRemaining > 0 { boostTurnsRemaining -= 1 }
@@ -2408,8 +2477,14 @@ public final class JarvisOrchestrator {
                 } else {
                     repetitionHint = nil
                 }
-                let stuckNow = needsRepetitionRecovery || unchangedScreenStreak >= 2 || consecutiveFailedTurns >= 2
-                if needsRepetitionRecovery || (stuckNow && !wasStuckTurn) {
+                // Re-checking or waiting without acting is a stall, not a failure: it gets a hint but no extra effort.
+                let stuckNow = IdleTurnPolicy.countsAsStuck(
+                    repetitionRecovery: needsRepetitionRecovery,
+                    observeStall: isObserveStallRecovery,
+                    unchangedStreak: unchangedScreenStreak,
+                    consecutiveFailedTurns: consecutiveFailedTurns
+                )
+                if (needsRepetitionRecovery && !isObserveStallRecovery) || (stuckNow && !wasStuckTurn) {
                     recoveryBumpCount += 1
                 }
                 if stuckNow {
@@ -2424,7 +2499,7 @@ public final class JarvisOrchestrator {
                     recoveryCount: recoveryBumpCount
                 )
                 if state.autoEffortBump && effectiveEffort != state.reasoningEffort
-                    && (needsRepetitionRecovery || unchangedScreenStreak == 3 || (stuckNow && !wasStuckTurn)) {
+                    && ((needsRepetitionRecovery && !isObserveStallRecovery) || unchangedScreenStreak == 3 || (stuckNow && !wasStuckTurn)) {
                     state.appendLog("Auto-boost effort: \(effectiveEffort.displayName) (stuck recovery)")
                 }
                 if boostTurnsRemaining > 0 { boostTurnsRemaining -= 1 }
@@ -2650,10 +2725,24 @@ public final class JarvisOrchestrator {
                         return
                     }
                 } else {
-                    let allowMidStreamExec = (!fromOpenSession || untrustedOrigin || turn >= 2 || hasDecisionTriage)
-                    let sayGate = LiveSayStreamGate(
-                        initiallyAllowed: allowMidStreamExec && !Self.looksLikeAnnotateCommand(command)
+                    // Actions are held back only while `ignore: true` could still be honored for this turn (an
+                    // open-mic first turn that might be side talk). The schema lists `ignore` first, so the hold
+                    // normally ends within the first tokens instead of at the end of the response.
+                    let ignoreHonorable = IgnorePolicy.ignoreCouldBeHonored(
+                        fromOpenSession: fromOpenSession,
+                        turn: turn,
+                        untrustedOrigin: untrustedOrigin,
+                        command: command,
+                        wakeWord: wakeWordForIgnore,
+                        engagedRecently: engagedRecently
                     )
+                    let allowMidStreamExec = !ignoreHonorable || hasDecisionTriage
+                    let wantsLiveSay = !Self.looksLikeAnnotateCommand(command)
+                    let sayGate = LiveSayStreamGate(
+                        initiallyAllowed: allowMidStreamExec && wantsLiveSay,
+                        pausedForTriage: !allowMidStreamExec && wantsLiveSay
+                    )
+                    let actionGate = OpenMicActionGate(open: allowMidStreamExec)
                     do {
                         llmResult = try await route.client.executePlanStreaming(
                             payload,
@@ -2661,8 +2750,9 @@ public final class JarvisOrchestrator {
                                 if step.op != "annotate" && step.op != "draw" {
                                     sayGate.block()
                                 }
-                                guard allowMidStreamExec else { return }
-                                streamRunner.yield(step)
+                                for ready in actionGate.offer(step) {
+                                    streamRunner.yield(ready)
+                                }
                             },
                             onSayDelta: { delta in
                                 guard let snapshot = sayGate.append(delta) else { return }
@@ -2670,6 +2760,27 @@ public final class JarvisOrchestrator {
                                     guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
                                     if AppState.shared.pendingConfirmation == nil {
                                         AppState.shared.updateStreamingReply(snapshot, anchor: streamReplyAnchor, avoidRect: streamReplyAvoidRect)
+                                    }
+                                }
+                            },
+                            onIgnoreKnown: { ignoreFlag in
+                                if ignoreFlag {
+                                    // Only an `ignore` that will be honored may stop this turn's actions.
+                                    if ignoreHonorable {
+                                        actionGate.seal()
+                                        sayGate.block()
+                                    }
+                                    return
+                                }
+                                for ready in actionGate.release() {
+                                    streamRunner.yield(ready)
+                                }
+                                if let buffered = sayGate.resumeAfterTriage() {
+                                    Task { @MainActor [weak self] in
+                                        guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
+                                        if AppState.shared.pendingConfirmation == nil {
+                                            AppState.shared.updateStreamingReply(buffered, anchor: streamReplyAnchor, avoidRect: streamReplyAvoidRect)
+                                        }
                                     }
                                 }
                             }
@@ -2738,8 +2849,28 @@ public final class JarvisOrchestrator {
 
             let plan = llmResult.plan
 
-            // 1. User was talking to someone else or speaking hypothetically ABOUT Jarvis -> ignore cleanly & drop from memory!
-            if plan.ignore {
+            // 1. Side talk on an open-mic first turn -> ignore cleanly & drop from memory. `ignore` erases the
+            // user's words, so it is honored only there: never after a wake word, for typed commands, on a later
+            // turn, when the words address Benson, or while a conversation with Benson is under way.
+            let honorIgnore = IgnorePolicy.shouldHonorIgnore(
+                planIgnore: plan.ignore,
+                fromOpenSession: fromOpenSession,
+                turn: turn,
+                untrustedOrigin: untrustedOrigin,
+                command: command,
+                wakeWord: wakeWordForIgnore,
+                engagedRecently: engagedRecently
+            )
+            if plan.ignore && !honorIgnore {
+                // Treated as `ignore: false`: the message stays in memory and the plan runs as written.
+                ignoreOverridden = true
+                state.appendLog("Kept message despite ignore flag (turn \(turn), \(fromOpenSession ? "open mic" : "direct command"))")
+            }
+            if !honorIgnore && turn == 1 && !untrustedOrigin
+                && IgnorePolicy.directlyAddressesBenson(command, wakeWord: wakeWordForIgnore) {
+                lastEngagementAt = Date()
+            }
+            if honorIgnore {
                 if didStreamSay { state.dismissReply() }
                 if sessionMessages.count > prevSessionCount {
                     sessionMessages.removeLast(sessionMessages.count - prevSessionCount)
@@ -2932,18 +3063,30 @@ public final class JarvisOrchestrator {
                 unchangedScreenStreak = 0
             }
 
-            // Catch empty / wait-only re-check loops within 2 turns so Jarvis never stalls watching a static screen!
-            let isObserveOnlyTurn = !plan.done && (plan.actions.isEmpty || plan.actions.allSatisfy { $0.op == "wait_ms" })
-            if isObserveOnlyTurn {
+            // A plan with nothing to run and no request for a fresh look is finished, not stuck. Turns that only
+            // re-look or wait get one hint and are then ended, and they never raise effort.
+            let idlePlan = IdleTurnPolicy.isIdlePlan(plan) && streamExecutedCount == 0
+            let isObserveOnlyTurn = IdleTurnPolicy.isObserveOnly(plan)
+            var stalledOut = false
+            if isObserveOnlyTurn && !idlePlan {
                 observeOnlyStreak += 1
-                if observeOnlyStreak >= 2 {
+                switch IdleTurnPolicy.observeOnlyVerdict(streak: observeOnlyStreak, planHasNoActions: plan.actions.isEmpty) {
+                case .finish:
+                    stalledOut = true
+                case .hint:
                     needsRepetitionRecovery = true
                     isObserveStallRecovery = true
-                    observeOnlyStreak = 0
+                case .proceed:
+                    break
+                }
+                if plan.actions.isEmpty {
+                    // Nothing was tried this turn, so an unchanged screen is not a missed action.
+                    unchangedScreenStreak = 0
                 }
             } else {
                 observeOnlyStreak = 0
             }
+            let finishWithoutDone = idlePlan || stalledOut
 
             // Track consecutive identical actions (plus Euclidean <=18pt click proximity) & A-B oscillation for our safe repetition breaker.
             let currentSingleClick: (op: String, pt: CGPoint)? = {
@@ -3031,7 +3174,7 @@ public final class JarvisOrchestrator {
                 continue
             }
 
-            if plan.done && !mustObserveNext {
+            if (plan.done || finishWithoutDone) && !mustObserveNext {
                 let totalMs = elapsedMs(since: start, clock: clock)
                 state.lastLatencyMs = totalMs
                 if !state.isScreenRecording && (state.screenRecordingCountdown ?? 0) == 0 {
@@ -3039,16 +3182,29 @@ public final class JarvisOrchestrator {
                 }
                 state.phase = .sleeping
                 WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
-                SoundCuePlayer.shared.play(.done)
+                // Words the model wanted dropped as side talk end quietly: no chime for something Benson did nothing about.
+                let quietFinish = ignoreOverridden && plan.actions.isEmpty && streamExecutedCount == 0
+                if !quietFinish {
+                    SoundCuePlayer.shared.play(.done)
+                }
                 if let undoSummary = ActionJournal.shared.finishTask() {
                     state.showUndoChip(summary: undoSummary, durationSeconds: 4.0)
                 }
                 let drewThisTurn = !(plan.annotate?.isEmpty ?? true)
                     || plan.actions.contains { $0.op == "annotate" || $0.op == "draw" }
-                if let say = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines),
+                // A task ended for stalling always says so; an idle plan only speaks if the model had something to say.
+                let planSay = plan.say?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let sayForFinish: String? = !planSay.isEmpty
+                    ? planSay
+                    : (stalledOut ? (lastUnsentSay ?? IdleTurnPolicy.stalledFallbackReply) : nil)
+                if let say = sayForFinish,
                    !say.isEmpty,
-                   shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: drewThisTurn)
+                   stalledOut
+                    || shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: drewThisTurn)
                     || Self.looksLikeClarificationOrWait(say) {
+                    if IgnorePolicy.assistantInvitedAReply(say) {
+                        lastEngagementAt = Date()
+                    }
                     let safeSay = privacyEnabled ? PrivacyRedactor.redactText(say) : say
                     if memoIndex < sessionMessages.count, sessionMessages[memoIndex].role == .assistant {
                         let updated = actionsMemo.isEmpty

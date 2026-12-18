@@ -170,6 +170,15 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: onSayDelta, onIgnoreKnown: { _ in })
+    }
+
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+    ) async throws -> LLMResponseResult {
         guard !payload.apiKey.isEmpty else { throw LLMClientError.missingAPIKey }
 
         let clock = ContinuousClock()
@@ -185,7 +194,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     start: start,
                     clock: clock,
                     onActionReady: onActionReady,
-                    onSayDelta: onSayDelta
+                    onSayDelta: onSayDelta,
+                    onIgnoreKnown: onIgnoreKnown
                 )
                 noteSuccess(options: options, tried: tried)
                 return result
@@ -213,7 +223,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         if let beta = Self.betaHeaderValue(forBody: body) {
             req.setValue(beta, forHTTPHeaderField: "anthropic-beta")
         }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try LLMNetworking.serializeRequestBody(body)
         return req
     }
 
@@ -230,7 +240,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         start: ContinuousClock.Instant,
         clock: ContinuousClock,
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
-        onSayDelta: @escaping @Sendable (String) -> Void
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
     ) async throws -> LLMResponseResult {
         var body = buildRequestBody(payload, options: options)
         body["stream"] = true
@@ -246,6 +257,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         var sseDecoder = SSELineDecoder()
         var scanner = StreamingActionScanner()
         var sayScanner = StreamingSayScanner()
+        var ignoreScanner = StreamingIgnoreFlagScanner()
         var toolJSONBuffer = ""
         var activeToolBlockIndex: Int? = nil
         var textBuffer = ""
@@ -287,6 +299,10 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
                         if activeToolBlockIndex == nil || blockIdx == nil || blockIdx == activeToolBlockIndex {
                             toolJSONBuffer += partial
+                            // Report `ignore` before any action in the same fragment is released.
+                            if let ignoreFlag = ignoreScanner.feed(partial) {
+                                onIgnoreKnown(ignoreFlag)
+                            }
                             for step in scanner.feed(partial) {
                                 onActionReady(step)
                             }

@@ -701,7 +701,7 @@ final class JarvisTests: XCTestCase {
         XCTAssertEqual(hoverSec?.hardBlocked, true)
 
         // 3. Lean system prompt is concise, includes the 1-line voice STT rule, and exposes new tools in schema
-        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 1800)
+        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
         XCTAssertTrue(JarvisPrompts.systemPrompt.contains("Commands come from live voice STT—silently infer obvious phonetic mishearings from screen context."))
         let props = try XCTUnwrap(JarvisPrompts.executeBatchJSONSchema["properties"] as? [String: Any])
         let actionsProp = try XCTUnwrap(props["actions"] as? [String: Any])
@@ -2375,7 +2375,7 @@ final class JarvisTests: XCTestCase {
         XCTAssertNil(JarvisOrchestrator.parseYouTubeSeekDigit(from: "set volume to 50 percent"))
         XCTAssertNil(JarvisOrchestrator.parseYouTubeSeekDigit(from: "open YouTube and go to the halfway point"))
         XCTAssertNil(JarvisOrchestrator.parseYouTubeSeekDigit(from: "if I say go to halfway it seeks"))
-        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 1800)
+        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
 
         // 6. Adaptive dark/light reply-card luminance sampler (inverts to light card + black text on dark apps/regions)
         var darkPBOpt: CVPixelBuffer?

@@ -138,6 +138,15 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(payload, onActionReady: onActionReady, onSayDelta: onSayDelta, onIgnoreKnown: { _ in })
+    }
+
+    public func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+    ) async throws -> LLMResponseResult {
         guard let endpointURL = Self.resolvedEndpointURL(from: payload.customBaseURL) else {
             throw LLMClientError.invalidEndpoint(payload.customBaseURL ?? "(empty)")
         }
@@ -175,7 +184,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+            req.httpBody = try LLMNetworking.serializeRequestBody(body)
             return req
         }
 
@@ -219,6 +228,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         var sseDecoder = SSELineDecoder()
         var scanner = StreamingActionScanner()
         var sayScanner = StreamingSayScanner()
+        var ignoreScanner = StreamingIgnoreFlagScanner()
         var argBuffer = ""
         var textBuffer = ""
         var usage: LLMTokenUsage?
@@ -246,6 +256,9 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                         if let fn = tc["function"] as? [String: Any],
                            let argChunk = fn["arguments"] as? String {
                             argBuffer += argChunk
+                            if let ignoreFlag = ignoreScanner.feed(argChunk) {
+                                onIgnoreKnown(ignoreFlag)
+                            }
                             for step in scanner.feed(argChunk) {
                                 onActionReady(step)
                             }
@@ -320,7 +333,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
+        req.httpBody = try LLMNetworking.serializeRequestBody(body)
 
         let (data, response) = try await session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
