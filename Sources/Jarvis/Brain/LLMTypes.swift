@@ -1496,7 +1496,7 @@ public enum JarvisPrompts {
             "sleep_listening": ["type": "boolean", "description": "True ONLY if the user directly instructed Jarvis to stop listening / go back to wake-word standby."],
             "done": ["type": "boolean", "description": "True ONLY after the user's entire request is visibly verified/completed."],
             "need_screenshot": ["type": "boolean", "description": "True to request a fresh screenshot on the next turn."],
-            "escalate_deep": ["type": "boolean", "description": "True to hand off to deeper reasoning model (Sonnet 5.5 / Sol)."],
+            "escalate_deep": ["type": "boolean", "description": "True (with no actions) to re-run this step with deeper reasoning when it needs careful multi-step thinking."],
             "annotate": [
                 "type": "array",
                 "description": "Direct on-screen drawings in the attached screenshot's exact pixel coordinates. For box/highlight/underline: set (x, y) to top-left corner and (end_x, end_y) to bottom-right corner. For circle/label: (x, y) is center (width/height = diameter), or pass (x, y) and (end_x, end_y) for circle corners. For arrow/line: (x, y) is start, (end_x, end_y) is end. Provide ax_id, target_text, or end_target_text when available for exact snapping.",

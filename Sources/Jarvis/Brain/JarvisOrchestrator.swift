@@ -1589,6 +1589,28 @@ public final class JarvisOrchestrator {
         InputInjector.shared.setAgentActing(false)
     }
 
+    /// Anthropic per-message effort: marks this turn's user message with the effort level it should run at and
+    /// returns the constant top-level level for the session. Returns nil when the route or model does not take
+    /// per-message effort, in which case the request uses the turn's level as the top-level value as before.
+    private func prepareAnthropicReasoning(
+        route: ProviderRoute,
+        tier: ModelTier,
+        modelID: String,
+        effectiveEffort: ReasoningEffortLevel
+    ) -> String? {
+        guard route.label == "Anthropic",
+              TurnReasoningPolicy.supportsPerMessageEffort(modelID: modelID),
+              !AnthropicClient.perMessageEffortDisabled else {
+            return nil
+        }
+        // A "deep" turn on the same model raises effort per message; only a different deep model has its own base.
+        let baseTier: ModelTier = (tier == .deep && route.deepModel != route.visionModel) ? .deep : .vision
+        let base = AppState.shared.reasoningEffort.anthropicValue(modelID: modelID, tier: baseTier)
+        let desired = effectiveEffort.anthropicValue(modelID: modelID, tier: tier)
+        TurnReasoningPolicy.applyEffortMarker(to: &sessionMessages, base: base, desired: desired)
+        return base
+    }
+
     /// Shows a provider failure in plain language with the one action that helps (settings, retry, new session).
     /// The raw error still goes to the log for debugging.
     private func presentLLMFailure(
@@ -1853,6 +1875,10 @@ public final class JarvisOrchestrator {
         let maxTurns = 30
         var lastUnsentSay: String? = nil
         var ignoreOverridden = false
+        /// Once a turn of this task needed thinking, `tool_choice` stays `auto` until the task ends.
+        var taskUsesAutoToolChoice = false
+        var toolCallNudges = 0
+        var pendingToolCallNudge = false
 
         while !Task.isCancelled && isTaskStillCurrent(taskID) && turn < maxTurns {
             turn += 1
@@ -2063,15 +2089,32 @@ public final class JarvisOrchestrator {
                 compactAndPruneSession(maxScreenshots: state.screenshotHistoryTurns)
                 state.sessionTurnCount = sessionMessages.count
 
-                let payload = LLMRequestPayload(
-                    systemPrompt: JarvisPrompts.systemPrompt,
-                    messages: sessionMessages,
+                // Stuck and deep turns let the model think: `tool_choice: auto` (kept for the rest of the task, so
+                // the message cache is invalidated once instead of on every boost) and effort raised per message.
+                if route.label == "Anthropic" && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
+                    taskUsesAutoToolChoice = true
+                }
+                let baseEffortToken = prepareAnthropicReasoning(
+                    route: route,
                     tier: tier,
                     modelID: modelID,
-                    apiKey: route.apiKey,
-                    customBaseURL: route.customBaseURL,
-                    reasoningEffort: effectiveEffort
+                    effectiveEffort: effectiveEffort
                 )
+                let useAutoToolChoice = taskUsesAutoToolChoice
+                let payload: LLMRequestPayload = {
+                    var p = LLMRequestPayload(
+                        systemPrompt: JarvisPrompts.systemPrompt,
+                        messages: sessionMessages,
+                        tier: tier,
+                        modelID: modelID,
+                        apiKey: route.apiKey,
+                        customBaseURL: route.customBaseURL,
+                        reasoningEffort: effectiveEffort
+                    )
+                    p.toolChoiceAuto = useAutoToolChoice
+                    p.topLevelEffortToken = baseEffortToken
+                    return p
+                }()
                 preActionHash = ScreenVisionEngine.shared.currentRingHash()
                 let sayGate = LiveSayStreamGate(initiallyAllowed: !Self.looksLikeAnnotateCommand(command))
                 let streamRunner = LiveStreamBatchRunner(
@@ -2545,7 +2588,7 @@ public final class JarvisOrchestrator {
                     previousResults: lastStepResults,
                     liveSteering: pendingSteer,
                     unchangedStreak: unchangedScreenStreak,
-                    repetitionHint: repetitionHint,
+                    repetitionHint: pendingToolCallNudge ? TurnReasoningPolicy.toolCallNudge : repetitionHint,
                     shellAllowed: state.enableShellAndAppleScript,
                     backgroundMode: state.backgroundModeEnabled,
                     privacyEnabled: privacyEnabled,
@@ -2555,6 +2598,7 @@ public final class JarvisOrchestrator {
                     goal: activeUserCommand
                 )
 
+                pendingToolCallNudge = false
                 let prevSessionSnapshot: [ConversationMessage]? = speculativeTriageEnabled ? sessionMessages : nil
                 sessionMessages.append(ConversationMessage(
                     role: .user,
@@ -2567,15 +2611,32 @@ public final class JarvisOrchestrator {
                 compactAndPruneSession(maxScreenshots: state.screenshotHistoryTurns)
                 state.sessionTurnCount = sessionMessages.count
 
-                let payload = LLMRequestPayload(
-                    systemPrompt: JarvisPrompts.systemPrompt,
-                    messages: sessionMessages,
+                // Stuck and deep turns let the model think: `tool_choice: auto` (kept for the rest of the task, so
+                // the message cache is invalidated once instead of on every boost) and effort raised per message.
+                if route.label == "Anthropic" && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
+                    taskUsesAutoToolChoice = true
+                }
+                let baseEffortToken = prepareAnthropicReasoning(
+                    route: route,
                     tier: tier,
                     modelID: modelID,
-                    apiKey: route.apiKey,
-                    customBaseURL: route.customBaseURL,
-                    reasoningEffort: effectiveEffort
+                    effectiveEffort: effectiveEffort
                 )
+                let useAutoToolChoice = taskUsesAutoToolChoice
+                let payload: LLMRequestPayload = {
+                    var p = LLMRequestPayload(
+                        systemPrompt: JarvisPrompts.systemPrompt,
+                        messages: sessionMessages,
+                        tier: tier,
+                        modelID: modelID,
+                        apiKey: route.apiKey,
+                        customBaseURL: route.customBaseURL,
+                        reasoningEffort: effectiveEffort
+                    )
+                    p.toolChoiceAuto = useAutoToolChoice
+                    p.topLevelEffortToken = baseEffortToken
+                    return p
+                }()
 
                 // SSE Streaming Tool-Call Execution: start Action #1 the instant its closing `}` streams in,
                 // and stream non-annotate `say` text live once it passes the anti-flicker gate!
@@ -2896,6 +2957,23 @@ public final class JarvisOrchestrator {
                 return
             }
 
+            // Under `tool_choice: auto` the model can answer in plain text and forget the tool call. Mid-task that
+            // gets one nudge to call the tool; a second text-only reply is accepted as the final answer.
+            if TurnReasoningPolicy.shouldNudgeForToolCall(
+                repliedWithoutTool: llmResult.repliedWithoutTool,
+                turn: turn,
+                nudgesSoFar: toolCallNudges
+            ) {
+                toolCallNudges += 1
+                pendingToolCallNudge = true
+                let spoken = String((plan.say ?? "").prefix(200))
+                let memo = "Replied: \(privacyEnabled ? PrivacyRedactor.redactText(spoken) : spoken)"
+                sessionMessages.append(ConversationMessage(role: .assistant, text: memo))
+                state.appendLog("Model replied without a tool call: nudging once")
+                lastStepResults = []
+                continue
+            }
+
             if fromOpenSession && (!plan.actions.isEmpty || !plan.done) && !didStreamSay {
                 dismissStaleNonErrorReplyIfNeeded(wasErrorPhase: startedWithErrorReply)
             }
@@ -2939,18 +3017,40 @@ public final class JarvisOrchestrator {
                 continue
             }
             if plan.escalate_deep && !forceDeep && plan.actions.isEmpty && streamExecutedCount == 0 {
+                // A second request is only worth it when it would differ from the one that just ran: another
+                // model, a higher effort level, or thinking switched on (`tool_choice: auto`).
                 let currentTier: ModelTier = frame != nil ? .vision : .fast
-                let modelChanges = route.deepModel != route.visionModel
-                let effortChanges = route.resolvedEffortToken(for: .deep, effort: state.reasoningEffort)
-                    != route.resolvedEffortToken(for: currentTier, effort: state.reasoningEffort)
-                if modelChanges || effortChanges {
+                let currentModel = route.modelID(for: currentTier)
+                let modelChanges = route.deepModel != currentModel
+                let deepToken = route.resolvedEffortToken(for: .deep, effort: state.reasoningEffort)
+                let currentToken: String
+                let thinkingChanges: Bool
+                if route.label == "Anthropic" {
+                    let base = state.reasoningEffort.anthropicValue(modelID: currentModel, tier: .vision)
+                    let usesPerMessage = TurnReasoningPolicy.supportsPerMessageEffort(modelID: currentModel)
+                        && !AnthropicClient.perMessageEffortDisabled
+                    currentToken = usesPerMessage
+                        ? TurnReasoningPolicy.effortInEffect(messages: sessionMessages, base: base)
+                        : route.resolvedEffortToken(for: currentTier, effort: state.reasoningEffort)
+                    thinkingChanges = !taskUsesAutoToolChoice && !AnthropicClient.modelRejectsForcedToolChoice(currentModel)
+                } else {
+                    currentToken = route.resolvedEffortToken(for: currentTier, effort: state.reasoningEffort)
+                    thinkingChanges = false
+                }
+                let effortChanges = TurnReasoningPolicy.effortRank(deepToken) > TurnReasoningPolicy.effortRank(currentToken)
+                    || (route.label != "Anthropic" && deepToken != currentToken)
+                if TurnReasoningPolicy.shouldRerunForEscalation(
+                    modelChanges: modelChanges,
+                    effortChanges: effortChanges,
+                    thinkingChanges: thinkingChanges
+                ) {
                     if didStreamSay { state.dismissReply() }
                     forceDeep = true
                     pendingEscalationReuse = (desktop, cdpInfo, lastFrame)
-                    lastStepResults = ["Escalated to deeper reasoning model."]
+                    lastStepResults = [modelChanges ? "Handed this step to the deeper model." : "Re-running this step with deeper reasoning."]
                     continue
                 } else {
-                    state.appendLog("Skipped redundant escalate_deep (deep model and effort unchanged)")
+                    state.appendLog("Skipped redundant escalate_deep (model, effort and thinking unchanged)")
                 }
             }
 
