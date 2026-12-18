@@ -108,6 +108,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.TextBlock _lastHeardText;
     private readonly WpfControls.ComboBox _sttModeCombo;
     private readonly WpfControls.ComboBoxItem _sttEarlybirdItem;
+    private readonly WpfControls.ComboBoxItem _sttParakeetItem;
+    private readonly Dictionary<ParakeetModelChoice, WpfControls.Button> _parakeetModelButtons = [];
     private readonly WpfControls.StackPanel _parakeetStatusPanel;
     private readonly WpfControls.TextBlock _localVoiceStatusText;
     private readonly WpfControls.Button _addParakeetBtn;
@@ -289,7 +291,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         // 4. Listening & Privacy card
         var listeningCard = BuildListeningAndPrivacyCard(
             out _wakeWordBox, out _micIcon, out _micBar, out _lastHeardText,
-            out _sttModeCombo, out _sttEarlybirdItem, out _parakeetStatusPanel,
+            out _sttModeCombo, out _sttEarlybirdItem, out _sttParakeetItem, out _parakeetStatusPanel,
             out _localVoiceStatusText, out _addParakeetBtn, out _removeParakeetBtn, out _parakeetNoteText,
             out _openAISttNoteText, out _groqSttPanel, out _groqKeyRow, out _windowsSttNoteText,
             out _voicePreviewBtn, out _voiceNoteText,
@@ -619,10 +621,16 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 _wakeWordBox.Text = _appState.WakeWord;
 
             var sttMode = _appState.SttMode;
+            var pkChoice = _appState.ParakeetModelChoice;
+            string pkName = pkChoice.ShortName();
+            string pkSize = pkChoice.ApproxDownloadLabel();
             _sttEarlybirdItem.Content = _appState.IsParakeetInstalled
                 ? "Earlybird + Parakeet ($0)"
                 : "Earlybird (Fast, $0)";
+            _sttParakeetItem.Content = $"{pkName} ($0, Best Offline)";
             SelectComboByTag(_sttModeCombo, sttMode);
+            foreach (var (choice, btn) in _parakeetModelButtons)
+                ApplySegmentStyle(btn, choice == pkChoice);
 
             bool showParakeetPanel = sttMode is STTProviderMode.Earlybird or STTProviderMode.Parakeet;
             _parakeetStatusPanel.Visibility = showParakeetPanel ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
@@ -635,13 +643,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 if (_appState.IsParakeetDownloading)
                 {
                     _localVoiceStatusText.Text = string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote)
-                        ? "Installing Parakeet accuracy pack\u2026"
+                        ? $"Installing {pkName} ({pkSize})\u2026"
                         : _appState.ParakeetStatusNote;
                     _localVoiceStatusText.Foreground = WpfHelpers.TextSecondaryBrush;
                 }
                 else if (_appState.IsParakeetInstalled)
                 {
-                    string prefix = _appState.IsEarlybirdAvailable ? "Earlybird + Parakeet" : "Parakeet";
+                    string prefix = _appState.IsEarlybirdAvailable ? $"Earlybird + {pkName}" : pkName;
                     _localVoiceStatusText.Text = _appState.IsParakeetLoadedInRam
                         ? $"{prefix} Loaded ($0 offline)"
                         : $"{prefix} Ready ($0 offline)";
@@ -655,8 +663,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 else
                 {
                     _localVoiceStatusText.Text = sttMode == STTProviderMode.Parakeet
-                        ? "Download Parakeet to enable ($0 offline)"
-                        : "Earlybird-29M Ready ($0 offline)";
+                        ? $"Download {pkName} ({pkSize}, $0 offline)"
+                        : $"Earlybird-29M Ready \u00B7 {pkName} ({pkSize}) optional";
                     _localVoiceStatusText.Foreground = sttMode == STTProviderMode.Parakeet
                         ? WpfHelpers.AccentAmberBrush
                         : WpfHelpers.AccentBlueBrush;
@@ -1179,6 +1187,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.TextBlock lastHeard,
         out WpfControls.ComboBox sttModeCombo,
         out WpfControls.ComboBoxItem sttEarlybirdItem,
+        out WpfControls.ComboBoxItem sttParakeetItem,
         out WpfControls.StackPanel parakeetStatusPanel,
         out WpfControls.TextBlock localVoiceStatus,
         out WpfControls.Button addParakeetBtn,
@@ -1274,10 +1283,37 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         engineRow.Margin = new Wpf.Thickness(0, 0, 0, 4);
         sttModeCombo = sttCombo;
         sttEarlybirdItem = (WpfControls.ComboBoxItem)sttCombo.Items[0]!;
+        sttParakeetItem = (WpfControls.ComboBoxItem)sttCombo.Items[1]!;
         stack.Children.Add(engineRow);
 
-        // Local voice / Parakeet status + Download/Remove button
+        // Local voice / Parakeet variant picker + status + Download/Remove button
         parakeetStatusPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        var pkRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 2, 0, 5) };
+        pkRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(88) });
+        pkRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        pkRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Parakeet",
+            FontSize = 10.8,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        var pkWrap = MakeSegmentedContainer();
+        var pkGrid = (WpfControls.Grid)pkWrap.Child;
+        var pkChoices = Enum.GetValues<ParakeetModelChoice>();
+        for (int i = 0; i < pkChoices.Length; i++)
+        {
+            pkGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+            var pc = pkChoices[i];
+            var btn = MakeSegmentButton(pc.DisplayName(), () => _appState.ParakeetModelChoice = pc, fontSize: 10.5);
+            WpfControls.Grid.SetColumn(btn, i);
+            pkGrid.Children.Add(btn);
+            _parakeetModelButtons[pc] = btn;
+        }
+        WpfControls.Grid.SetColumn(pkWrap, 1);
+        pkRow.Children.Add(pkWrap);
+        pkRow.ToolTip = "English (v2) is English-only (~460 MB, higher accuracy); Multilingual (v3) supports 25 languages (~640 MB)";
+        parakeetStatusPanel.Children.Add(pkRow);
         var lvRow = new WpfControls.Grid { Margin = new Wpf.Thickness(88, 0, 0, 2) };
         lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         lvRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });

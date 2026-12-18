@@ -71,6 +71,7 @@ internal sealed class OnboardingWindow : Wpf.Window
     private WpfControls.Button? _voiceFallbackBtn;
     private WpfControls.Button? _voiceModeToggleBtn;
     private WpfControls.TextBlock? _micStatusText;
+    private readonly List<WpfControls.Button> _parakeetChoiceBtns = [];
 
     public OnboardingWindow(
         AppState state,
@@ -102,7 +103,7 @@ internal sealed class OnboardingWindow : Wpf.Window
 
         Title = "Benson Setup";
         Width = 460;
-        Height = 528;
+        Height = 552;
         WindowStartupLocation = Wpf.WindowStartupLocation.CenterScreen;
         AllowsTransparency = true;
         WindowStyle = Wpf.WindowStyle.None;
@@ -209,6 +210,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         if (e.PropertyName is not (nameof(AppState.IsParakeetInstalled)
             or nameof(AppState.IsParakeetDownloading)
             or nameof(AppState.ParakeetStatusNote)
+            or nameof(AppState.ParakeetModelChoice)
             or nameof(AppState.IsSileroVadInstalled)
             or nameof(AppState.IsSileroVadDownloading)
             or nameof(AppState.HasOpenAIKey)
@@ -240,6 +242,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         _voiceFallbackBtn = null;
         _voiceModeToggleBtn = null;
         _micStatusText = null;
+        _parakeetChoiceBtns.Clear();
     }
 
     private void GoTo(int next)
@@ -523,7 +526,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         grid.RowDefinitions.Add(new WpfControls.RowDefinition { Height = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         grid.RowDefinitions.Add(new WpfControls.RowDefinition { Height = Wpf.GridLength.Auto });
 
-        var stack = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 18, 0, 0) };
+        var stack = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 12, 0, 0) };
         stack.Children.Add(MakeStepHeader(
             "Download voice pack",
             "Required once for accurate speech recognition and noise filtering."));
@@ -533,18 +536,51 @@ internal sealed class OnboardingWindow : Wpf.Window
             "Ignores keyboard clicks and background noise (~2 MB)",
             out _sileroBadge,
             out _);
-        sileroRow.Margin = new Wpf.Thickness(0, 20, 0, 0);
+        sileroRow.Margin = new Wpf.Thickness(0, 14, 0, 0);
         stack.Children.Add(sileroRow);
 
         if (!_useCloudStt)
         {
+            var pkChoice = _state.ParakeetModelChoice;
             var pkRow = MakeModelRow(
                 "Parakeet Voice Model",
-                "High-accuracy offline transcription ($0, one-time download)",
+                $"{pkChoice.ShortName()} ({pkChoice.ApproxDownloadLabel()}, $0, one-time download)",
                 out _parakeetBadge,
                 out _parakeetDetail);
-            pkRow.Margin = new Wpf.Thickness(0, 10, 0, 0);
+            pkRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
             stack.Children.Add(pkRow);
+
+            var pkSeg = new WpfControls.Grid();
+            var pkOpts = Enum.GetValues<ParakeetModelChoice>();
+            for (int i = 0; i < pkOpts.Length; i++)
+            {
+                pkSeg.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+                var opt = pkOpts[i];
+                bool active = pkChoice == opt;
+                var b = WpfHelpers.MakeModernButton(
+                    content: $"{opt.DisplayName()} · {opt.ApproxDownloadLabel()}",
+                    onClick: () =>
+                    {
+                        _state.ParakeetModelChoice = opt;
+                        _downloadFailed = false;
+                        _downloadError = null;
+                        RenderStep();
+                    },
+                    cornerRadius: 13,
+                    padding: new Wpf.Thickness(0, 3, 0, 3),
+                    background: active ? SegmentActiveBrush : WpfHelpers.TransparentBrush,
+                    hoverBackground: active ? SegmentActiveBrush : WpfHelpers.HexBrush("#18FFFFFF"),
+                    foreground: active ? WpfHelpers.WhiteBrush : WpfHelpers.TextSecondaryBrush,
+                    borderBrush: WpfHelpers.TransparentBrush,
+                    fontSize: 11);
+                b.Height = 26;
+                WpfControls.Grid.SetColumn(b, i);
+                pkSeg.Children.Add(b);
+                _parakeetChoiceBtns.Add(b);
+            }
+            var pkSegWrap = WpfHelpers.MakeRoundedBorder(pkSeg, cornerRadius: 15, background: SegmentTrackBrush, padding: new Wpf.Thickness(3));
+            pkSegWrap.Margin = new Wpf.Thickness(0, 8, 0, 0);
+            stack.Children.Add(pkSegWrap);
         }
         else
         {
@@ -625,11 +661,11 @@ internal sealed class OnboardingWindow : Wpf.Window
             fontSize: 11.5,
             fontWeight: Wpf.FontWeights.Medium);
         _voiceModeToggleBtn.HorizontalAlignment = Wpf.HorizontalAlignment.Left;
-        _voiceModeToggleBtn.Margin = new Wpf.Thickness(0, 8, 0, 0);
+        _voiceModeToggleBtn.Margin = new Wpf.Thickness(0, 6, 0, 0);
         stack.Children.Add(_voiceModeToggleBtn);
 
         // Compact mic check row
-        var micGrid = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 12, 0, 0) };
+        var micGrid = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 10, 0, 0) };
         micGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         micGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
         _micStatusText = new WpfControls.TextBlock
@@ -732,12 +768,13 @@ internal sealed class OnboardingWindow : Wpf.Window
 
         if (_parakeetDetail is not null)
         {
+            var pkChoice = _state.ParakeetModelChoice;
             if (_state.IsParakeetInstalled)
-                _parakeetDetail.Text = "Installed ($0 offline).";
+                _parakeetDetail.Text = $"{pkChoice.ShortName()} installed ($0 offline).";
             else if (busy && !string.IsNullOrWhiteSpace(_state.ParakeetStatusNote))
                 _parakeetDetail.Text = _state.ParakeetStatusNote;
             else
-                _parakeetDetail.Text = "High-accuracy offline transcription ($0, one-time download)";
+                _parakeetDetail.Text = $"{pkChoice.ShortName()} ({pkChoice.ApproxDownloadLabel()}, $0, one-time download)";
         }
 
         if (_micStatusText is not null)
@@ -775,6 +812,7 @@ internal sealed class OnboardingWindow : Wpf.Window
 
         if (_voiceBackBtn is not null) _voiceBackBtn.IsEnabled = !busy;
         if (_voiceModeToggleBtn is not null) _voiceModeToggleBtn.IsEnabled = !busy;
+        foreach (var b in _parakeetChoiceBtns) b.IsEnabled = !busy;
         if (_voiceFallbackBtn is not null)
         {
             _voiceFallbackBtn.Visibility = _downloadFailed && !busy && !ready

@@ -78,6 +78,13 @@ public enum STTProviderMode
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ParakeetModelChoice
+{
+    EnglishV2,
+    MultilingualV3
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
 public enum DarianVoiceChoice
 {
     Off,
@@ -204,6 +211,34 @@ public static class CoreEnumExtensions
 
     public static bool UsesEarlybirdTriggerWhenAvailable(this STTProviderMode mode) =>
         mode != STTProviderMode.WindowsLocal;
+
+    public static string DisplayName(this ParakeetModelChoice choice) => choice switch
+    {
+        ParakeetModelChoice.EnglishV2 => "English (v2)",
+        ParakeetModelChoice.MultilingualV3 => "Multilingual (v3)",
+        _ => choice.ToString()
+    };
+
+    public static string ShortName(this ParakeetModelChoice choice) => choice switch
+    {
+        ParakeetModelChoice.EnglishV2 => "Parakeet v2",
+        ParakeetModelChoice.MultilingualV3 => "Parakeet v3",
+        _ => "Parakeet"
+    };
+
+    public static string ArchiveDirectoryName(this ParakeetModelChoice choice) => choice switch
+    {
+        ParakeetModelChoice.EnglishV2 => "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+        ParakeetModelChoice.MultilingualV3 => "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+        _ => "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+    };
+
+    public static string ApproxDownloadLabel(this ParakeetModelChoice choice) => choice switch
+    {
+        ParakeetModelChoice.EnglishV2 => "~460 MB",
+        ParakeetModelChoice.MultilingualV3 => "~640 MB",
+        _ => "~460 MB"
+    };
 
     public static string DisplayName(this DarianVoiceChoice voice) => voice switch
     {

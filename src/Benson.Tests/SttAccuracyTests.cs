@@ -365,6 +365,21 @@ public sealed class SttAccuracyTests
     }
 
     [Test]
+    public void V052_ParakeetModelChoiceDefaultAndMetadata()
+    {
+        Assert.That(AppState.ResolveDefaultParakeetChoice(ParakeetModelChoice.MultilingualV3, hasV2Cached: true, hasV3Cached: false, "en-US"), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: false, hasV3Cached: true, "en-US"), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: true, hasV3Cached: true, "en-US"), Is.EqualTo(ParakeetModelChoice.EnglishV2));
+        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: false, hasV3Cached: false, "en-US"), Is.EqualTo(ParakeetModelChoice.EnglishV2));
+        Assert.That(AppState.ResolveDefaultParakeetChoice(null, hasV2Cached: false, hasV3Cached: false, "pt-BR"), Is.EqualTo(ParakeetModelChoice.MultilingualV3));
+
+        Assert.That(ParakeetModelChoice.EnglishV2.ShortName(), Is.EqualTo("Parakeet v2"));
+        Assert.That(ParakeetModelChoice.EnglishV2.ArchiveDirectoryName(), Is.EqualTo("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"));
+        Assert.That(ParakeetModelChoice.MultilingualV3.ShortName(), Is.EqualTo("Parakeet v3"));
+        Assert.That(ParakeetModelChoice.MultilingualV3.ArchiveDirectoryName(), Is.EqualTo("sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"));
+    }
+
+    [Test]
     public void Earlybird_ShouldRefineWithParakeet_AlwaysRefinesNonTrivialAndSkipsTrivialAt098()
     {
         const string nonTrivial = "draft an email to design about release";

@@ -166,6 +166,9 @@ public interface IParakeetStt : IDisposable
 {
     bool IsModelDownloaded { get; }
     bool IsLoadedInRam { get; }
+    ParakeetModelChoice ActiveModelChoice => ParakeetModelChoice.MultilingualV3;
+    void SetActiveModelChoice(ParakeetModelChoice choice) { }
+    bool IsModelChoiceDownloaded(ParakeetModelChoice choice) => IsModelDownloaded;
     Task<bool> WarmLoadIfInstalledAsync(CancellationToken ct = default);
     Task<bool> DownloadModelAsync(IProgress<string>? status = null, CancellationToken ct = default);
     Task UnloadFromMemoryAsync();

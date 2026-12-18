@@ -21,13 +21,32 @@ namespace Benson.Windows.Audio;
 /// </summary>
 public sealed class SherpaParakeetStt : IParakeetStt
 {
-    // Pinned lowercase hex SHA-256 of ArchiveUrl (k2-fsa/sherpa-onnx asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2).
+    // Pinned lowercase hex SHA-256 of k2-fsa/sherpa-onnx asr-models int8 archives (v2 English-only and v3 multilingual).
     private const bool RequireVerifiedSha256 = true;
+    public const string ExpectedV2ArchiveSha256 = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714";
     public const string ExpectedArchiveSha256 = "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1";
 
+    private const string V2ArchiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2";
+    private const string V2ExpectedArchiveDir = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8";
     private const string ArchiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
     private const string ExpectedArchiveDir = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
-    private const string ExpectedArchiveDirSlash = ExpectedArchiveDir + "/";
+
+    private readonly record struct ModelSpec(
+        ParakeetModelChoice Choice,
+        string Url,
+        string ExpectedDir,
+        string ExpectedSha256,
+        int FeatureDim,
+        string ShortName,
+        string SizeLabel);
+
+    private static ModelSpec GetSpec(ParakeetModelChoice choice) => choice switch
+    {
+        ParakeetModelChoice.EnglishV2 => new(
+            ParakeetModelChoice.EnglishV2, V2ArchiveUrl, V2ExpectedArchiveDir, ExpectedV2ArchiveSha256, 128, "Parakeet v2", "~460 MB"),
+        _ => new(
+            ParakeetModelChoice.MultilingualV3, ArchiveUrl, ExpectedArchiveDir, ExpectedArchiveSha256, 128, "Parakeet v3", "~640 MB")
+    };
     private const long MaxArchiveBytes = 1_610_612_736L; // 1.5 GiB
     private const int MaxRedirects = 5;
     private const int MaxTarOutputBytes = 2 * 1024 * 1024; // 2 MiB
@@ -46,24 +65,21 @@ public sealed class SherpaParakeetStt : IParakeetStt
         "release-assets.githubusercontent.com"
     };
 
-    private static readonly string[] RequiredFiles =
-    [
-        "encoder.int8.onnx",
-        "decoder.int8.onnx",
-        "joiner.int8.onnx",
-        "tokens.txt"
-    ];
+    private static string[] RequiredFiles => BensonPaths.ParakeetRequiredFiles;
 
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
     private readonly Action<string>? _log;
 
+    private ParakeetModelChoice _activeChoice = ParakeetModelChoice.EnglishV2;
+    private ParakeetModelChoice? _loadedChoice;
+    private ParakeetModelChoice? _activeLoadChoice;
     private OfflineRecognizer? _recognizer;
     private Task<OfflineRecognizer?>? _activeLoadTask;
     private ulong _loadGeneration;
     private int _activeTranscriptions;
     private bool _pendingUnload;
-    private bool? _downloadedCache;
+    private readonly Dictionary<ParakeetModelChoice, bool> _downloadedCache = [];
     private string? _lastLoggedError;
     private bool _disposed;
 
@@ -72,28 +88,67 @@ public sealed class SherpaParakeetStt : IParakeetStt
         _log = log;
     }
 
-    public bool IsModelDownloaded
+    public ParakeetModelChoice ActiveModelChoice
     {
-        get
+        get { lock (_stateLock) return _activeChoice; }
+    }
+
+    public void SetActiveModelChoice(ParakeetModelChoice choice)
+    {
+        OfflineRecognizer? toDispose = null;
+        lock (_stateLock)
         {
-            lock (_stateLock)
+            if (_disposed || _activeChoice == choice) return;
+            _activeChoice = choice;
+            _downloadedCache.Remove(choice);
+            if (_activeLoadChoice != choice)
             {
-                if (_downloadedCache.HasValue) return _downloadedCache.Value;
+                _loadGeneration++;
+                _activeLoadTask = null;
+                _activeLoadChoice = null;
             }
-            bool exists = CheckModelsExistOnDisk();
-            lock (_stateLock)
+            if (_recognizer is not null && _loadedChoice != choice)
             {
-                _downloadedCache = exists;
+                if (_activeTranscriptions > 0)
+                {
+                    _pendingUnload = true;
+                }
+                else
+                {
+                    _pendingUnload = false;
+                    toDispose = _recognizer;
+                    _recognizer = null;
+                    _loadedChoice = null;
+                }
             }
-            return exists;
+        }
+        if (toDispose is not null)
+        {
+            try { toDispose.Dispose(); } catch { }
         }
     }
+
+    public bool IsModelChoiceDownloaded(ParakeetModelChoice choice)
+    {
+        lock (_stateLock)
+        {
+            if (_downloadedCache.TryGetValue(choice, out bool cached)) return cached;
+        }
+        bool exists = CheckModelsExistOnDisk(choice);
+        lock (_stateLock)
+        {
+            _downloadedCache[choice] = exists;
+        }
+        return exists;
+    }
+
+    public bool IsModelDownloaded => IsModelChoiceDownloaded(ActiveModelChoice);
 
     public bool IsLoadedInRam
     {
         get
         {
-            lock (_stateLock) return _recognizer is not null && !_pendingUnload && !_disposed;
+            lock (_stateLock) return _recognizer is not null && _loadedChoice == _activeChoice && !_pendingUnload && !_disposed;
         }
     }
 
@@ -120,16 +175,18 @@ public sealed class SherpaParakeetStt : IParakeetStt
             return false;
         }
 
+        ModelSpec spec = GetSpec(ActiveModelChoice);
+        string expectedDirSlash = spec.ExpectedDir + "/";
         string modelsDir = BensonPaths.ModelsDirectory;
         string tempArchive = Path.Combine(modelsDir, $"parakeet-tdt-{Guid.NewGuid():N}.tar.bz2.tmp");
         string stagingDir = Path.Combine(modelsDir, $".staging-{Guid.NewGuid():N}");
         try
         {
             if (_disposed) return false;
-            if (CheckModelsExistOnDisk())
+            if (CheckModelsExistOnDisk(spec.Choice))
             {
-                lock (_stateLock) _downloadedCache = true;
-                status?.Report("Parakeet model already installed.");
+                lock (_stateLock) _downloadedCache[spec.Choice] = true;
+                status?.Report($"{spec.ShortName} already installed.");
                 return true;
             }
 
@@ -142,11 +199,11 @@ public sealed class SherpaParakeetStt : IParakeetStt
             }
 
             Directory.CreateDirectory(modelsDir);
-            status?.Report("Downloading Parakeet TDT int8 (~640 MB)...");
+            status?.Report($"Downloading {spec.ShortName} int8 ({spec.SizeLabel})...");
 
             using var handler = new HttpClientHandler { AllowAutoRedirect = false };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(20) };
-            using var resp = await GetWithAllowlistedRedirectsAsync(http, ArchiveUrl, ct).ConfigureAwait(false);
+            using var resp = await GetWithAllowlistedRedirectsAsync(http, spec.Url, ct).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
 
             long? totalBytes = resp.Content.Headers.ContentLength;
@@ -205,7 +262,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 return false;
             }
 
-            string expectedSha256 = ExpectedArchiveSha256.Trim();
+            string expectedSha256 = spec.ExpectedSha256.Trim();
             if (expectedSha256.Length > 0)
             {
                 if (!string.Equals(computedSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
@@ -255,18 +312,18 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 status?.Report($"Parakeet archive inspection failed (exit {listResult.ExitCode}): {listResult.Stderr.Trim()}");
                 return false;
             }
-            if (!ValidateTarListing(listResult.Stdout, out string validationError))
+            if (!ValidateTarListing(listResult.Stdout, spec.ExpectedDir, out string validationError))
             {
                 status?.Report($"Parakeet archive rejected: {validationError}");
                 return false;
             }
 
-            status?.Report("Extracting Parakeet model files...");
+            status?.Report($"Extracting {spec.ShortName} model files...");
             Directory.CreateDirectory(stagingDir);
             var extractArgs = new List<string> { "--no-same-owner", "--no-same-permissions", "-xjf", tempArchive, "-C", stagingDir };
             foreach (string req in RequiredFiles)
             {
-                extractArgs.Add(ExpectedArchiveDirSlash + req);
+                extractArgs.Add(expectedDirSlash + req);
             }
             var extractResult = await RunProcessCappedAsync(
                 tarExe,
@@ -296,7 +353,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 return false;
             }
 
-            string stagedModelDir = Path.Combine(stagingDir, ExpectedArchiveDir);
+            string stagedModelDir = Path.Combine(stagingDir, spec.ExpectedDir);
             if (!Directory.Exists(stagedModelDir) ||
                 (File.GetAttributes(stagedModelDir) & FileAttributes.ReparsePoint) != 0)
             {
@@ -314,7 +371,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 }
             }
 
-            string targetDir = BensonPaths.ParakeetModelDirectory;
+            string targetDir = BensonPaths.ParakeetModelDirectoryFor(spec.Choice);
             string? backupDir = null;
             if (Directory.Exists(targetDir))
             {
@@ -341,23 +398,23 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 }
             }
 
-            bool ok = CheckModelsExistOnDisk();
-            lock (_stateLock) _downloadedCache = ok;
+            bool ok = CheckModelsExistOnDisk(spec.Choice);
+            lock (_stateLock) _downloadedCache[spec.Choice] = ok;
             status?.Report(ok
-                ? $"Parakeet ready (SHA-256: {computedSha256})."
-                : "Parakeet extracted files failed verification.");
+                ? $"{spec.ShortName} ready (SHA-256: {computedSha256})."
+                : $"{spec.ShortName} extracted files failed verification.");
             return ok;
         }
         catch (OperationCanceledException)
         {
-            status?.Report("Parakeet download cancelled.");
+            status?.Report($"{spec.ShortName} download cancelled.");
             return false;
         }
         catch (Exception ex)
         {
-            bool exists = CheckModelsExistOnDisk();
-            lock (_stateLock) _downloadedCache = exists;
-            status?.Report($"Parakeet download failed: {ex.Message}");
+            bool exists = CheckModelsExistOnDisk(spec.Choice);
+            lock (_stateLock) _downloadedCache[spec.Choice] = exists;
+            status?.Report($"{spec.ShortName} download failed: {ex.Message}");
             return false;
         }
         finally
@@ -520,8 +577,9 @@ public sealed class SherpaParakeetStt : IParakeetStt
         return (Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), truncated);
     }
 
-    private static bool ValidateTarListing(string listing, out string error)
+    private static bool ValidateTarListing(string listing, string expectedArchiveDir, out string error)
     {
+        string expectedArchiveDirSlash = expectedArchiveDir + "/";
         var seenFiles = new HashSet<string>(StringComparer.Ordinal);
         bool sawAnyEntry = false;
 
@@ -567,9 +625,9 @@ public sealed class SherpaParakeetStt : IParakeetStt
 
             if (modeChar == 'd')
             {
-                if (!string.Equals(entryPath, ExpectedArchiveDirSlash, StringComparison.Ordinal) &&
-                    !string.Equals(entryPath, ExpectedArchiveDir, StringComparison.Ordinal) &&
-                    !entryPath.StartsWith(ExpectedArchiveDirSlash, StringComparison.Ordinal))
+                if (!string.Equals(entryPath, expectedArchiveDirSlash, StringComparison.Ordinal) &&
+                    !string.Equals(entryPath, expectedArchiveDir, StringComparison.Ordinal) &&
+                    !entryPath.StartsWith(expectedArchiveDirSlash, StringComparison.Ordinal))
                 {
                     error = $"unexpected directory '{entryPath}'";
                     return false;
@@ -577,13 +635,13 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 continue;
             }
 
-            if (!entryPath.StartsWith(ExpectedArchiveDirSlash, StringComparison.Ordinal))
+            if (!entryPath.StartsWith(expectedArchiveDirSlash, StringComparison.Ordinal))
             {
                 error = $"unexpected file path '{entryPath}'";
                 return false;
             }
 
-            string fileName = entryPath[ExpectedArchiveDirSlash.Length..];
+            string fileName = entryPath[expectedArchiveDirSlash.Length..];
             if (RequiredFiles.Contains(fileName, StringComparer.Ordinal))
             {
                 seenFiles.Add(fileName);
@@ -648,6 +706,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
         {
             _loadGeneration++;
             _activeLoadTask = null;
+            _activeLoadChoice = null;
             if (_activeTranscriptions > 0)
             {
                 _pendingUnload = true;
@@ -656,6 +715,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
             _pendingUnload = false;
             toDispose = _recognizer;
             _recognizer = null;
+            _loadedChoice = null;
         }
 
         if (toDispose is not null)
@@ -667,10 +727,11 @@ public sealed class SherpaParakeetStt : IParakeetStt
 
     public void RemoveDownloadedModel()
     {
+        ParakeetModelChoice choice = ActiveModelChoice;
         _ = UnloadFromMemoryAsync();
         try
         {
-            string dir = BensonPaths.ParakeetModelDirectory;
+            string dir = BensonPaths.ParakeetModelDirectoryFor(choice);
             if (Directory.Exists(dir))
             {
                 Directory.Delete(dir, recursive: true);
@@ -681,7 +742,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
         }
         lock (_stateLock)
         {
-            _downloadedCache = CheckModelsExistOnDisk();
+            _downloadedCache[choice] = CheckModelsExistOnDisk(choice);
         }
     }
 
@@ -740,7 +801,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
             lock (_stateLock)
             {
                 if (_disposed) return null;
-                if (_recognizer is not null)
+                if (_recognizer is not null && _loadedChoice == _activeChoice)
                 {
                     _pendingUnload = false;
                     _activeTranscriptions++;
@@ -764,6 +825,7 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 _pendingUnload = false;
                 toDispose = _recognizer;
                 _recognizer = null;
+                _loadedChoice = null;
             }
         }
         if (toDispose is not null)
@@ -774,22 +836,51 @@ public sealed class SherpaParakeetStt : IParakeetStt
 
     private async Task<OfflineRecognizer?> EnsureLoadedAsync(CancellationToken ct)
     {
-        Task<OfflineRecognizer?> loadTask;
-        lock (_stateLock)
+        OfflineRecognizer? toDispose = null;
+        Task<OfflineRecognizer?>? loadTask = null;
+        while (loadTask is null)
         {
-            if (_disposed) return null;
-            _pendingUnload = false;
-            if (_recognizer is not null) return _recognizer;
-            if (_activeLoadTask is not null)
+            lock (_stateLock)
             {
-                loadTask = _activeLoadTask;
+                if (_disposed) return null;
+                ModelSpec spec = GetSpec(_activeChoice);
+                _pendingUnload = false;
+                if (_recognizer is not null && _loadedChoice == spec.Choice) return _recognizer;
+                if (_recognizer is not null && _loadedChoice != spec.Choice)
+                {
+                    if (_activeTranscriptions > 0)
+                    {
+                        _pendingUnload = true;
+                    }
+                    else
+                    {
+                        toDispose = _recognizer;
+                        _recognizer = null;
+                        _loadedChoice = null;
+                    }
+                }
+                if (_recognizer is null)
+                {
+                    if (_activeLoadTask is not null && _activeLoadChoice == spec.Choice)
+                    {
+                        loadTask = _activeLoadTask;
+                    }
+                    else
+                    {
+                        _loadGeneration++;
+                        ulong gen = _loadGeneration;
+                        _activeLoadChoice = spec.Choice;
+                        loadTask = Task.Run(() => CreateRecognizer(gen, spec));
+                        _activeLoadTask = loadTask;
+                    }
+                }
             }
-            else
-            {
-                ulong gen = _loadGeneration;
-                loadTask = Task.Run(() => CreateRecognizer(gen));
-                _activeLoadTask = loadTask;
-            }
+            if (loadTask is null)
+                await Task.Delay(25, ct).ConfigureAwait(false);
+        }
+        if (toDispose is not null)
+        {
+            try { toDispose.Dispose(); } catch { }
         }
 
         try
@@ -802,26 +893,30 @@ public sealed class SherpaParakeetStt : IParakeetStt
         }
     }
 
-    private OfflineRecognizer? CreateRecognizer(ulong expectedGeneration)
+    private OfflineRecognizer? CreateRecognizer(ulong expectedGeneration, ModelSpec spec)
     {
         OfflineRecognizer? created = null;
         try
         {
-            string dir = BensonPaths.ParakeetModelDirectory;
-            if (!CheckModelsExistOnDisk())
+            string dir = BensonPaths.ParakeetModelDirectoryFor(spec.Choice);
+            if (!CheckModelsExistOnDisk(spec.Choice))
             {
                 lock (_stateLock)
                 {
-                    _downloadedCache = false;
-                    if (_loadGeneration == expectedGeneration) _activeLoadTask = null;
+                    _downloadedCache[spec.Choice] = false;
+                    if (_loadGeneration == expectedGeneration)
+                    {
+                        _activeLoadTask = null;
+                        _activeLoadChoice = null;
+                    }
                 }
                 return null;
             }
 
             var cfg = new OfflineRecognizerConfig();
             cfg.FeatConfig.SampleRate = 16000;
-            // nvidia/parakeet-tdt-0.6b-v3 FastConformer expects 128 log-mel filterbank bins.
-            cfg.FeatConfig.FeatureDim = 128;
+            // Both parakeet-tdt-0.6b-v2 and v3 FastConformer expect 128 log-mel filterbank bins.
+            cfg.FeatConfig.FeatureDim = spec.FeatureDim;
             cfg.ModelConfig.Transducer.Encoder = Path.Combine(dir, "encoder.int8.onnx");
             cfg.ModelConfig.Transducer.Decoder = Path.Combine(dir, "decoder.int8.onnx");
             cfg.ModelConfig.Transducer.Joiner = Path.Combine(dir, "joiner.int8.onnx");
@@ -834,15 +929,24 @@ public sealed class SherpaParakeetStt : IParakeetStt
 
             created = new OfflineRecognizer(cfg);
             bool keep;
+            OfflineRecognizer? displaced = null;
             lock (_stateLock)
             {
-                keep = !_disposed && _loadGeneration == expectedGeneration;
+                keep = !_disposed && _loadGeneration == expectedGeneration && _activeChoice == spec.Choice;
                 if (keep)
                 {
+                    if (_recognizer is not null && _activeTranscriptions == 0)
+                        displaced = _recognizer;
                     _recognizer = created;
+                    _loadedChoice = spec.Choice;
                     _activeLoadTask = null;
+                    _activeLoadChoice = null;
                     _lastLoggedError = null;
                 }
+            }
+            if (displaced is not null)
+            {
+                try { displaced.Dispose(); } catch { }
             }
 
             if (!keep)
@@ -854,11 +958,15 @@ public sealed class SherpaParakeetStt : IParakeetStt
         }
         catch (Exception ex)
         {
-            LogErrorOnce("Parakeet load failed (falling back)", ex);
+            LogErrorOnce($"{spec.ShortName} load failed (falling back)", ex);
             try { created?.Dispose(); } catch { }
             lock (_stateLock)
             {
-                if (_loadGeneration == expectedGeneration) _activeLoadTask = null;
+                if (_loadGeneration == expectedGeneration)
+                {
+                    _activeLoadTask = null;
+                    _activeLoadChoice = null;
+                }
             }
             return null;
         }
@@ -883,24 +991,8 @@ public sealed class SherpaParakeetStt : IParakeetStt
     private static float[] PrepareAudioForParakeet(short[] pcm16k) =>
         SttAudioHelpers.PrepareParakeetAudio(pcm16k, MinPaddedSamples, TrailingSilenceSamples, MaxSamples);
 
-    private static bool CheckModelsExistOnDisk()
-    {
-        try
-        {
-            string dir = BensonPaths.ParakeetModelDirectory;
-            if (!Directory.Exists(dir)) return false;
-            foreach (string file in RequiredFiles)
-            {
-                var fi = new FileInfo(Path.Combine(dir, file));
-                if (!fi.Exists || fi.Length == 0) return false;
-            }
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    private static bool CheckModelsExistOnDisk(ParakeetModelChoice choice) =>
+        BensonPaths.IsParakeetModelInstalled(choice);
 
     public void Dispose()
     {
@@ -911,10 +1003,12 @@ public sealed class SherpaParakeetStt : IParakeetStt
             _disposed = true;
             _loadGeneration++;
             _activeLoadTask = null;
+            _activeLoadChoice = null;
             if (_activeTranscriptions == 0)
             {
                 toDispose = _recognizer;
                 _recognizer = null;
+                _loadedChoice = null;
             }
             else
             {

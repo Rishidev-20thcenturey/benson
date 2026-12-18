@@ -180,6 +180,11 @@ public sealed class AppState : INotifyPropertyChanged
         _isEarlybirdAvailable = earlybirdAvailable;
         if (!earlybirdAvailable && _settings.SttMode == STTProviderMode.Earlybird)
             _settings.SttMode = STTProviderMode.WindowsLocal;
+        _parakeetModelChoice = ResolveDefaultParakeetChoice(
+            _settings.ParakeetModelChoice,
+            BensonPaths.IsParakeetModelInstalled(ParakeetModelChoice.EnglishV2),
+            BensonPaths.IsParakeetModelInstalled(ParakeetModelChoice.MultilingualV3),
+            System.Globalization.CultureInfo.CurrentUICulture.Name);
         _monthlyUsageStats = RollingUsageLedger.Aggregate(_settings.MonthlyUsageBuckets);
         RefreshSecretStatus();
     }
@@ -351,6 +356,24 @@ public sealed class AppState : INotifyPropertyChanged
     /// Returns true when required default voice-pack models are still missing for the chosen STT mode.
     /// Offline modes require both Silero VAD (~2 MB) and Parakeet; cloud STT only requires Silero VAD.
     /// </summary>
+    /// <summary>
+    /// Picks the best default Parakeet model without forcing existing v3 upgraders to re-download.
+    /// </summary>
+    public static ParakeetModelChoice ResolveDefaultParakeetChoice(
+        ParakeetModelChoice? saved,
+        bool hasV2Cached,
+        bool hasV3Cached,
+        string? preferredLanguage)
+    {
+        if (saved is { } s && Enum.IsDefined(s)) return s;
+        if (hasV3Cached && !hasV2Cached) return ParakeetModelChoice.MultilingualV3;
+        if (hasV2Cached) return ParakeetModelChoice.EnglishV2;
+        var lang = (preferredLanguage ?? string.Empty).Trim().ToLowerInvariant();
+        if (lang.Length > 0 && !lang.StartsWith("en", StringComparison.Ordinal))
+            return ParakeetModelChoice.MultilingualV3;
+        return ParakeetModelChoice.EnglishV2;
+    }
+
     public static bool NeedsVoicePack(STTProviderMode sttMode, bool isParakeetInstalled, bool isSileroVadInstalled) =>
         sttMode.IsCloud() ? !isSileroVadInstalled : (!isParakeetInstalled || !isSileroVadInstalled);
 
@@ -401,6 +424,19 @@ public sealed class AppState : INotifyPropertyChanged
         }
     }
     public STTProviderMode SttMode { get => _settings.SttMode; set { if (_settings.SttMode != value) { _settings.SttMode = value; Persist(); OnPropertyChanged(); } } }
+    private ParakeetModelChoice _parakeetModelChoice = ParakeetModelChoice.EnglishV2;
+    public ParakeetModelChoice ParakeetModelChoice
+    {
+        get => _parakeetModelChoice;
+        set
+        {
+            if (_parakeetModelChoice == value && _settings.ParakeetModelChoice == value) return;
+            _parakeetModelChoice = value;
+            _settings.ParakeetModelChoice = value;
+            Persist();
+            OnPropertyChanged();
+        }
+    }
     public int ScreenshotHistoryTurns { get => _settings.ScreenshotHistoryTurns; set { var c = Math.Clamp(value, 1, 10); if (_settings.ScreenshotHistoryTurns != c) { _settings.ScreenshotHistoryTurns = c; Persist(); OnPropertyChanged(); } } }
     public bool PreferActiveWindowCrop { get => _settings.PreferActiveWindowCrop; set { if (_settings.PreferActiveWindowCrop != value) { _settings.PreferActiveWindowCrop = value; Persist(); OnPropertyChanged(); } } }
     public bool BackgroundModeEnabled { get => _settings.BackgroundModeEnabled; set { if (_settings.BackgroundModeEnabled != value) { _settings.BackgroundModeEnabled = value; Persist(); OnPropertyChanged(); } } }

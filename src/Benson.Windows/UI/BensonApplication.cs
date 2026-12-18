@@ -66,6 +66,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
     private string _lastLiveBufferKey = string.Empty;
     private bool _lastParakeetShouldLoad;
+    private CancellationTokenSource? _parakeetDownloadCts;
     private bool _hasStarted;
     private int _micPollTick;
     private int _shutdownStarted;
@@ -97,6 +98,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         _tts = new WindowsDarianTtsPlayer();
         _windowsSpeech = new WindowsSpeechFallbackEngine();
         _parakeet = new SherpaParakeetStt(_state.AppendLog);
+        _parakeet.SetActiveModelChoice(_state.ParakeetModelChoice);
         _silero = new SherpaSileroVad(_state.AppendLog);
 
         _watcher = new LocalWatcherManager(_state, _vision, _cues);
@@ -587,6 +589,26 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 _wakeStt.SyncSttMode();
                 SyncParakeetResidency();
                 break;
+
+            case nameof(AppState.ParakeetModelChoice):
+            {
+                var oldCts = Interlocked.Exchange(ref _parakeetDownloadCts, null);
+                if (oldCts is not null)
+                {
+                    try { oldCts.Cancel(); } catch { }
+                    oldCts.Dispose();
+                }
+                var choice = _state.ParakeetModelChoice;
+                _parakeet.SetActiveModelChoice(choice);
+                _state.IsParakeetDownloading = false;
+                _state.ParakeetStatusNote = string.Empty;
+                _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
+                _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
+                _lastParakeetShouldLoad = false;
+                _state.AppendLog($"Switched Parakeet model to {choice.ShortName()} ({(_state.IsParakeetInstalled ? "cached" : "not downloaded")})");
+                SyncParakeetResidency();
+                break;
+            }
         }
     }
 
@@ -723,28 +745,51 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
     private async Task DownloadParakeetAsync()
     {
         if (_state.IsParakeetDownloading) return;
+        var choice = _state.ParakeetModelChoice;
+        var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        var prev = Interlocked.Exchange(ref _parakeetDownloadCts, cts);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+            prev.Dispose();
+        }
+        _parakeet.SetActiveModelChoice(choice);
         _state.IsParakeetDownloading = true;
-        _state.ParakeetStatusNote = "Downloading Parakeet accuracy pack\u2026";
+        _state.ParakeetStatusNote = $"Downloading {choice.ShortName()} ({choice.ApproxDownloadLabel()})\u2026";
         if (_state.UseSileroVad && !_silero.IsModelCachedOnDisk)
         {
             _ = DownloadSileroVadAsync();
         }
         try
         {
-            var progress = new Progress<string>(msg => _state.ParakeetStatusNote = msg);
-            bool ok = await _parakeet.DownloadModelAsync(progress).ConfigureAwait(false);
-            _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
-            _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
-            _state.ParakeetStatusNote = ok ? "Parakeet installed ($0 offline)." : "Parakeet download failed.";
-            if (ok) SyncParakeetResidency();
+            var progress = new Progress<string>(msg =>
+            {
+                if (!token.IsCancellationRequested && _state.ParakeetModelChoice == choice)
+                    _state.ParakeetStatusNote = msg;
+            });
+            bool ok = await _parakeet.DownloadModelAsync(progress, token).ConfigureAwait(false);
+            if (!token.IsCancellationRequested && _state.ParakeetModelChoice == choice)
+            {
+                _state.IsParakeetInstalled = _parakeet.IsModelDownloaded;
+                _state.IsParakeetLoadedInRam = _parakeet.IsLoadedInRam;
+                _state.ParakeetStatusNote = ok ? $"{choice.ShortName()} installed ($0 offline)." : $"{choice.ShortName()} download failed.";
+                if (ok) SyncParakeetResidency();
+            }
         }
         catch (Exception ex)
         {
-            _state.ParakeetStatusNote = $"Download failed: {ex.Message}";
+            if (!token.IsCancellationRequested && _state.ParakeetModelChoice == choice)
+                _state.ParakeetStatusNote = $"Download failed: {ex.Message}";
         }
         finally
         {
-            _state.IsParakeetDownloading = false;
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _parakeetDownloadCts, null, cts), cts))
+            {
+                if (_state.ParakeetModelChoice == choice)
+                    _state.IsParakeetDownloading = false;
+                cts.Dispose();
+            }
         }
     }
 
@@ -901,6 +946,12 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _wakeStt.Stop(); } catch { }
         try { _input.StopHardwareMonitor(); } catch { }
         try { _vision.PurgeSystemAudio(); _vision.StopLiveBuffer(); } catch { }
+        var dlCts = Interlocked.Exchange(ref _parakeetDownloadCts, null);
+        if (dlCts is not null)
+        {
+            try { dlCts.Cancel(); } catch { }
+            dlCts.Dispose();
+        }
         try { _earlybird.StopAndSuppress(); _ = _earlybird.UnloadFromMemoryAsync(); } catch { }
         try { _ = _parakeet.UnloadFromMemoryAsync(); } catch { }
 

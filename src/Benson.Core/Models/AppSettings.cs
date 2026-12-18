@@ -13,6 +13,7 @@ public sealed class AppSettings
     public bool EnableChimes { get; set; } = true;
     public DarianVoiceChoice VoiceReplyChoice { get; set; } = DarianVoiceChoice.Off;
     public STTProviderMode SttMode { get; set; } = STTProviderMode.Earlybird;
+    public ParakeetModelChoice? ParakeetModelChoice { get; set; } = null;
     public int ScreenshotHistoryTurns { get; set; } = 3;
     public bool PreferActiveWindowCrop { get; set; } = false;
     public bool BackgroundModeEnabled { get; set; } = false;
@@ -69,7 +70,38 @@ public static class BensonPaths
     public static string EventsLogPath => Path.Combine(LogsDirectory, "events.log");
     public static string ModelsDirectory => Path.Combine(DataDirectory, "Models");
     public static string SileroVadModelPath => Path.Combine(ModelsDirectory, "silero-vad", "silero_vad.onnx");
-    public static string ParakeetModelDirectory => Path.Combine(ModelsDirectory, "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8");
+    public static readonly string[] ParakeetRequiredFiles =
+    [
+        "encoder.int8.onnx",
+        "decoder.int8.onnx",
+        "joiner.int8.onnx",
+        "tokens.txt"
+    ];
+
+    public static string ParakeetModelDirectoryFor(ParakeetModelChoice choice) =>
+        Path.Combine(ModelsDirectory, choice.ArchiveDirectoryName());
+
+    public static string ParakeetModelDirectory =>
+        ParakeetModelDirectoryFor(ParakeetModelChoice.MultilingualV3);
+
+    public static bool IsParakeetModelInstalled(ParakeetModelChoice choice)
+    {
+        try
+        {
+            string dir = ParakeetModelDirectoryFor(choice);
+            if (!Directory.Exists(dir)) return false;
+            foreach (string file in ParakeetRequiredFiles)
+            {
+                var fi = new FileInfo(Path.Combine(dir, file));
+                if (!fi.Exists || fi.Length == 0) return false;
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
     public static string DesktopDirectory
     {
         get
@@ -164,6 +196,7 @@ public static class SettingsStore
     {
         if (s.ProviderChoice == LLMProviderChoice.Auto) s.ProviderChoice = LLMProviderChoice.Anthropic;
         if (!Enum.IsDefined(s.SttMode)) s.SttMode = STTProviderMode.Earlybird;
+        if (s.ParakeetModelChoice is { } pk && !Enum.IsDefined(pk)) s.ParakeetModelChoice = null;
         s.ScreenshotHistoryTurns = Math.Clamp(s.ScreenshotHistoryTurns, 1, 10);
         if (s.CdpPort is < 1024 or > 65535) s.CdpPort = 9222;
         if (s.SystemAudioBufferSeconds is not (30 or 60 or 90 or 120 or 180)) s.SystemAudioBufferSeconds = 90;
