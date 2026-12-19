@@ -339,6 +339,9 @@ public final class JarvisOrchestrator {
     /// Text typed by the agent that has not been sent yet, with when and where, so Return in a chat or mail
     /// app can be recognized as a send and shown with a countdown.
     private var pendingTypedText: (text: String, at: Date, bundleID: String)?
+    /// True after a step took a fresh accessibility snapshot mid-batch. That renumbers every element id, so the
+    /// ids the model was shown this turn no longer point at the same elements and must not be used.
+    fileprivate var axIDsRenumberedMidBatch = false
     /// Tight pre-click hash for the most recent click (see `verifyPostClickROIChange`).
     private var tightROIBaseline: (point: CGPoint, hash: UInt64)?
     /// Exact URLs returned by `web_search` this session (safe to open: an attacker cannot shape them).
@@ -1903,6 +1906,7 @@ public final class JarvisOrchestrator {
 
         while !Task.isCancelled && isTaskStillCurrent(taskID) && turn < maxTurns {
             turn += 1
+            axIDsRenumberedMidBatch = false
             // Keep open-session Turn 1 silent ONLY while optional fast triage checks for side chatter;
             // otherwise show the Thinking orb IMMEDIATELY so Benson never looks stuck or invisible!
             if !willTriageOpenSession || turn >= 2 {
@@ -4894,7 +4898,9 @@ public final class JarvisOrchestrator {
                 }
                 let action = JarvisOrchestrator.resolveIDTargetedPointerAction(
                     rawAction,
-                    node: rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
+                    node: orchestrator.axIDsRenumberedMidBatch
+                        ? nil
+                        : rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
                     frame: frame,
                     coordinateSpace: coordinateSpace
                 )
@@ -4966,13 +4972,13 @@ public final class JarvisOrchestrator {
                     }
                 }
 
-                let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
+                let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click" || action.op == "press")
                 let stepPreWindowFrame: CGRect? = isClickForFocusGuard
                     ? await JarvisOrchestrator.focusedWindowHintOffMain(for: stepPreFrontPID)?.frame
                     : nil
                 let isHardwareInput = Self.isHardwareInputOp(action.op)
                 let wasWebTainted = orchestrator.sessionWebTainted
-                let shouldVerifyROI = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
+                let shouldVerifyROI = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click" || action.op == "press")
                 let shouldClearDrawings = (action.op == "annotate" || action.op == "draw") && !didClearInlineDrawings
 
                 let exec: SingleExecResult
@@ -5093,7 +5099,9 @@ public final class JarvisOrchestrator {
                     if action.op == "hover" { didHover = true }
                 } else {
                     let target = await orchestrator.resolveActionTargetForSafety(action, frame: frame, coordinateSpace: coordinateSpace)
-                    if JarvisOrchestrator.evaluateResolvedTargetSafety(
+                    // `press` is judged inside the step, against the element it actually resolves to, so a label
+                    // like "Send" is not asked about twice.
+                    if action.op != "press", JarvisOrchestrator.evaluateResolvedTargetSafety(
                         for: action,
                         frontmostApp: liveFrontApp,
                         frontmostBundleID: liveFrontBundle,
@@ -5110,7 +5118,7 @@ public final class JarvisOrchestrator {
 
                     guard !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else { break }
 
-                    if executedCount > 0 && action.op == "ocr_click" {
+                    if executedCount > 0 && (action.op == "ocr_click" || action.op == "press" || action.op == "wait_for") {
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                     }
 
@@ -5130,7 +5138,7 @@ public final class JarvisOrchestrator {
                         orchestrator.sessionWebTainted = true
                     }
 
-                    if JarvisOrchestrator.isScreenMutatingOp(action.op) && action.op != "ocr_click" {
+                    if JarvisOrchestrator.isScreenMutatingOp(action.op) && action.op != "ocr_click" && action.op != "press" {
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                     }
                     let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
@@ -5204,7 +5212,7 @@ public final class JarvisOrchestrator {
 
         private static func isHardwareInputOp(_ op: String) -> Bool {
             switch op {
-            case "click", "double_click", "right_click", "drag", "hover", "scroll", "type_text", "replace_selection", "hotkey", "key", "ocr_click", "ax_press", "ax_set_value":
+            case "click", "double_click", "right_click", "drag", "hover", "scroll", "type_text", "replace_selection", "hotkey", "key", "ocr_click", "press", "ax_press", "ax_set_value":
                 return true
             default:
                 return false
@@ -5272,7 +5280,7 @@ public final class JarvisOrchestrator {
 
     private nonisolated static func isScreenMutatingOp(_ op: String) -> Bool {
         switch op {
-        case "click", "double_click", "right_click", "ocr_click", "drag", "hover", "scroll",
+        case "click", "double_click", "right_click", "ocr_click", "press", "drag", "hover", "scroll",
              "type_text", "replace_selection", "hotkey", "key",
              "ax_press", "ax_set_value", "ax_menu",
              "open_app", "open_url", "cdp_eval", "applescript", "shell":
@@ -5342,7 +5350,9 @@ public final class JarvisOrchestrator {
             }
             let action = Self.resolveIDTargetedPointerAction(
                 rawAction,
-                node: rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
+                node: axIDsRenumberedMidBatch
+                    ? nil
+                    : rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
                 frame: frame,
                 coordinateSpace: coordinateSpace
             )
@@ -5386,12 +5396,12 @@ public final class JarvisOrchestrator {
             }
 
             let nextIsTypeText = (idx < actions.count - 1 && actions[idx + 1].op == "type_text")
-            let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click")
+            let isClickForFocusGuard = (action.op == "click" || action.op == "double_click" || action.op == "ocr_click" || action.op == "press")
             let stepPreWindowFrame: CGRect? = (isClickForFocusGuard && nextIsTypeText)
                 ? await Self.focusedWindowHintOffMain(for: stepPreFrontPID)?.frame
                 : nil
             let shouldVerifyROI = isClickForFocusGuard && !nextIsTypeText
-            let isHardwareInput = ["click", "double_click", "right_click", "drag", "hover", "scroll", "type_text", "replace_selection", "hotkey", "key", "ocr_click", "ax_press", "ax_set_value"].contains(action.op)
+            let isHardwareInput = ["click", "double_click", "right_click", "drag", "hover", "scroll", "type_text", "replace_selection", "hotkey", "key", "ocr_click", "press", "ax_press", "ax_set_value"].contains(action.op)
             let wasWebTainted = sessionWebTainted
             let shouldClearDrawings = (action.op == "annotate" || action.op == "draw") && !didClearInlineDrawings
 
@@ -5568,7 +5578,7 @@ public final class JarvisOrchestrator {
                 if action.op == "hover" { didHover = true }
             } else {
                 let target = await resolveActionTargetForSafety(action, frame: frame, coordinateSpace: coordinateSpace)
-                if let risk = Self.evaluateResolvedTargetSafety(
+                if action.op != "press", let risk = Self.evaluateResolvedTargetSafety(
                     for: action,
                     frontmostApp: liveFrontApp,
                     frontmostBundleID: liveFrontBundle,
@@ -5595,7 +5605,7 @@ public final class JarvisOrchestrator {
                     state.phase = .acting
                 }
 
-                if idx > 0 && action.op == "ocr_click" {
+                if idx > 0 && (action.op == "ocr_click" || action.op == "press" || action.op == "wait_for") {
                     ScreenVisionEngine.shared.invalidateBufferedFrame()
                 }
 
@@ -5609,7 +5619,7 @@ public final class JarvisOrchestrator {
                     sessionWebTainted = true
                 }
 
-                if Self.isScreenMutatingOp(action.op) && action.op != "ocr_click" {
+                if Self.isScreenMutatingOp(action.op) && action.op != "ocr_click" && action.op != "press" {
                     ScreenVisionEngine.shared.invalidateBufferedFrame()
                 }
                 let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
@@ -5684,7 +5694,122 @@ public final class JarvisOrchestrator {
         return (log, didNavOrSearch, didHover, anyActionFailed, false, roiUnchanged, lastClickPoint)
     }
 
+    /// Runs one step, then checks its optional `expect` text locally. A step whose expected text never shows
+    /// is reported as failed, which stops the batch before later steps run against the wrong screen.
     private func executeSingle(
+        _ a: ActionStep,
+        frame: CapturedFrame?,
+        excludedApps: Set<String>,
+        taskID: UUID? = nil,
+        alreadyDodged: Bool = false,
+        knownTarget: (pid: pid_t, appName: String, bundleID: String)? = nil,
+        expectedAXTitle: String? = nil,
+        allowConfirmation: Bool = true,
+        shouldVerifyROI: Bool = false,
+        clearExistingEphemeralDrawings: Bool = true,
+        coordinateSpace: ModelCoordinateSpace = .pixels
+    ) async -> SingleExecResult {
+        let result = await executeSingleCore(
+            a,
+            frame: frame,
+            excludedApps: excludedApps,
+            taskID: taskID,
+            alreadyDodged: alreadyDodged,
+            knownTarget: knownTarget,
+            expectedAXTitle: expectedAXTitle,
+            allowConfirmation: allowConfirmation,
+            shouldVerifyROI: shouldVerifyROI,
+            clearExistingEphemeralDrawings: clearExistingEphemeralDrawings,
+            coordinateSpace: coordinateSpace
+        )
+        let expected = (a.expect ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expected.isEmpty,
+              a.op != "wait_for",
+              !result.failed,
+              result.deferredRisk == nil,
+              !result.hardBlocked,
+              !result.userCancelled else {
+            return result
+        }
+        let timeoutMs = WaitPolicy.clampedTimeout(a.timeout_ms, defaultMs: WaitPolicy.defaultExpectTimeoutMs)
+        let outcome = await waitForVisibleText(
+            expected,
+            timeoutMs: timeoutMs,
+            excludedApps: excludedApps,
+            taskID: taskID,
+            allowAccessibilityLookup: false
+        )
+        let shown = String(expected.prefix(60))
+        if outcome.found {
+            return SingleExecResult(
+                "\(result.detail) | saw \"\(shown)\" after \(outcome.elapsedMs)ms",
+                clickedPoint: result.clickedPoint,
+                failed: false,
+                roiUnchanged: false,
+                waitedForROI: true
+            )
+        }
+        return SingleExecResult(
+            "\(result.detail) | expected \"\(shown)\" did not appear within \(timeoutMs)ms",
+            clickedPoint: result.clickedPoint,
+            failed: true,
+            roiUnchanged: result.roiUnchanged,
+            waitedForROI: true
+        )
+    }
+
+    /// Polls the screen until `text` is visible or the timeout passes. On-screen text is read with OCR. With
+    /// `allowAccessibilityLookup`, element labels are also checked from a fresh accessibility snapshot, which
+    /// renumbers element ids (recorded in `axIDsRenumberedMidBatch`).
+    private func waitForVisibleText(
+        _ text: String,
+        timeoutMs: Int,
+        excludedApps: Set<String>,
+        taskID: UUID?,
+        allowAccessibilityLookup: Bool
+    ) async -> (found: Bool, elapsedMs: Int, via: String) {
+        let privacyOn = AppState.shared.enablePrivacyShield
+        let clock = ContinuousClock()
+        let start = clock.now
+        var iteration = 0
+        while true {
+            if let taskID, !isTaskStillCurrent(taskID) { return (false, elapsedMs(since: start, clock: clock), "cancelled") }
+            if !steeringQueue.isEmpty { return (false, elapsedMs(since: start, clock: clock), "steering") }
+
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            let winFrame = await Self.focusedWindowHintOffMain(for: frontPID)?.frame
+            if let hit = try? await ScreenVisionEngine.shared.findTextOnScreen(
+                text,
+                nearPoint: nil,
+                windowFrame: winFrame,
+                privacyShieldEnabled: privacyOn,
+                excludedAppNames: excludedApps,
+                allowAccurateFallback: false
+            ), !hit.text.isEmpty {
+                return (true, elapsedMs(since: start, clock: clock), "text")
+            }
+            // Controls with no visible text (icon buttons) are only known by their accessibility label.
+            if allowAccessibilityLookup && iteration % 3 == 2 {
+                let snap = await Self.captureAXOffMain(maxElements: 90, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
+                axIDsRenumberedMidBatch = true
+                if TargetResolver.bestMatch(label: text, in: snap.elements) != nil {
+                    return (true, elapsedMs(since: start, clock: clock), "label")
+                }
+            }
+            let elapsed = elapsedMs(since: start, clock: clock)
+            if elapsed >= timeoutMs { return (false, elapsed, "timeout") }
+            iteration += 1
+            ScreenVisionEngine.shared.invalidateBufferedFrame()
+            let nap = Task<Void, Never> {
+                try? await Task.sleep(nanoseconds: UInt64(WaitPolicy.pollIntervalMs) * 1_000_000)
+            }
+            activeWaitTask = nap
+            await nap.value
+            if activeWaitTask == nap { activeWaitTask = nil }
+        }
+    }
+
+    private func executeSingleCore(
         _ a: ActionStep,
         frame: CapturedFrame?,
         excludedApps: Set<String>,
@@ -5846,6 +5971,9 @@ public final class JarvisOrchestrator {
 
         case "ax_press":
             guard let id = a.id else { return SingleExecResult("missing id", failed: true) }
+            if axIDsRenumberedMidBatch {
+                return SingleExecResult(Self.renumberedIDDetail(id), failed: true)
+            }
             let cachedNode = AccessibilityEngine.shared.cachedNode(id: id)
             if let node = cachedNode, StatusPillController.shared.overlapsActiveConfirmation(node.center) {
                 return SingleExecResult("Blocked ax_press overlapping active confirmation card", failed: true)
@@ -5891,6 +6019,9 @@ public final class JarvisOrchestrator {
 
         case "ax_set_value":
             guard let id = a.id, let text = a.text else { return SingleExecResult("missing id/text", failed: true) }
+            if axIDsRenumberedMidBatch {
+                return SingleExecResult(Self.renumberedIDDetail(id), failed: true)
+            }
             let cachedNode = AccessibilityEngine.shared.cachedNode(id: id)
             if let node = cachedNode, StatusPillController.shared.overlapsActiveConfirmation(node.center) {
                 return SingleExecResult("Blocked ax_set_value overlapping active confirmation card", failed: true)
@@ -5935,8 +6066,110 @@ public final class JarvisOrchestrator {
             if r.ok { noteTypedText(text) }
             return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok)
 
-        case "ocr_click":
-            guard let target = a.target else { return SingleExecResult("missing target", failed: true) }
+        case "wait_for":
+            let wanted = (a.text ?? a.label ?? a.target ?? a.expect ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !wanted.isEmpty else { return SingleExecResult("missing text to wait for", failed: true) }
+            let timeoutMs = WaitPolicy.clampedTimeout(a.timeout_ms, defaultMs: WaitPolicy.defaultWaitForTimeoutMs)
+            let outcome = await waitForVisibleText(
+                wanted,
+                timeoutMs: timeoutMs,
+                excludedApps: excludedApps,
+                taskID: taskID,
+                allowAccessibilityLookup: true
+            )
+            let shown = String(wanted.prefix(60))
+            if outcome.found {
+                return SingleExecResult("\"\(shown)\" is visible (\(outcome.elapsedMs)ms)", waitedForROI: true)
+            }
+            if outcome.via == "steering" {
+                return SingleExecResult("stopped waiting for \"\(shown)\" to apply live user steering", waitedForROI: true)
+            }
+            return SingleExecResult("\"\(shown)\" did not appear within \(timeoutMs)ms", failed: true, waitedForROI: true)
+
+        case "ocr_click", "press":
+            guard let target = (a.op == "press" ? (a.label ?? a.target ?? a.text) : (a.target ?? a.label))?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+                return SingleExecResult(a.op == "press" ? "missing label" : "missing target", failed: true)
+            }
+
+            // `press`: resolve the label against accessibility first. The list the model was shown is tried
+            // before anything else (it costs nothing and keeps element ids valid); on-screen text and a fresh
+            // snapshot follow below for targets that appeared after an earlier step in this batch.
+            func pressResolvedNode(_ match: TargetResolver.Match, source: String) async -> SingleExecResult? {
+                let node = match.node
+                if StatusPillController.shared.overlapsActiveConfirmation(node.center) {
+                    return SingleExecResult("Blocked press overlapping active confirmation card", failed: true)
+                }
+                let liveHit = await withOverlayDodge(for: node.center) {
+                    await Self.hitTestElementDetailedOffMain(at: node.center)
+                }
+                let frontNow = NSWorkspace.shared.frontmostApplication
+                let nodeRect = CGRect(x: node.x, y: node.y, width: node.w, height: node.h)
+                let safetyTarget = ResolvedSafetyTarget(
+                    title: node.title.isEmpty ? (liveHit?.title ?? "") : node.title,
+                    secondaryTitle: liveHit?.title ?? "",
+                    app: liveHit?.appName ?? "",
+                    bundle: liveHit?.bundleID ?? "",
+                    pid: liveHit?.pid ?? 0,
+                    rect: nodeRect
+                )
+                let outbound = await outboundSafetyContext(for: a, frontPID: frontNow?.processIdentifier ?? 0)
+                if let risk = Self.evaluateResolvedTargetSafety(
+                    for: a,
+                    frontmostApp: frontNow?.localizedName ?? "",
+                    frontmostBundleID: frontNow?.bundleIdentifier ?? "",
+                    target: safetyTarget,
+                    excludedAppNames: excludedApps,
+                    webTainted: sessionWebTainted,
+                    allowedWebHosts: allowedWebHosts,
+                    privacyShieldEnabled: privacyOn,
+                    outbound: outbound
+                ) {
+                    if !allowConfirmation {
+                        return SingleExecResult("Deferred safety check for \(risk.summary)", deferredRisk: risk, deferredRect: nodeRect)
+                    }
+                    if risk.hardBlocked {
+                        return SingleExecResult("BLOCKED by security policy: \(risk.reason)", failed: true, deferredRisk: risk, deferredRect: nodeRect, hardBlocked: true)
+                    }
+                    InputInjector.shared.setAgentActing(false)
+                    let approved = await SafetyGate.shared.requestVerbalConfirmation(for: risk.withTargetRect(nodeRect))
+                    if !approved {
+                        return SingleExecResult("CANCELLED by user safety gate: \(risk.summary)", deferredRisk: risk, deferredRect: nodeRect, userCancelled: true)
+                    }
+                    if let taskID, !isTaskStillCurrent(taskID) {
+                        return SingleExecResult("Canceled.")
+                    }
+                    state.phase = .acting
+                }
+                ScreenVisionEngine.shared.invalidateBufferedFrame()
+                let bgOnly = state.backgroundModeEnabled
+                let nodeID = node.id
+                let pressed = await Task.detached(priority: .high) {
+                    AccessibilityEngine.shared.press(id: nodeID, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
+                }.value
+                guard pressed.ok else { return nil }
+                if let pt = pressed.point {
+                    state.moveAgentCursor(to: pt, clicked: true)
+                }
+                var detail = "pressed \(TargetResolver.describe(role: node.role, title: node.title, redactSecrets: privacyOn)) (\(source))"
+                if match.ties > 0 {
+                    detail += ". \(match.ties + 1) elements share that label and the first was used: add `near` or use an id if that was wrong"
+                }
+                return SingleExecResult(detail, clickedPoint: pressed.point)
+            }
+
+            if a.op == "press" {
+                if !axIDsRenumberedMidBatch,
+                   let cachedMatch = TargetResolver.bestMatch(
+                       label: target,
+                       role: a.role,
+                       near: a.near,
+                       in: AccessibilityEngine.shared.cachedNodes()
+                   ),
+                   let done = await pressResolvedNode(cachedMatch, source: "accessibility") {
+                    return done
+                }
+            }
 
             func resolveAndClickOCR(at pt: CGPoint, matchedText: String, rect: CGRect?, labelDesc: String) async -> SingleExecResult {
                 if StatusPillController.shared.overlapsActiveConfirmation(pt) {
@@ -6093,6 +6326,17 @@ public final class JarvisOrchestrator {
                         labelDesc: "Jev visual grounded '\(target)' (\(box.latencyMs)ms)"
                     )
                 }
+            }
+            if a.op == "press" {
+                // Not in the list the model saw and not readable as text: look at the live accessibility tree.
+                // This renumbers element ids, so id-based steps later in this batch are refused.
+                let fresh = await Self.captureAXOffMain(maxElements: 100, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
+                axIDsRenumberedMidBatch = true
+                if let freshMatch = TargetResolver.bestMatch(label: target, role: a.role, near: a.near, in: fresh.elements),
+                   let done = await pressResolvedNode(freshMatch, source: "accessibility, fresh look") {
+                    return done
+                }
+                return SingleExecResult("no element or on-screen text matches \"\(target.prefix(60))\"", failed: true)
             }
             return SingleExecResult("OCR did not find '\(target)'", failed: true)
 
@@ -6390,11 +6634,15 @@ public final class JarvisOrchestrator {
             return context
         }
         let couldSend = SafetyGate.isSendKeyAction(action)
-            || ["click", "double_click", "ax_press", "ocr_click"].contains(action.op)
+            || ["click", "double_click", "ax_press", "ocr_click", "press"].contains(action.op)
         guard couldSend else { return context }
         context.recentTypedText = typed.text
         context.windowTitle = await Self.focusedWindowHintOffMain(for: frontPID)?.title ?? ""
         return context
+    }
+
+    nonisolated static func renumberedIDDetail(_ id: Int) -> String {
+        "element #\(id) can no longer be trusted: an earlier step in this batch took a fresh look, which renumbers ids. Use `press` with a label, or re-check the screen."
     }
 
     /// Why a pointer step could not run without x/y: an `id` that is no longer listed, or no target at all.
@@ -6905,7 +7153,7 @@ public final class JarvisOrchestrator {
         switch action.op {
         case "open_app", "open_url":
             return "Opening"
-        case "click", "double_click", "right_click", "ax_press", "ocr_click", "ax_menu":
+        case "click", "double_click", "right_click", "ax_press", "ocr_click", "press", "ax_menu":
             return "Clicking"
         case "type_text", "ax_set_value", "replace_selection", "key", "hotkey":
             return "Typing"
@@ -6915,7 +7163,7 @@ public final class JarvisOrchestrator {
             return "Searching"
         case "fetch_url", "cdp_eval", "zoom":
             return "Reading"
-        case "wait_ms":
+        case "wait_ms", "wait_for":
             return "Waiting"
         default:
             return "Working"
@@ -7110,6 +7358,8 @@ public final class JarvisOrchestrator {
                 return "ax_press:\(a.id ?? -1)"
             case "ocr_click":
                 return "ocr_click:\((a.target ?? "").lowercased())"
+            case "press":
+                return "press:\((a.label ?? a.target ?? "").lowercased())"
             default:
                 return "\(a.op):\((a.target ?? a.url ?? a.text ?? "").prefix(24).lowercased())"
             }

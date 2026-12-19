@@ -311,6 +311,16 @@ public struct ActionStep: Codable, Sendable {
     public let ax_id: Int?
     public let target_text: String?
     public let end_target_text: String?
+    /// `press`: optional element role (button, link, field, checkbox, tab, menu) to narrow a label match.
+    public let role: String?
+    /// `press`: optional visible text of something next to the target, to pick between same-named elements.
+    public let near: String?
+    /// Any step: visible text that must appear after it. Checked locally; the batch stops if it does not.
+    public let expect: String?
+    /// `wait_for` and `expect`: how long to wait, in milliseconds.
+    public let timeout_ms: Int?
+    /// File path for file actions.
+    public let path: String?
 
     public init(
         op: String,
@@ -341,7 +351,12 @@ public struct ActionStep: Codable, Sendable {
         persist: Bool? = nil,
         ax_id: Int? = nil,
         target_text: String? = nil,
-        end_target_text: String? = nil
+        end_target_text: String? = nil,
+        role: String? = nil,
+        near: String? = nil,
+        expect: String? = nil,
+        timeout_ms: Int? = nil,
+        path: String? = nil
     ) {
         self.op = op
         self.id = id
@@ -372,6 +387,11 @@ public struct ActionStep: Codable, Sendable {
         self.ax_id = ax_id
         self.target_text = target_text
         self.end_target_text = end_target_text
+        self.role = role
+        self.near = near
+        self.expect = expect
+        self.timeout_ms = timeout_ms
+        self.path = path
     }
 }
 
@@ -407,7 +427,12 @@ public extension ActionStep {
             persist: persist,
             ax_id: ax_id,
             target_text: target_text,
-            end_target_text: end_target_text
+            end_target_text: end_target_text,
+            role: role,
+            near: near,
+            expect: expect,
+            timeout_ms: timeout_ms,
+            path: path
         )
     }
 }
@@ -1564,8 +1589,10 @@ public enum JarvisPrompts {
                     "properties": [
                         "op": [
                             "type": "string",
+                            "description": "`press {label, role?, near?}` finds the element by its visible name when the step runs (accessibility, then on-screen text), so it still works after the screen changed earlier in the batch; prefer it over pixel clicks for named controls. `click`/`double_click`/`right_click`/`hover` take x,y or an element `id`. `wait_for {text, timeout_ms?}` waits until that text is visible (use it instead of `wait_ms` plus a re-look). A batch runs in order and stops at the first failed step.",
                             "enum": [
                                 "web_search", "fetch_url",
+                                "press", "wait_for",
                                 "ax_press", "ax_set_value", "ax_menu", "ocr_click",
                                 "click", "hover", "double_click", "right_click", "drag", "scroll", "zoom",
                                 "type_text", "replace_selection", "hotkey", "key",
@@ -1574,7 +1601,11 @@ public enum JarvisPrompts {
                                 "guide_steps", "watch_screen"
                             ]
                         ],
-                        "id": ["type": "integer"],
+                        "id": ["type": "integer", "description": "Element id from the accessibility list of THIS turn (ids change every turn)."],
+                        "role": ["type": "string", "description": "`press`: optional role to narrow the match (button, link, field, checkbox, tab, menu)."],
+                        "near": ["type": "string", "description": "`press`: optional visible text next to the target, to choose between elements with the same label."],
+                        "expect": ["type": "string", "description": "Optional, any step: short visible text that must appear after it (checked locally within timeout_ms, default 2500). If it does not appear the batch stops, so later steps never run against the wrong screen."],
+                        "timeout_ms": ["type": "integer", "description": "`wait_for` (default 3000, max 15000) and `expect`."],
                         "x": ["type": "number"],
                         "y": ["type": "number"],
                         "end_x": ["type": "number"],
@@ -1592,7 +1623,7 @@ public enum JarvisPrompts {
                         "script": ["type": "string"],
                         "command": ["type": "string"],
                         "ms": ["type": "integer"],
-                        "label": ["type": "string", "description": "Human label of button/action for safety checks."],
+                        "label": ["type": "string", "description": "`press`: the visible name of the control. Other clicks: human label of the button for safety checks."],
                         "condition": ["type": "string", "description": "Local watcher condition (e.g. 'finished' or visible keyword to appear) for `watch_screen`."],
                         "then_command": ["type": "string", "description": "Optional follow-up command to run once `watch_screen` triggers."],
                         "steps": [

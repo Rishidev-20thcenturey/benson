@@ -1321,6 +1321,11 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return rects
     }
 
+    /// Every element of the most recent snapshot, in id order (what the model was shown this turn).
+    public func cachedNodes() -> [AXNodeSnapshot] {
+        lock.withLock { snapshotCache.values.sorted { $0.id < $1.id } }
+    }
+
     /// Return the cached OS-level AX snapshot for `id` so SafetyGate checks real element titles, not LLM claims.
     public func cachedNode(id: Int) -> AXNodeSnapshot? {
         lock.withLock { snapshotCache[id] }

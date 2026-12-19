@@ -275,7 +275,7 @@ public final class SafetyGate {
 
         // 0. Hard-block UI interactions targeting Jarvis/Benson itself, macOS security prompts, or Privacy Shield apps
         let uiOps: Set<String> = [
-            "click", "ocr_click", "hover", "double_click", "right_click", "drag", "scroll",
+            "click", "ocr_click", "press", "hover", "double_click", "right_click", "drag", "scroll",
             "ax_press", "ax_set_value", "ax_menu",
             "type_text", "replace_selection", "hotkey", "key"
         ]
@@ -679,7 +679,7 @@ public final class SafetyGate {
                 )
             }
 
-        case "ax_press", "ocr_click", "click", "double_click":
+        case "ax_press", "ocr_click", "press", "click", "double_click":
             // Inspect BOTH the real OS-resolved AX element title AND the LLM-provided label/target
             let candidates = [targetElementTitle, action.label, action.target]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
