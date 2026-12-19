@@ -67,6 +67,7 @@ public sealed class AppSettings
     public bool RequireWakeWordDuringMedia { get; set; } = false;
     public bool PauseListeningWhenLocked { get; set; } = true;
     public string StatusPillPlacement { get; set; } = "topCenter";
+    public bool AlwaysShowCommandBar { get; set; } = true;
 
     public List<DailyUsageBucket> MonthlyUsageBuckets { get; set; } = [];
 }

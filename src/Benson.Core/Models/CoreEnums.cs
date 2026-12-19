@@ -407,6 +407,7 @@ public static class CoreEnumExtensions
             || m.Contains("holo1", StringComparison.Ordinal)
             || m.Contains("holo2", StringComparison.Ordinal)
             || m.Contains("holo3", StringComparison.Ordinal)
+            || m.Contains("holo4", StringComparison.Ordinal)
             || m.Contains("hcompany/holo", StringComparison.Ordinal)
             || m.Contains("gui-owl", StringComparison.Ordinal)
             || m.Contains("mai-ui", StringComparison.Ordinal)
@@ -419,7 +420,8 @@ public static class CoreEnumExtensions
         var m = (modelId ?? string.Empty).ToLowerInvariant();
         return m.Contains("qwen3", StringComparison.Ordinal)
             || m.Contains("qwen-3", StringComparison.Ordinal)
-            || m.Contains("holo3", StringComparison.Ordinal);
+            || m.Contains("holo3", StringComparison.Ordinal)
+            || m.Contains("holo4", StringComparison.Ordinal);
     }
 
     public static string KeyName(this SecretAccount account) => account switch

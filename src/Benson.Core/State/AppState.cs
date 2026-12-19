@@ -137,6 +137,43 @@ public sealed class CursorOverlayState : INotifyPropertyChanged
     }
 }
 
+/// <summary>
+/// Isolated ~15-20 Hz live voice level state for the unified top bar's mic/waveform indicator.
+/// Kept off <see cref="AppState"/>'s main <see cref="INotifyPropertyChanged"/> stream so audio
+/// ticks never cause Settings or unrelated HUD layers to re-evaluate.
+/// </summary>
+public sealed class VoiceMeterState : INotifyPropertyChanged
+{
+    public const float NoiseFloor = 0.025f;
+    public const float MinDelta = 0.002f;
+
+    private readonly object _lock = new();
+    private float _level;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public float Level
+    {
+        get { lock (_lock) return _level; }
+    }
+
+    public void Update(float rawLevel)
+    {
+        float clamped = float.IsFinite(rawLevel) ? Math.Clamp(rawLevel, 0f, 1f) : 0f;
+        float clean = clamped < NoiseFloor ? 0f : clamped;
+        bool changed;
+        lock (_lock)
+        {
+            changed = MathF.Abs(_level - clean) > MinDelta || (clean == 0f && _level != 0f);
+            if (changed) _level = clean;
+        }
+        if (changed)
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Level)));
+    }
+
+    public void Reset() => Update(0f);
+}
+
 public sealed class AppState : INotifyPropertyChanged
 {
     public const double DefaultDrawingFadeSeconds = 8.0;
@@ -169,6 +206,7 @@ public sealed class AppState : INotifyPropertyChanged
 
     public PopoverMetricsState PopoverMetrics { get; } = new();
     public CursorOverlayState CursorOverlay { get; } = new();
+    public VoiceMeterState VoiceMeter { get; } = new();
     public Func<RectD, double?>? RegionLuminanceSampler { get; set; }
     public Func<int>? GetFrontmostPid { get; set; }
     private int _drawingsOwnerPid;
@@ -690,6 +728,7 @@ public sealed class AppState : INotifyPropertyChanged
             if (_settings.StatusPillPlacement != v) { _settings.StatusPillPlacement = v; Persist(); OnPropertyChanged(); }
         }
     }
+    public bool AlwaysShowCommandBar { get => _settings.AlwaysShowCommandBar; set { if (_settings.AlwaysShowCommandBar != value) { _settings.AlwaysShowCommandBar = value; Persist(); OnPropertyChanged(); } } }
     public bool ScreenshotEveryTurn { get => _settings.ScreenshotEveryTurn; set { if (_settings.ScreenshotEveryTurn != value) { _settings.ScreenshotEveryTurn = value; Persist(); OnPropertyChanged(); } } }
     public bool SnapNearMissClicks { get => _settings.SnapNearMissClicks; set { if (_settings.SnapNearMissClicks != value) { _settings.SnapNearMissClicks = value; Persist(); OnPropertyChanged(); } } }
     public bool NumberedMarksForCustomModels { get => _settings.NumberedMarksForCustomModels; set { if (_settings.NumberedMarksForCustomModels != value) { _settings.NumberedMarksForCustomModels = value; Persist(); OnPropertyChanged(); } } }

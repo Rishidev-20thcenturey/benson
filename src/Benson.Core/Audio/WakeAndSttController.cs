@@ -55,6 +55,8 @@ public sealed class WakeAndSttController : IDisposable
     private long _lastSpeechOnsetCursor;
     private long _muteEndCursor;
     private double _lastMeterUpdateAt = double.NegativeInfinity;
+    private double _lastVoiceMeterUpdateAt = double.NegativeInfinity;
+    private float _lastEmittedVoiceLevel;
     private double _lastResumeNotifyAt = double.NegativeInfinity;
 
     // Controller state (guarded by _stateLock)
@@ -210,6 +212,20 @@ public sealed class WakeAndSttController : IDisposable
         _earlybird.SetDormantWakeBias(phrase);
     }
 
+    private bool WantsLiveVoiceMeter() =>
+        _appState.Phase == JarvisPhase.Listening ||
+        (_appState.IsSessionAwake && _appState.IsWakeListeningEnabled && !_appState.IsListeningPausedForLock);
+
+    private void ResetVoiceMeter()
+    {
+        lock (_audioLock)
+        {
+            _lastVoiceMeterUpdateAt = double.NegativeInfinity;
+            _lastEmittedVoiceLevel = 0f;
+        }
+        _appState.VoiceMeter.Reset();
+    }
+
     private void OnAppStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(AppState.IsSessionAwake) or nameof(AppState.WakeWord))
@@ -219,6 +235,17 @@ public sealed class WakeAndSttController : IDisposable
         else if (e.PropertyName is nameof(AppState.ReplyText) or nameof(AppState.IsReplyStreaming))
         {
             SyncShortAnswerWindowFromAppState();
+        }
+
+        if (e.PropertyName is nameof(AppState.Phase)
+            or nameof(AppState.IsSessionAwake)
+            or nameof(AppState.IsWakeListeningEnabled)
+            or nameof(AppState.IsListeningPausedForLock))
+        {
+            if (!WantsLiveVoiceMeter())
+            {
+                ResetVoiceMeter();
+            }
         }
     }
 
@@ -405,6 +432,8 @@ public sealed class WakeAndSttController : IDisposable
             _hpf.Reset();
             _vad.ResetAll();
             _lastMeterUpdateAt = double.NegativeInfinity;
+            _lastVoiceMeterUpdateAt = double.NegativeInfinity;
+            _lastEmittedVoiceLevel = 0f;
             _lastResumeNotifyAt = double.NegativeInfinity;
             _lastEarlybirdFedCursor = _ring.WriteCursor;
             long committed = _ring.MarkCommandCommitted();
@@ -506,6 +535,8 @@ public sealed class WakeAndSttController : IDisposable
             _earlybirdGateOpen = false;
             _earlybirdTrailingLeft = 0;
             _emittedIdleResetForSilence = false;
+            _lastVoiceMeterUpdateAt = double.NegativeInfinity;
+            _lastEmittedVoiceLevel = 0f;
             _lastResumeNotifyAt = double.NegativeInfinity;
         }
 
@@ -524,6 +555,7 @@ public sealed class WakeAndSttController : IDisposable
         try { _capture.Stop(); } catch { }
 
         _appState.PopoverMetrics.UpdateMicLevelIfVisible(0f);
+        _appState.VoiceMeter.Reset();
         if (_appState.Phase == JarvisPhase.Listening)
         {
             shouldSetSleeping = true;
@@ -680,12 +712,15 @@ public sealed class WakeAndSttController : IDisposable
             else
             {
                 _lastSpeechOnsetCursor = Math.Max(_muteEndCursor, _ring.LastCommittedCursor);
+                _lastVoiceMeterUpdateAt = double.NegativeInfinity;
+                _lastEmittedVoiceLevel = 0f;
             }
         }
 
         if (muted)
         {
             _appState.PopoverMetrics.UpdateMicLevelIfVisible(0f);
+            _appState.VoiceMeter.Reset();
             return;
         }
 
@@ -955,6 +990,7 @@ public sealed class WakeAndSttController : IDisposable
                         {
                             _appState.Phase = JarvisPhase.Sleeping;
                         }
+                        ResetVoiceMeter();
                         ShortAnswerWindow.Close();
                         _appState.AppendLog($"Open session auto-slept after {idleSeconds}s idle");
                         SessionSlept?.Invoke();
@@ -996,6 +1032,7 @@ public sealed class WakeAndSttController : IDisposable
                 _appState.LiveStatusText = string.Empty;
             }
         }
+        ResetVoiceMeter();
 
         if (running) BeginRecognitionSession();
         SessionSlept?.Invoke();
@@ -1083,6 +1120,7 @@ public sealed class WakeAndSttController : IDisposable
         }
 
         float? emitLevel = null;
+        float? emitVoiceLevel = null;
         int? emitSilenceMs = null;
         bool emitResumed = false;
         short[]? emitEarlybirdChunk = null;
@@ -1090,6 +1128,7 @@ public sealed class WakeAndSttController : IDisposable
 
         double now = NowSeconds();
         bool useSilero = _appState.UseSileroVad;
+        bool wantsVoiceMeter = WantsLiveVoiceMeter();
 
         lock (_audioLock)
         {
@@ -1134,6 +1173,26 @@ public sealed class WakeAndSttController : IDisposable
             {
                 _lastMeterUpdateAt = now;
                 emitLevel = Math.Min(1.0f, rms * 10.0f);
+            }
+
+            if (wantsVoiceMeter)
+            {
+                if ((now - _lastVoiceMeterUpdateAt) >= 0.055)
+                {
+                    _lastVoiceMeterUpdateAt = now;
+                    float raw = Math.Min(1.0f, rms * 10.0f);
+                    float clean = raw < VoiceMeterState.NoiseFloor ? 0f : raw;
+                    if (clean > 0f || _lastEmittedVoiceLevel > 0f)
+                    {
+                        _lastEmittedVoiceLevel = clean;
+                        emitVoiceLevel = clean;
+                    }
+                }
+            }
+            else if (_lastEmittedVoiceLevel > 0f)
+            {
+                _lastEmittedVoiceLevel = 0f;
+                emitVoiceLevel = 0f;
             }
 
             bool wasSpeechActive = _vad.IsSpeechActive;
@@ -1238,6 +1297,10 @@ public sealed class WakeAndSttController : IDisposable
         if (emitLevel is { } lvl)
         {
             _appState.PopoverMetrics.UpdateMicLevelIfVisible(lvl);
+        }
+        if (emitVoiceLevel is { } vLvl)
+        {
+            _appState.VoiceMeter.Update(vLvl);
         }
         if (emitResumed)
         {

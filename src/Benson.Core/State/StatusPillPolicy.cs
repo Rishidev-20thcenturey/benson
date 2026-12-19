@@ -17,6 +17,20 @@ public enum StatusPillPlacement
 }
 
 /// <summary>
+/// Active visual mode of Benson's unified morphing top bar.
+/// </summary>
+public enum UnifiedBarDisplayMode
+{
+    Hidden,
+    Ready,
+    ReadyOpenMic,
+    Typing,
+    TypingSteering,
+    UndoChip,
+    Working
+}
+
+/// <summary>
 /// Pure status pill display, priority, target-sanitization, and multi-monitor placement policy:
 /// - Strict fixed vocabulary so spoken transcripts or arbitrary screen text never flash in the pill
 /// - Error and user-takeover Pause states ALWAYS take priority over the Undo chip and open-mic indicator
@@ -378,6 +392,80 @@ public static class StatusPillPolicy
         && isListeningEnabled
         && !isPausedForLock
         && !hasOtherPillContent;
+
+    /// <summary>
+    /// Resolves the single authoritative visual mode for the unified morphing top bar:
+    /// 1. Pending confirmation (SafetyGate) always wins so approval UI is never occluded
+    /// 2. Inline typing / mid-task steering when the user opened the text bar
+    /// 3. Compact Undo chip (only when sleeping and no error/pause/confirm/recording/guide)
+    /// 4. Working bar (active phases, error, pause, recording, or guide)
+    /// 5. Ready bar with active open-mic indicator (always visible while awake for follow-ups)
+    /// 6. Resting Ready bar when <paramref name="alwaysShowCommandBar"/> is true, else Hidden
+    /// </summary>
+    public static UnifiedBarDisplayMode ResolveUnifiedBarMode(
+        JarvisPhase phase,
+        bool isTypingMode,
+        bool hasRunningTask,
+        bool alwaysShowCommandBar,
+        bool isSessionAwake,
+        bool isListeningEnabled,
+        bool isPausedForLock,
+        bool hasPendingConfirmation,
+        bool isScreenRecording,
+        int? recordingCountdown,
+        bool canUndoLastTask,
+        string? errorPillLabel,
+        bool pausedByUserTakeover,
+        bool isGuideActive)
+    {
+        if (hasPendingConfirmation)
+            return UnifiedBarDisplayMode.Working;
+
+        if (isTypingMode)
+            return hasRunningTask
+                ? UnifiedBarDisplayMode.TypingSteering
+                : UnifiedBarDisplayMode.Typing;
+
+        if (ShowsUndoChipOnly(
+                phase,
+                canUndoLastTask,
+                hasPendingConfirmation: false,
+                isScreenRecording,
+                recordingCountdown,
+                isGuideActive,
+                errorPillLabel,
+                pausedByUserTakeover))
+        {
+            return UnifiedBarDisplayMode.UndoChip;
+        }
+
+        if (HasBlockingPillContent(
+                phase,
+                hasPendingConfirmation: false,
+                isScreenRecording,
+                recordingCountdown,
+                canUndoLastTask,
+                errorPillLabel,
+                pausedByUserTakeover,
+                isGuideActive))
+        {
+            return UnifiedBarDisplayMode.Working;
+        }
+
+        if (ShowsOpenMicIndicator(
+                phase,
+                isSessionAwake,
+                isListeningEnabled,
+                isPausedForLock,
+                hasOtherPillContent: false))
+        {
+            return UnifiedBarDisplayMode.ReadyOpenMic;
+        }
+
+        return alwaysShowCommandBar
+            ? UnifiedBarDisplayMode.Ready
+            : UnifiedBarDisplayMode.Hidden;
+    }
 
     /// <summary>
     /// Left edge of the pill window for a placement slot on the given monitor bounds.
