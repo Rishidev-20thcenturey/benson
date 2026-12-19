@@ -141,6 +141,12 @@ final class AgentCoreTargetingTests: XCTestCase {
         XCTAssertLessThan(long.count, 60)
     }
 
+    func testTypingResultSaysWhereTheTextWent() {
+        XCTAssertEqual(JarvisOrchestrator.typedDetail(charCount: 12, focusName: "TextField \"Message\""), "typed 12 chars into TextField \"Message\"")
+        XCTAssertEqual(JarvisOrchestrator.typedDetail(charCount: 12, focusName: nil), "typed 12 chars")
+        XCTAssertEqual(JarvisOrchestrator.typedDetail(charCount: 3, focusName: ""), "typed 3 chars")
+    }
+
     // MARK: - Waiting
 
     func testWaitTimeoutsAreClamped() {

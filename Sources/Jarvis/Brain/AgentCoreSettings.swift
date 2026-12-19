@@ -29,6 +29,13 @@ public extension AppState {
         set { setAgentCoreBool(newValue, key: "jarvis.confirmSends") }
     }
 
+    /// Move a click that lands within 10 points of a button, link or field onto that control (checked against
+    /// the live element first). Default ON.
+    var snapNearMissClicks: Bool {
+        get { agentCoreBool("jarvis.snapNearMissClicks", default: true) }
+        set { setAgentCoreBool(newValue, key: "jarvis.snapNearMissClicks") }
+    }
+
     /// Show a 3-second countdown before opening a link to a site the user did not ask for while web or
     /// message content is on screen. Default ON.
     var guardUnrequestedLinks: Bool {
@@ -67,6 +74,11 @@ public struct AgentCoreSettingsRows: View {
             "Countdown Before Sending Messages",
             "Shows the message and where it is going, then sends after 3 seconds unless you cancel",
             isOn: $appState.confirmSends
+        )
+        row(
+            "Snap Near-Miss Clicks",
+            "Moves a click that lands within 10 points of a button or field onto it",
+            isOn: $appState.snapNearMissClicks
         )
         row(
             "Countdown Before Unrequested Links",

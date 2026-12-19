@@ -1673,6 +1673,32 @@ public final class AccessibilityEngine: @unchecked Sendable {
         return Self.asAXElement(attrs[2]) != nil
     }
 
+    /// Role and name of the element that holds keyboard focus (for example `TextField "Message"`), so a result
+    /// can say where typed text went. Never reads the element's value, and returns nil for protected apps.
+    public func focusedElementDescription(
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> String? {
+        guard isTrusted(prompt: false) else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let appEl = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.10)
+        var focusedObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedObj) == .success,
+              let focusedEl = Self.asAXElement(focusedObj) else {
+            return nil
+        }
+        if blockedAppReason(for: focusedEl, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames) != nil {
+            return nil
+        }
+        AXUIElementSetMessagingTimeout(focusedEl, 0.10)
+        let attrs = multiAttrs(focusedEl, AXStaticAttrs.shared.hitTestAttrs, count: AXStaticAttrs.shared.hitTestCount)
+        let role = attrs[0] as? String ?? ""
+        let title = Self.firstNonEmptyStrings(attrs[1], attrs[2], attrs[3], attrs[4]) ?? ""
+        let described = TargetResolver.describe(role: role, title: title, redactSecrets: privacyShieldEnabled)
+        return described.isEmpty ? nil : described
+    }
+
     /// Attempt a pure background Accessibility `kAXPressAction` directly at a global point WITHOUT
     /// moving the user's physical mouse cursor (used in Background Mode).
     /// Strictly restricted to discrete non-positional controls (buttons/links/tabs/checkboxes) so positional

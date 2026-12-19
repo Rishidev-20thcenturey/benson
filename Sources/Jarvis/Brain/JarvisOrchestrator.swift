@@ -43,8 +43,15 @@ private struct ResolvedSafetyTarget: Sendable {
     let bundle: String
     let pid: pid_t
     let rect: CGRect?
+    /// Accessibility role of the element under the pointer, when a live hit-test resolved one.
+    var role: String = ""
 
     static let empty = ResolvedSafetyTarget(title: "", secondaryTitle: "", app: "", bundle: "", pid: 0, rect: nil)
+
+    /// Short name for result lines, for example `Button "Send"`. Empty when nothing was resolved.
+    func description(redactSecrets: Bool) -> String {
+        TargetResolver.describe(role: role, title: title, redactSecrets: redactSecrets)
+    }
 }
 
 private struct SingleExecResult: Sendable {
@@ -4896,7 +4903,7 @@ public final class JarvisOrchestrator {
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
                 }
-                let action = JarvisOrchestrator.resolveIDTargetedPointerAction(
+                let idResolved = JarvisOrchestrator.resolveIDTargetedPointerAction(
                     rawAction,
                     node: orchestrator.axIDsRenumberedMidBatch
                         ? nil
@@ -4904,6 +4911,11 @@ public final class JarvisOrchestrator {
                     frame: frame,
                     coordinateSpace: coordinateSpace
                 )
+                let snapped = await orchestrator.snapNearMissClick(idResolved, frame: frame, coordinateSpace: coordinateSpace)
+                let action = snapped.action
+                guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
+                    break
+                }
                 if !orchestrator.steeringQueue.isEmpty {
                     haltedForPostStream = true
                     break
@@ -5062,7 +5074,8 @@ public final class JarvisOrchestrator {
                             allowConfirmation: false,
                             shouldVerifyROI: false,
                             clearExistingEphemeralDrawings: shouldClearDrawings,
-                            coordinateSpace: self.coordinateSpace
+                            coordinateSpace: self.coordinateSpace,
+                            targetDescription: target.description(redactSecrets: privacyOn)
                         )
                         if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                         return .executed(res, preROIHash: preROIHash, preFrontPID: stepPreFrontPID)
@@ -5181,7 +5194,11 @@ public final class JarvisOrchestrator {
                         orchestrator.allowedWebHosts.formUnion(JarvisOrchestrator.extractHosts(from: exec.detail))
                     }
                 }
-                results.append(BatchExecutionPolicy.resultLine(op: action.op, detail: exec.detail, failed: exec.failed))
+                results.append(BatchExecutionPolicy.resultLine(
+                    op: action.op,
+                    detail: snapped.note.map { "\(exec.detail) (\($0))" } ?? exec.detail,
+                    failed: exec.failed
+                ))
 
                 // Stop the batch at the first failed step: later steps were planned against a state that never happened.
                 if exec.failed {
@@ -5263,7 +5280,8 @@ public final class JarvisOrchestrator {
                     app: hit.appName,
                     bundle: hit.bundleID,
                     pid: hit.pid,
-                    rect: rect
+                    rect: rect,
+                    role: hit.role
                 )
             }
             return ResolvedSafetyTarget(
@@ -5348,7 +5366,7 @@ public final class JarvisOrchestrator {
                 log.append("Paused remaining batch steps to apply live user steering")
                 break
             }
-            let action = Self.resolveIDTargetedPointerAction(
+            let idResolved = Self.resolveIDTargetedPointerAction(
                 rawAction,
                 node: axIDsRenumberedMidBatch
                     ? nil
@@ -5356,6 +5374,9 @@ public final class JarvisOrchestrator {
                 frame: frame,
                 coordinateSpace: coordinateSpace
             )
+            let snapped = await snapNearMissClick(idResolved, frame: frame, coordinateSpace: coordinateSpace)
+            let action = snapped.action
+            if !isTaskStillCurrent(taskID) { break }
 
             if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {
                 log.append("PAUSED: macOS Secure Input (password field) is active.")
@@ -5476,7 +5497,8 @@ public final class JarvisOrchestrator {
                         allowConfirmation: true,
                         shouldVerifyROI: false,
                         clearExistingEphemeralDrawings: shouldClearDrawings,
-                        coordinateSpace: coordinateSpace
+                        coordinateSpace: coordinateSpace,
+                        targetDescription: target.description(redactSecrets: privacyOn)
                     )
                     if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                     return .executed(res, preROIHash: preROIHash, preFrontPID: stepPreFrontPID)
@@ -5528,7 +5550,8 @@ public final class JarvisOrchestrator {
                             allowConfirmation: true,
                             shouldVerifyROI: false,
                             clearExistingEphemeralDrawings: shouldClearDrawings,
-                            coordinateSpace: coordinateSpace
+                            coordinateSpace: coordinateSpace,
+                            targetDescription: target.description(redactSecrets: privacyOn)
                         )
                         if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                         return (res, roi)
@@ -5666,7 +5689,11 @@ public final class JarvisOrchestrator {
                     allowedWebHosts.formUnion(Self.extractHosts(from: exec.detail))
                 }
             }
-            log.append(BatchExecutionPolicy.resultLine(op: action.op, detail: exec.detail, failed: exec.failed))
+            log.append(BatchExecutionPolicy.resultLine(
+                op: action.op,
+                detail: snapped.note.map { "\(exec.detail) (\($0))" } ?? exec.detail,
+                failed: exec.failed
+            ))
 
             // Stop the batch at the first failed step: later steps were planned against a state that never happened.
             if exec.failed {
@@ -5707,7 +5734,8 @@ public final class JarvisOrchestrator {
         allowConfirmation: Bool = true,
         shouldVerifyROI: Bool = false,
         clearExistingEphemeralDrawings: Bool = true,
-        coordinateSpace: ModelCoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels,
+        targetDescription: String? = nil
     ) async -> SingleExecResult {
         let result = await executeSingleCore(
             a,
@@ -5720,7 +5748,8 @@ public final class JarvisOrchestrator {
             allowConfirmation: allowConfirmation,
             shouldVerifyROI: shouldVerifyROI,
             clearExistingEphemeralDrawings: clearExistingEphemeralDrawings,
-            coordinateSpace: coordinateSpace
+            coordinateSpace: coordinateSpace,
+            targetDescription: targetDescription
         )
         let expected = (a.expect ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expected.isEmpty,
@@ -5820,7 +5849,8 @@ public final class JarvisOrchestrator {
         allowConfirmation: Bool = true,
         shouldVerifyROI: Bool = false,
         clearExistingEphemeralDrawings: Bool = true,
-        coordinateSpace: ModelCoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels,
+        targetDescription: String? = nil
     ) async -> SingleExecResult {
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
@@ -6402,7 +6432,9 @@ public final class JarvisOrchestrator {
                 ? await performClick()
                 : await withOverlayDodge(for: pt, performClick)
             state.moveAgentCursor(to: pt, clicked: true)
-            let base = bgDetail ?? "\(a.op) \(displayCoords)"
+            // Say what the click landed on, not only where: `click (512,300) on Button "Send"`.
+            let landedOn = (targetDescription ?? "").isEmpty ? "" : " on \(targetDescription ?? "")"
+            let base = (bgDetail ?? "\(a.op) \(displayCoords)") + landedOn
             return SingleExecResult(base, clickedPoint: pt)
 
         case "drag":
@@ -6490,7 +6522,14 @@ public final class JarvisOrchestrator {
                 InputInjector.shared.typeText(txt)
             }.value
             noteTypedText(txt)
-            return SingleExecResult("typed \(txt.count) chars")
+            // Say where the text went, so a wrong focus is visible without another look at the screen.
+            let focusName = await Task.detached(priority: .high) {
+                AccessibilityEngine.shared.focusedElementDescription(
+                    privacyShieldEnabled: privacyOn,
+                    excludedAppNames: excludedApps
+                )
+            }.value
+            return SingleExecResult(Self.typedDetail(charCount: txt.count, focusName: focusName))
 
         case "hotkey":
             guard let keys = a.keys, !keys.isEmpty else { return SingleExecResult("missing keys", failed: true) }
@@ -6639,6 +6678,55 @@ public final class JarvisOrchestrator {
         context.recentTypedText = typed.text
         context.windowTitle = await Self.focusedWindowHintOffMain(for: frontPID)?.title ?? ""
         return context
+    }
+
+    nonisolated static func typedDetail(charCount: Int, focusName: String?) -> String {
+        guard let focusName, !focusName.isEmpty else { return "typed \(charCount) chars" }
+        return "typed \(charCount) chars into \(focusName)"
+    }
+
+    /// A click that lands a few points outside an interactive element is moved onto it. The element comes
+    /// from the accessibility list, and two live hit-tests guard the move: the original point must not already
+    /// be on a control, and the element must still be where the list says it is.
+    private func snapNearMissClick(
+        _ action: ActionStep,
+        frame: CapturedFrame?,
+        coordinateSpace: ModelCoordinateSpace
+    ) async -> (action: ActionStep, note: String?) {
+        guard AppState.shared.snapNearMissClicks,
+              action.op == "click" || action.op == "double_click" || action.op == "right_click",
+              let x = action.x, let y = action.y, x.isFinite, y.isFinite else {
+            return (action, nil)
+        }
+        let original = frame?.toLogicalPoint(modelX: x, modelY: y, space: coordinateSpace) ?? CGPoint(x: x, y: y)
+        guard let candidate = TargetResolver.snapTarget(for: original, in: AccessibilityEngine.shared.cachedNodes()) else {
+            return (action, nil)
+        }
+        if let liveOriginal = await Self.hitTestElementDetailedOffMain(at: original),
+           TargetResolver.isInteractive(role: liveOriginal.role) {
+            return (action, nil)
+        }
+        guard let liveSnapped = await Self.hitTestElementDetailedOffMain(at: candidate.point),
+              AccessibilityEngine.cachedCenterStillMatches(
+                  snapshotRole: candidate.node.role,
+                  snapshotTitle: candidate.node.title,
+                  hitRole: liveSnapped.role,
+                  hitTitle: liveSnapped.title
+              ) else {
+            return (action, nil)
+        }
+        let modelPoint: CGPoint
+        if let frame {
+            guard frame.logicalBounds.contains(candidate.point),
+                  let img = frame.toImagePoint(logicalPoint: candidate.point), img.x.isFinite, img.y.isFinite else {
+                return (action, nil)
+            }
+            modelPoint = frame.toModelPoint(imagePoint: img, space: coordinateSpace)
+        } else {
+            modelPoint = candidate.point
+        }
+        let note = "moved \(Int(candidate.distance.rounded(.up))) pt onto the nearest control"
+        return (action.retargeted(op: action.op, x: Double(modelPoint.x), y: Double(modelPoint.y)), note)
     }
 
     nonisolated static func renumberedIDDetail(_ id: Int) -> String {
