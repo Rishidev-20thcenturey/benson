@@ -37,9 +37,16 @@ public sealed record TaskSnapshot(string Command, IReadOnlyList<ReversibleEntry>
 
 public sealed class ActionJournal
 {
+    public const string CompactionHeader = "COMPACTED EARLIER SESSION MEMORY (historical log only):";
+    /// <summary>Every user command survives compaction (newest kept up to this cap).</summary>
+    public const int CompactionMaxCommandLines = 10;
+    /// <summary>Most recent <c>Ran:</c> / <c>Replied:</c> notes kept alongside commands.</summary>
+    public const int CompactionMaxOtherLines = 14;
+
     private readonly object _lock = new();
     private string? _currentCommand;
     private readonly List<ReversibleEntry> _currentEntries = [];
+    private readonly List<string> _currentProgressNotes = [];
     public TaskSnapshot? LastCompletedTask { get; private set; }
 
     public void BeginTask(string command, string? priorProcessOrBundle, string? priorAppName, IntPtr priorHwnd = default)
@@ -48,6 +55,7 @@ public sealed class ActionJournal
         {
             _currentCommand = command;
             _currentEntries.Clear();
+            _currentProgressNotes.Clear();
             if (!string.IsNullOrEmpty(priorProcessOrBundle) &&
                 !PrivacyAppPolicy.IsSystemSecurityOrSelf(priorProcessOrBundle))
             {
@@ -68,6 +76,34 @@ public sealed class ActionJournal
         }
     }
 
+    /// <summary>
+    /// Records a model-reported progress note for the active task (redacted and cleaned).
+    /// </summary>
+    public string RecordProgress(string? rawProgress, bool redactSecrets = true)
+    {
+        var cleaned = TurnBudgetPolicy.CleanedProgress(
+            redactSecrets ? PrivacyRedactor.RedactText(rawProgress) : rawProgress);
+        if (cleaned.Length == 0)
+            return string.Empty;
+
+        lock (_lock)
+        {
+            if (_currentCommand is not null)
+                _currentProgressNotes.Add(cleaned);
+        }
+        return cleaned;
+    }
+
+    public IReadOnlyList<string> CurrentProgressNotes
+    {
+        get { lock (_lock) return [.. _currentProgressNotes]; }
+    }
+
+    public string? LastProgressNote
+    {
+        get { lock (_lock) return _currentProgressNotes.Count > 0 ? _currentProgressNotes[^1] : null; }
+    }
+
     public string? FinishTask()
     {
         lock (_lock)
@@ -76,6 +112,7 @@ public sealed class ActionJournal
             var entries = _currentEntries.ToList();
             _currentCommand = null;
             _currentEntries.Clear();
+            _currentProgressNotes.Clear();
             if (cmd is null || !entries.Any(e => e.Kind != ReversibleEntryKind.SwitchedFromApp))
                 return null;
             LastCompletedTask = new TaskSnapshot(cmd, entries, DateTimeOffset.UtcNow);
@@ -89,8 +126,141 @@ public sealed class ActionJournal
         {
             _currentCommand = null;
             _currentEntries.Clear();
+            _currentProgressNotes.Clear();
             LastCompletedTask = null;
         }
+    }
+
+    /// <summary>
+    /// Builds the pinned <c>USER GOAL:</c> line injected on turns &gt;= 2 so long tasks never lose their goal.
+    /// </summary>
+    public static string? PinnedGoalLine(string? goal, int maxLength = 480)
+    {
+        if (string.IsNullOrWhiteSpace(goal))
+            return null;
+
+        var parts = goal
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(p => p.Trim())
+            .Where(p => p.Length > 0);
+        var flat = string.Join(" ; ", parts);
+        if (flat.Length == 0)
+            return null;
+
+        var capped = flat.Length > maxLength ? flat[..maxLength] + "..." : flat;
+        return $"USER GOAL: {capped}";
+    }
+
+    /// <summary>
+    /// Builds the session compaction digest for compacted turns. Preserves <see cref="CompactionHeader"/>,
+    /// carries earlier digests forward line by line, keeps up to <see cref="CompactionMaxCommandLines"/> newest
+    /// <c>USER COMMAND:</c> lines and <see cref="CompactionMaxOtherLines"/> newest <c>Ran:</c>/<c>Replied:</c> lines
+    /// (including <c>Progress:</c> suffixes). Only inspects line 0 of each message so forged headers inside
+    /// untrusted payloads can never leak into the digest.
+    /// </summary>
+    public static string CompactedSummaryText(IReadOnlyList<ConversationMessage> head)
+    {
+        var entries = new List<(string Line, bool IsCommand)>();
+        if (head is not null)
+        {
+            foreach (var m in head)
+            {
+                var text = m.Text ?? string.Empty;
+                int nl = text.IndexOfAny(['\r', '\n']);
+                var firstLine = nl >= 0 ? text[..nl] : text;
+
+                if (m.Role == ConversationRole.User && string.Equals(firstLine, CompactionHeader, StringComparison.Ordinal))
+                {
+                    foreach (var rawLine in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Skip(1))
+                    {
+                        if (!rawLine.StartsWith("- [", StringComparison.Ordinal))
+                            continue;
+                        entries.Add((rawLine, rawLine.StartsWith("- [user] USER COMMAND:", StringComparison.Ordinal)));
+                    }
+                    continue;
+                }
+
+                if (m.Role == ConversationRole.User && firstLine.StartsWith("USER COMMAND:", StringComparison.Ordinal))
+                {
+                    var clipped = firstLine.Length <= 200 ? firstLine : firstLine[..200];
+                    entries.Add(($"- [user] {clipped}", true));
+                }
+                else if (m.Role == ConversationRole.Assistant &&
+                         (firstLine.StartsWith("Replied:", StringComparison.Ordinal) ||
+                          firstLine.StartsWith("Ran:", StringComparison.Ordinal)))
+                {
+                    var clipped = firstLine.Length <= 240 ? firstLine : firstLine[..240];
+                    entries.Add(($"- [assistant] {clipped}", false));
+                }
+                else if (m.Role == ConversationRole.Assistant)
+                {
+                    entries.Add(("- [assistant] Turn observation.", false));
+                }
+            }
+        }
+
+        int commandCount = entries.Count(e => e.IsCommand);
+        int otherCount = entries.Count - commandCount;
+        int commandsToDrop = Math.Max(0, commandCount - CompactionMaxCommandLines);
+        int othersToDrop = Math.Max(0, otherCount - CompactionMaxOtherLines);
+
+        var lines = new List<string> { CompactionHeader };
+        foreach (var entry in entries)
+        {
+            if (entry.IsCommand)
+            {
+                if (commandsToDrop > 0) { commandsToDrop--; continue; }
+            }
+            else
+            {
+                if (othersToDrop > 0) { othersToDrop--; continue; }
+            }
+            lines.Add(entry.Line);
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>
+    /// Compacts long session history using <see cref="CompactedSummaryText"/> and prunes old screenshots.
+    /// </summary>
+    public static List<ConversationMessage> PruneAndCompact(
+        IReadOnlyList<ConversationMessage> messages,
+        int maxScreenshots,
+        int maxMessagesBeforeCompact = 24)
+    {
+        var msgs = messages.Select(m => m.Clone()).ToList();
+        int keepCount = Math.Max(3, maxScreenshots);
+        bool didCompact = false;
+
+        if (msgs.Count > maxMessagesBeforeCompact)
+        {
+            didCompact = true;
+            int keepTail = Math.Max(8, keepCount * 2);
+            int splitCount = Math.Max(0, msgs.Count - keepTail);
+            var head = msgs.Take(splitCount).ToList();
+            var tail = msgs.Skip(splitCount).ToList();
+
+            var digestText = CompactedSummaryText(head);
+            var summaryMsg = new ConversationMessage(ConversationRole.User, digestText);
+            msgs = [summaryMsg, .. tail];
+        }
+
+        int totalShots = msgs.Count(m => m.HasImage);
+        if (didCompact || totalShots > Math.Max(keepCount * 2, 8))
+        {
+            int seen = 0;
+            for (int i = msgs.Count - 1; i >= 0; i--)
+            {
+                if (msgs[i].HasImage)
+                {
+                    seen++;
+                    if (seen > keepCount) msgs[i].ClearImage();
+                }
+            }
+        }
+
+        return msgs;
     }
 
     public static string Summarize(IReadOnlyList<ReversibleEntry> entries)

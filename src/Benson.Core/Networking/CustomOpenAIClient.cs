@@ -11,12 +11,12 @@ namespace Benson.Core.Networking;
 
 /// <summary>
 /// Universal OpenAI-compatible Chat Completions client (<c>/chat/completions</c>) with cached per-(host, model)
-/// capability negotiation, strict HTTPS-only bearer token transport, and SSE streaming with automatic fallback
-/// for OpenRouter, Gemini OpenAI-compat, Groq, Cerebras, Ollama, LM Studio, and local servers.
+/// capability negotiation, strict HTTPS-only bearer token transport, OpenRouter ranking headers
+/// (<c>X-Title: Benson</c>, <c>HTTP-Referer</c>), <see cref="LlmRetryContext"/> header recording,
+/// <see cref="LLMClientErrorKind.ServerStreamError"/> mapping, and SSE streaming with early <c>onIgnoreKnown</c> detection.
 /// </summary>
 public sealed class CustomOpenAIClient : IJarvisLLMClient
 {
-    private const string ClientTitleHeaderValue = "Benson Desktop";
     private const int MaxResponseBytes = 2 * 1024 * 1024;
 
     private sealed record EndpointCapabilities(
@@ -174,13 +174,22 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         LLMRequestPayload payload,
         Action<ActionStep> onActionReady,
         CancellationToken ct = default) =>
-        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta: null, ct);
+        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta: null, onIgnoreKnown: null, ct);
+
+    /// <inheritdoc />
+    public Task<LLMResponseResult> ExecutePlanStreamingAsync(
+        LLMRequestPayload payload,
+        Action<ActionStep> onActionReady,
+        Action<string>? onSayDelta,
+        CancellationToken ct = default) =>
+        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta, onIgnoreKnown: null, ct);
 
     /// <inheritdoc />
     public async Task<LLMResponseResult> ExecutePlanStreamingAsync(
         LLMRequestPayload payload,
         Action<ActionStep> onActionReady,
         Action<string>? onSayDelta,
+        Action<bool>? onIgnoreKnown,
         CancellationToken ct = default)
     {
         var endpointUri = ResolvedEndpointUrl(payload.CustomBaseUrl)
@@ -193,13 +202,15 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
             return await ExecutePlanAsync(payload, ct).ConfigureAwait(false);
 
         long start = Stopwatch.GetTimestamp();
+        Action<bool>? effectiveIgnore = CombineIgnoreCallbacks(onIgnoreKnown, payload.OnIgnoreKnown);
 
         async Task<HttpResponseMessage> SendStreamAsync(EndpointCapabilities c)
         {
-            string bodyJson = BuildRequestJson(
-                payload, c.ForceToolChoice, c.IncludeReasoningEffort, isLocal, stream: true, includeThinkingToggle: c.IncludeThinkingToggle);
-            using var request = CreateRequest(endpointUri, payload.ApiKey, bodyJson, acceptSse: true);
-            return await _streamClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var request = BuildHttpRequest(
+                payload, endpointUri, c.ForceToolChoice, c.IncludeReasoningEffort, c.IncludeThinkingToggle, isLocal, acceptSse: true);
+            var response = await _streamClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            LlmRetryContext.Record(response);
+            return response;
         }
 
         var activeCaps = caps;
@@ -243,6 +254,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
             var sseDecoder = new SseLineDecoder();
             var scanner = new StreamingActionScanner();
             var sayScanner = onSayDelta is not null ? new StreamingSayScanner() : null;
+            var ignoreScanner = effectiveIgnore is not null ? new StreamingIgnoreFlagScanner() : null;
             var argBuffer = new StringBuilder(512);
             var textBuffer = new StringBuilder(256);
             LLMTokenUsage? usage = null;
@@ -265,11 +277,8 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
                     if (root.ValueKind != JsonValueKind.Object)
                         return;
 
-                    if (root.TryGetProperty("error", out var errObj) && errObj.ValueKind == JsonValueKind.Object)
-                    {
-                        string msg = TryGetString(errObj, "message") ?? "Custom provider stream error";
-                        throw LLMClientException.InvalidResponse(LlmNetworking.ScrubErrorBody(msg, payload.ApiKey));
-                    }
+                    if (ParseStreamError(root, payload.ApiKey) is { } streamErr)
+                        throw streamErr;
 
                     if (ParseUsage(root, payload.ModelId, isLocal) is { } parsedUsage)
                         usage = parsedUsage;
@@ -297,6 +306,8 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
                                     if (argChunk.Length > MaxResponseBytes - argBuffer.Length)
                                         throw LLMClientException.InvalidResponse("Custom provider streaming response exceeded 2 MB limit.");
                                     argBuffer.Append(argChunk);
+                                    if (ignoreScanner is not null && ignoreScanner.Feed(argChunk) is { } ignoreFlag)
+                                        effectiveIgnore!(ignoreFlag);
                                     scanner.Feed(argChunk, onActionReady);
                                     if (sayScanner is not null)
                                     {
@@ -367,6 +378,64 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         {
             resp.Dispose();
         }
+    }
+
+    public static LLMClientException? ParseStreamError(JsonElement root, string secretKey)
+    {
+        if (!root.TryGetProperty("error", out var errObj) || errObj.ValueKind != JsonValueKind.Object)
+            return null;
+
+        string rawMsg = TryGetString(errObj, "message") ?? "Custom provider stream error";
+        string cleanedMsg = LlmNetworking.ScrubErrorBody(rawMsg, secretKey);
+        string rawType = (TryGetString(errObj, "type") ?? string.Empty).Trim().ToLowerInvariant();
+        string rawCodeStr = (TryGetString(errObj, "code") ?? string.Empty).Trim().ToLowerInvariant();
+        int? rawCodeInt = TryGetInt(errObj, "code");
+        string lowMsg = cleanedMsg.ToLowerInvariant();
+
+        string errType;
+        if (rawCodeInt == 401 || rawType == "authentication_error" || rawCodeStr == "invalid_api_key")
+            errType = "authentication_error";
+        else if (rawCodeInt == 402 || rawType == "billing_error" || rawCodeStr == "insufficient_quota" ||
+                 LlmRetryPolicy.BodySaysDoNotRetry(cleanedMsg))
+            errType = "billing_error";
+        else if (rawCodeInt == 403 || rawType == "permission_error")
+            errType = "permission_error";
+        else if (rawCodeInt == 429 || rawType == "rate_limit_error" || rawCodeStr.Contains("rate_limit", StringComparison.Ordinal))
+            errType = "rate_limit_error";
+        else if (rawCodeInt is 503 or 529 || rawType == "overloaded_error" || lowMsg.Contains("overloaded", StringComparison.Ordinal))
+            errType = "overloaded_error";
+        else if (rawCodeInt is 408 or 504 || rawType == "timeout_error" || rawCodeStr.Contains("timeout", StringComparison.Ordinal))
+            errType = "timeout_error";
+        else if (rawCodeInt is 400 or 422 || rawType == "invalid_request_error")
+            errType = "invalid_request_error";
+        else if (rawCodeInt is >= 500)
+            errType = "api_error";
+        else if (rawType.Length > 0)
+            errType = rawType;
+        else if (rawCodeStr.Length > 0)
+            errType = rawCodeStr;
+        else
+            errType = "api_error";
+
+        return LLMClientException.ServerStreamError(errType, cleanedMsg);
+    }
+
+    /// <summary>
+    /// Builds the full <see cref="HttpRequestMessage"/> including OpenRouter ranking headers
+    /// (<c>X-Title: Benson</c> and <c>HTTP-Referer</c>) and HTTPS-only bearer auth.
+    /// </summary>
+    public static HttpRequestMessage BuildHttpRequest(
+        LLMRequestPayload payload,
+        Uri endpointUri,
+        bool forceToolChoice = true,
+        bool includeReasoningEffort = true,
+        bool includeThinkingToggle = true,
+        bool isLocal = false,
+        bool acceptSse = false)
+    {
+        string json = BuildRequestJson(
+            payload, forceToolChoice, includeReasoningEffort, isLocal, stream: acceptSse, includeThinkingToggle: includeThinkingToggle);
+        return CreateRequest(endpointUri, payload.ApiKey, json, acceptSse);
     }
 
     /// <summary>
@@ -543,9 +612,10 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         bool isLocal,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, forceToolChoice, includeReasoningEffort, isLocal, stream: false, includeThinkingToggle: includeThinkingToggle);
-        using var req = CreateRequest(endpointUri, payload.ApiKey, json, acceptSse: false);
+        using var req = BuildHttpRequest(
+            payload, endpointUri, forceToolChoice, includeReasoningEffort, includeThinkingToggle, isLocal, acceptSse: false);
         using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        LlmRetryContext.Record(resp);
         int status = (int)resp.StatusCode;
         string body = status is >= 200 and < 300
             ? await LlmNetworking.ReadLimitedStringAsync(resp.Content, MaxResponseBytes, ct).ConfigureAwait(false)
@@ -564,10 +634,22 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         // Never transmit Authorization headers over plaintext HTTP, even to localhost.
         if (!string.IsNullOrEmpty(apiKey) && endpointUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
             req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {apiKey}");
-        req.Headers.TryAddWithoutValidation("X-Title", ClientTitleHeaderValue);
+        req.Headers.TryAddWithoutValidation("X-Title", OpenRouterCatalog.AppTitle);
+        req.Headers.TryAddWithoutValidation("HTTP-Referer", OpenRouterCatalog.AppReferer);
         if (acceptSse)
             req.Headers.TryAddWithoutValidation("Accept", "text/event-stream");
         return req;
+    }
+
+    private static Action<bool>? CombineIgnoreCallbacks(Action<bool>? primary, Action<bool>? secondary)
+    {
+        if (primary is null) return secondary;
+        if (secondary is null || ReferenceEquals(primary, secondary)) return primary;
+        return flag =>
+        {
+            primary(flag);
+            secondary(flag);
+        };
     }
 
     private static string CapabilityKey(Uri uri, string modelId) =>

@@ -105,14 +105,29 @@ public sealed class WakeAndSttController : IDisposable
     private CancellationTokenSource? _cloudRefineCts;
     private CancellationTokenSource? _steeringRefineCts;
     private CancellationTokenSource? _idleSleepTimerCts;
+    private CancellationTokenSource? _bareWakeTimerCts;
+    private string? _pendingBareWakeKey;
+    private double _lastOwnCommandHandedOffAt;
+    private bool _hasReportedMicFailure;
+    private string? _lastMicFailureDetail;
     private bool _hasActiveCloudRefine;
 
-    // Optional hooks for host TTS coordination, live dictation acceptance, and STT context
+    // Optional hooks for host TTS coordination, live dictation acceptance, media gating, and STT context
     public Func<bool>? IsTtsSpeaking { get; set; }
     public Action? StopTtsRequested { get; set; }
     public Func<string?, bool>? LiveDictationAcceptCheck { get; set; }
     public Func<RunningAppInfo>? GetFrontmostApp { get; set; }
     public Func<string?>? GetMemorySnippet { get; set; }
+    public Func<bool>? IsOpenMicHeldForMedia { get; set; }
+    public VoicePowerPolicy? PowerPolicyOverride { get; set; }
+
+    public string? LastMicFailureDetail
+    {
+        get
+        {
+            lock (_stateLock) return _lastMicFailureDetail;
+        }
+    }
 
     public event Action<string, bool>? CommandCommitted;
     public event Action<string, bool>? SteeringNoteReceived;
@@ -131,6 +146,8 @@ public sealed class WakeAndSttController : IDisposable
     public event Action<string>? SmartDictationCommitted;
     public event Action? SessionSlept;
     public event Action? SpeechOnsetPrewarm;
+    public event Action<string>? MicFailureReported;
+    public event Action? MicFailureCleared;
 
     public WakeAndSttController(
         AppState appState,
@@ -171,12 +188,16 @@ public sealed class WakeAndSttController : IDisposable
         _earlybird.SetDormantWakeBias(ComputeDormantWakeBiasPhraseLocked());
     }
 
+    private VoicePowerPolicy CurrentPowerPolicy() => PowerPolicyOverride ?? VoicePowerPolicy.Current;
+
     private string? ComputeDormantWakeBiasPhraseLocked()
     {
         if (!_isRunning || _disposed || _isCommandActive || _isCommittingCommand || _appState.IsSessionAwake)
             return null;
         var word = (_appState.WakeWord ?? string.Empty).Trim();
-        return word.Length > 0 ? word : null;
+        if (word.Length == 0) return null;
+        var bias = VoiceTurnPolicy.WakeBiasPhrase(word);
+        return bias.Length > 0 ? bias : null;
     }
 
     private void SyncDormantWakeBias()
@@ -195,6 +216,144 @@ public sealed class WakeAndSttController : IDisposable
         {
             SyncDormantWakeBias();
         }
+        else if (e.PropertyName is nameof(AppState.ReplyText) or nameof(AppState.IsReplyStreaming))
+        {
+            SyncShortAnswerWindowFromAppState();
+        }
+    }
+
+    private void SyncShortAnswerWindowFromAppState()
+    {
+        var reply = _appState.ReplyText;
+        if (string.IsNullOrEmpty(reply))
+        {
+            ShortAnswerWindow.Close();
+        }
+        else if (!_appState.IsReplyStreaming)
+        {
+            NotifyReplyShown(reply);
+        }
+    }
+
+    /// <summary>
+    /// Opens <see cref="ShortAnswerWindow"/> when a shown reply invites a short answer
+    /// (ignoring URL query strings), or closes it otherwise.
+    /// </summary>
+    public void NotifyReplyShown(string? replyText, double? durationSeconds = null)
+    {
+        if (ShortAnswerWindow.ReplyInvitesAnswer(replyText))
+        {
+            ShortAnswerWindow.Open(durationSeconds ?? 20.0);
+        }
+        else
+        {
+            ShortAnswerWindow.Close();
+        }
+    }
+
+    /// <summary>
+    /// Closes <see cref="ShortAnswerWindow"/> when a reply card is dismissed.
+    /// </summary>
+    public void NotifyReplyDismissed() => ShortAnswerWindow.Close();
+
+    /// <summary>
+    /// Updates the preferred input microphone and Bluetooth preference on the underlying capture service.
+    /// </summary>
+    public void ConfigureInputDevice(string? selectedDeviceId, bool preferBuiltInMicOverBluetooth)
+    {
+        var normalized = string.IsNullOrWhiteSpace(selectedDeviceId) ? null : selectedDeviceId.Trim();
+        _capture.ConfigureInputDevice(normalized, preferBuiltInMicOverBluetooth);
+    }
+
+    /// <summary>
+    /// Applies the persisted input-device settings from <see cref="AppState.SnapshotSettings"/> and
+    /// restarts capture cleanly when listening is active.
+    /// </summary>
+    public void ApplyInputDevicePreferenceChange()
+    {
+        var settings = _appState.SnapshotSettings();
+        ConfigureInputDevice(settings.SelectedAudioInputDeviceId, settings.PreferBuiltInMicOverBluetooth);
+    }
+
+    /// <summary>
+    /// Reports a microphone startup or capture failure once per episode so the UI can inform the user
+    /// instead of silently staying deaf.
+    /// </summary>
+    public void ReportMicFailure(string detail)
+    {
+        var message = string.IsNullOrWhiteSpace(detail)
+            ? "The microphone could not start. Another app may be holding it, or no input device is connected."
+            : detail.Trim();
+
+        bool shouldNotify;
+        lock (_stateLock)
+        {
+            _lastMicFailureDetail = message;
+            shouldNotify = !_hasReportedMicFailure;
+            _hasReportedMicFailure = true;
+        }
+
+        if (!shouldNotify) return;
+
+        var fullMessage = $"Benson can't hear you. {message}";
+        _appState.AppendLog(fullMessage);
+        if (_appState.EnableChimes)
+        {
+            try { _cues.Play(SoundCue.Abort); } catch { }
+        }
+        MicFailureReported?.Invoke(fullMessage);
+    }
+
+    /// <summary>
+    /// Clears the active microphone failure state once capture is healthy again.
+    /// </summary>
+    public void ClearMicFailure()
+    {
+        bool hadFailure;
+        lock (_stateLock)
+        {
+            hadFailure = _hasReportedMicFailure || _lastMicFailureDetail is not null;
+            _hasReportedMicFailure = false;
+            _lastMicFailureDetail = null;
+        }
+
+        if (hadFailure)
+        {
+            MicFailureCleared?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// Tears down and restarts microphone capture (the Retry action after a mic failure).
+    /// </summary>
+    public void RetryMicrophone()
+    {
+        lock (_stateLock)
+        {
+            _hasReportedMicFailure = false;
+        }
+        Stop();
+        if (_appState.IsWakeListeningEnabled)
+        {
+            Start();
+        }
+        else
+        {
+            ClearMicFailure();
+        }
+    }
+
+    /// <summary>
+    /// Ends the open-mic session immediately when awake and idle.
+    /// </summary>
+    public void EndOpenSessionNow()
+    {
+        if (!_appState.IsSessionAwake || _hasRunningTask()) return;
+        lock (_stateLock)
+        {
+            CancelAndDispose(ref _idleSleepTimerCts);
+        }
+        SleepRequested?.Invoke();
     }
 
     private void SyncEarlybirdGuessGateLocked()
@@ -269,6 +428,9 @@ public sealed class WakeAndSttController : IDisposable
 
         try
         {
+            var settings = _appState.SnapshotSettings();
+            _capture.ConfigureInputDevice(settings.SelectedAudioInputDeviceId, settings.PreferBuiltInMicOverBluetooth);
+
             if (startEarlybird)
             {
                 if (_earlybird.StartStream(ebGen, update => OnEarlybirdUpdate(update, ebGen)))
@@ -281,7 +443,7 @@ public sealed class WakeAndSttController : IDisposable
                 else
                 {
                     lock (_stateLock) SetUsingEarlybirdLocked(false);
-                    _appState.AppendLog("Earlybird unavailable — falling back to Windows Speech");
+                    _appState.AppendLog("Earlybird unavailable; falling back to Windows Speech");
                     _windowsSpeech.Start();
                 }
             }
@@ -292,9 +454,14 @@ public sealed class WakeAndSttController : IDisposable
             }
 
             _capture.Start();
+            ClearMicFailure();
         }
-        catch
+        catch (Exception ex)
         {
+            ReportMicFailure(
+                string.IsNullOrWhiteSpace(ex.Message)
+                    ? "The microphone could not start. Another app may be holding it, or no input device is connected."
+                    : $"The microphone could not start ({ex.Message}).");
             Stop();
             throw;
         }
@@ -315,6 +482,7 @@ public sealed class WakeAndSttController : IDisposable
             CancelAndDispose(ref _cloudRefineCts);
             CancelAndDispose(ref _steeringRefineCts);
             CancelAndDispose(ref _idleSleepTimerCts);
+            CancelPendingBareWakeLocked();
             _hasActiveCloudRefine = false;
             _activeRefineId = Guid.NewGuid();
             _isCommittingCommand = false;
@@ -560,7 +728,7 @@ public sealed class WakeAndSttController : IDisposable
                 try { enabled = _capture.SetVoiceProcessingEnabled(true); } catch { }
                 if (!enabled)
                 {
-                    _appState.AppendLog("TTS barge-in AEC unavailable — muting mic during speech");
+                    _appState.AppendLog("TTS barge-in AEC unavailable; muting mic during speech");
                     return false;
                 }
                 lock (_stateLock) _voiceProcessingEnabled = true;
@@ -672,6 +840,7 @@ public sealed class WakeAndSttController : IDisposable
         {
             CancelAndDispose(ref _silenceTimerCts);
             CancelAndDispose(ref _cloudRefineCts);
+            CancelPendingBareWakeLocked();
             _hasActiveCloudRefine = false;
             _activeRefineId = Guid.NewGuid();
             _isCommittingCommand = false;
@@ -745,6 +914,10 @@ public sealed class WakeAndSttController : IDisposable
 
     public void ResetOpenSessionIdleTimer()
     {
+        int idleSeconds = CurrentPowerPolicy().OpenSessionIdleSeconds(
+            VoiceLexicon.Active.Endpoint.OpenSessionIdleSeconds);
+        if (idleSeconds <= 0) idleSeconds = (int)OpenSessionIdleSleepSeconds;
+
         CancellationToken token;
         lock (_stateLock)
         {
@@ -761,7 +934,7 @@ public sealed class WakeAndSttController : IDisposable
             {
                 while (!token.IsCancellationRequested)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(OpenSessionIdleSleepSeconds), token).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(idleSeconds), token).ConfigureAwait(false);
                     if (token.IsCancellationRequested) return;
                     if (!_appState.IsSessionAwake) return;
 
@@ -774,14 +947,16 @@ public sealed class WakeAndSttController : IDisposable
 
                     if ((_appState.Phase is JarvisPhase.Sleeping or JarvisPhase.Error) &&
                         !commandActive &&
-                        !_hasRunningTask())
+                        !_hasRunningTask() &&
+                        _appState.ReplyText is null)
                     {
                         _appState.IsSessionAwake = false;
                         if (_appState.Phase == JarvisPhase.Error)
                         {
                             _appState.Phase = JarvisPhase.Sleeping;
                         }
-                        _appState.AppendLog("Open session auto-slept after 60s idle");
+                        ShortAnswerWindow.Close();
+                        _appState.AppendLog($"Open session auto-slept after {idleSeconds}s idle");
                         SessionSlept?.Invoke();
                         return;
                     }
@@ -798,6 +973,7 @@ public sealed class WakeAndSttController : IDisposable
         {
             CancelAndDispose(ref _silenceTimerCts);
             CancelAndDispose(ref _idleSleepTimerCts);
+            CancelPendingBareWakeLocked();
             CancelAndDispose(ref _cloudRefineCts);
             CancelAndDispose(ref _steeringRefineCts);
             _hasActiveCloudRefine = false;
@@ -1167,7 +1343,7 @@ public sealed class WakeAndSttController : IDisposable
             {
                 _hasSentEndAudioFlush = false;
                 _lastCommandChangedAt = NowSeconds();
-                int waitMs = VoiceCommandParsers.RecommendedSilenceMs(_latestCommandText);
+                int waitMs = VoiceEndpointPolicy.FallbackSilenceMs(_latestCommandText);
                 ResetSilenceCommitTimerLocked(waitMs);
             }
         }
@@ -1211,47 +1387,49 @@ public sealed class WakeAndSttController : IDisposable
 
             double now = NowSeconds();
             int sinceTextMs = (int)((now - _lastCommandChangedAt) * 1000.0);
-            bool isTrailing = VoiceCommandParsers.HasTrailingContinuationWord(_latestCommandText);
+            var lex = VoiceLexicon.Active;
+            var endpointCfg = lex.Endpoint;
+            var engineCfg = _usingEarlybird ? endpointCfg.Earlybird : endpointCfg.Apple;
+            bool isTrailing = VoiceEndpointPolicy.HasTrailingContinuationWord(_latestCommandText, lex);
             int wordCount = _latestCommandText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
 
-            // 0. 220 ms Turn-1 perception warmup
+            // 0. Turn-1 perception warmup
             if (!_isSteeringCapture && !_isLiveDictating && !_isLiveScrollingPure && !_hasFiredPerceptionWarmup &&
-                !isTrailing && silenceMs >= 220 && sinceTextMs >= 120 && wordCount >= 3 &&
+                !isTrailing && silenceMs >= endpointCfg.PerceptionWarmupMs && sinceTextMs >= 120 && wordCount >= 3 &&
                 !WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(_latestCommandText))
             {
                 _hasFiredPerceptionWarmup = true;
                 warmupPartial = _latestCommandText;
             }
 
-            // 1. 240/260 ms speculative draft
+            // 1. Speculative draft (skipped when power-constrained)
             if (ShouldUseSpeculativeDraftForModeLocked() &&
+                !CurrentPowerPolicy().IsConstrained &&
                 !_isSteeringCapture && !_isLiveDictating && !_isLiveScrollingPure && !_hasFiredSpeculativeDraft &&
-                silenceMs >= (_usingEarlybird ? 240 : 260) && sinceTextMs >= 130 &&
-                VoiceCommandParsers.ShouldUseSpeculativeDraft(_latestCommandText))
+                !isTrailing &&
+                wordCount >= 4 &&
+                silenceMs >= engineCfg.SpeculativeDraftMs && sinceTextMs >= 130 &&
+                !WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(_latestCommandText) &&
+                !VoiceTurnPolicy.IsDirectSleepCommand(_latestCommandText, _appState.WakeWord, lex) &&
+                VoiceCommandParsers.ParseLiveScroll(_latestCommandText)?.IsPureScroll != true &&
+                VoiceCommandParsers.ParseLiveDictation(_latestCommandText) is null)
             {
                 _hasFiredSpeculativeDraft = true;
                 bool fromOpen = !_capturedViaWakeWord && !_capturedViaManualTrigger && _appState.IsSessionAwake;
                 draftRequest = (_latestCommandText, fromOpen);
             }
 
-            // 2. Prosodic acoustic VAD endpointing table
-            int targetSilenceMs;
-            if (_isLiveScrollingPure && _liveScrolledStepCount > 0)
-                targetSilenceMs = 240;
-            else if (_isSteeringCapture)
-                targetSilenceMs = isTrailing ? 1800 : (wordCount <= 2 ? 620 : 440);
-            else if (_isLiveDictating)
-                targetSilenceMs = _usingEarlybird ? 600 : 720;
-            else if (isTrailing)
-                targetSilenceMs = 2200;
-            else if (wordCount <= 2)
-                targetSilenceMs = _usingEarlybird ? 700 : 820;
-            else if (wordCount == 3)
-                targetSilenceMs = _usingEarlybird ? 540 : 680;
-            else
-                targetSilenceMs = _usingEarlybird ? 460 : 480;
+            // 2. Prosodic acoustic VAD endpointing table (from shared VoiceLexicon + VoiceEndpointPolicy)
+            int targetSilenceMs = VoiceEndpointPolicy.TargetSilenceMs(
+                _latestCommandText,
+                new VoiceEndpointPolicy.Context(
+                    UsingEarlybird: _usingEarlybird,
+                    IsSteering: _isSteeringCapture,
+                    IsLiveDictating: _isLiveDictating,
+                    IsPureLiveScroll: _isLiveScrollingPure && _liveScrolledStepCount > 0),
+                lex);
 
-            int minSinceTextMs = (_isLiveScrollingPure && _liveScrolledStepCount > 0) ? 80 : (_usingEarlybird ? 120 : 160);
+            int minSinceTextMs = (_isLiveScrollingPure && _liveScrolledStepCount > 0) ? 80 : engineCfg.MinSinceTextMs;
             if (silenceMs >= targetSilenceMs && sinceTextMs >= minSinceTextMs && !_hasSentEndAudioFlush)
             {
                 _hasSentEndAudioFlush = true;
@@ -1304,6 +1482,8 @@ public sealed class WakeAndSttController : IDisposable
                 ? lower[_lastProcessedTranscriptLength..].Trim()
                 : string.Empty;
 
+            var lex = VoiceLexicon.Active;
+
             // 1. Highest priority: verbal confirmation gate (with 350 ms arming delay)
             if (_appState.Phase == JarvisPhase.Confirming)
             {
@@ -1312,14 +1492,14 @@ public sealed class WakeAndSttController : IDisposable
                     _lastProcessedTranscriptLength = lower.Length;
                     return;
                 }
-                if (VoiceCommandParsers.IsDenyWord(tailText))
+                if (VoiceTurnPolicy.MatchesAnyPhrase(tailText, lex.DenyWords))
                 {
                     _lastProcessedTranscriptLength = _isRunning ? lower.Length : 0;
                     events.Add(() => ConfirmationResolved?.Invoke(false));
                     shouldResetSession = _isRunning;
                     goto Dispatch;
                 }
-                if (VoiceCommandParsers.IsConfirmWord(tailText))
+                if (VoiceTurnPolicy.MatchesAnyPhrase(tailText, lex.ConfirmWords))
                 {
                     _lastProcessedTranscriptLength = _isRunning ? lower.Length : 0;
                     events.Add(() => ConfirmationResolved?.Invoke(true));
@@ -1329,11 +1509,11 @@ public sealed class WakeAndSttController : IDisposable
                 return;
             }
 
-            // 1.2 TTS barge-in (only on explicit "stop" or wake word while TTS is speaking)
+            // 1.2 TTS barge-in (only on explicit "stop" or direct wake word while TTS is speaking)
             if (_isTtsBargeInActive && (IsTtsSpeaking?.Invoke() ?? true) && tailText.Length > 0)
             {
-                bool bargeStop = VoiceCommandParsers.IsExplicitStopIntent(tailText, wakeWord);
-                bool bargeWake = WakeWordMatcher.ExtractAfterWakeWord(fullText, wakeWord) is not null;
+                bool bargeStop = VoiceTurnPolicy.IsExplicitStopIntent(tailText, wakeWord, lex);
+                bool bargeWake = VoiceTurnPolicy.ExtractAfterWakeWord(fullText, wakeWord, requireDirectAddress: true, lexicon: lex) is not null;
                 if (bargeStop || bargeWake)
                 {
                     events.Add(() => StopTtsRequested?.Invoke());
@@ -1357,7 +1537,7 @@ public sealed class WakeAndSttController : IDisposable
                 var cleanTail = WakeWordMatcher.TrimWhitespaceAndPunctuation(tailText);
                 bool completingStopListening = (now - _lastEmergencyStopAt) < StopListeningCompletionWindowSeconds && cleanTail == "listening";
                 if (!WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(fullText) &&
-                    (VoiceCommandParsers.MatchesUnambiguousSleepPhrase(tailText) || completingStopListening))
+                    (VoiceTurnPolicy.MatchesUnambiguousSleepPhrase(tailText, lex) || completingStopListening))
                 {
                     _lastProcessedTranscriptLength = _isRunning ? lower.Length : 0;
                     _lastLiveScrollDirection = null;
@@ -1371,7 +1551,7 @@ public sealed class WakeAndSttController : IDisposable
             // 2. Standalone / utterance-final STOP / ABORT while actively working
             if (!_isLiveDictating && (_appState.Phase is JarvisPhase.Acting or JarvisPhase.Thinking))
             {
-                if (VoiceCommandParsers.IsExplicitStopIntent(tailText, wakeWord))
+                if (VoiceTurnPolicy.IsExplicitStopIntent(tailText, wakeWord, lex))
                 {
                     _lastProcessedTranscriptLength = _isRunning ? lower.Length : 0;
                     _lastEmergencyStopAt = now;
@@ -1389,7 +1569,7 @@ public sealed class WakeAndSttController : IDisposable
                     !_capturedViaManualTrigger &&
                     !WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(fullText))
                 {
-                    var promotedAfter = WakeWordMatcher.ExtractAfterWakeWord(fullText, wakeWord, requireDirectAddress: true);
+                    var promotedAfter = VoiceTurnPolicy.ExtractAfterWakeWord(fullText, wakeWord, requireDirectAddress: true, lexicon: lex);
                     bool trailingBareWakeOnCommand = promotedAfter is not null &&
                         promotedAfter.Length == 0 &&
                         _latestCommandText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length > 2;
@@ -1405,23 +1585,23 @@ public sealed class WakeAndSttController : IDisposable
                             _lastNormalizedCommand = string.Empty;
                             _lastCommandChangedAt = now;
                             playWakeChime = true;
-                            ResetSilenceCommitTimerLocked(3800);
+                            ResetSilenceCommitTimerLocked(Math.Max(500, lex.Endpoint.EmptyWakeListenMs));
                             goto Dispatch;
                         }
                     }
                 }
 
-                var cmd = WakeWordMatcher.ExtractActiveCommand(fullText, wakeWord, _capturedViaWakeWord, _baselineTextBeforeCapture);
+                var cmd = VoiceTurnPolicy.ExtractActiveCommand(fullText, wakeWord, _capturedViaWakeWord, _baselineTextBeforeCapture, lex);
                 if (cmd.Length > 0)
                 {
                     if (!WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(fullText) &&
-                        VoiceCommandParsers.MatchesUnambiguousSleepPhrase(cmd))
+                        VoiceTurnPolicy.MatchesUnambiguousSleepPhrase(cmd, lex))
                     {
                         events.Add(() => SleepRequested?.Invoke());
                         shouldResetSession = _isRunning;
                         goto Dispatch;
                     }
-                    if (_isSteeringCapture && VoiceCommandParsers.IsExplicitStopIntent(cmd, wakeWord))
+                    if (_isSteeringCapture && VoiceTurnPolicy.IsExplicitStopIntent(cmd, wakeWord, lex))
                     {
                         _lastEmergencyStopAt = now;
                         events.Add(() => EmergencyStopRequested?.Invoke());
@@ -1475,7 +1655,7 @@ public sealed class WakeAndSttController : IDisposable
 
                     if (contentChanged && !isFinal && !_capturedViaPushToTalk)
                     {
-                        ResetSilenceCommitTimerLocked(VoiceCommandParsers.RecommendedSilenceMs(cmd));
+                        ResetSilenceCommitTimerLocked(VoiceEndpointPolicy.FallbackSilenceMs(cmd, lex));
                     }
                 }
 
@@ -1486,10 +1666,31 @@ public sealed class WakeAndSttController : IDisposable
                 goto Dispatch;
             }
 
-            // 4. Wake-word detection
-            var afterWake = WakeWordMatcher.ExtractAfterWakeWord(fullText, wakeWord);
-            if (afterWake is not null)
+            // 4. Wake-word detection (while dormant, only direct address wakes Benson; mentions never do)
+            DormantWakeDecision wakeDecision;
+            if (_appState.IsSessionAwake)
             {
+                var afterDirect = VoiceTurnPolicy.ExtractAfterWakeWord(fullText, wakeWord, requireDirectAddress: true, lexicon: lex);
+                wakeDecision = afterDirect is not null ? DormantWakeDecision.Direct(afterDirect) : DormantWakeDecision.None;
+            }
+            else
+            {
+                wakeDecision = VoiceTurnPolicy.ClassifyDormantWake(fullText, wakeWord, lex);
+            }
+
+            if (wakeDecision.IsAmbiguousBare)
+            {
+                if (!WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(fullText))
+                {
+                    ScheduleBareWakeIfQuietLocked(fullText, lex);
+                }
+                return;
+            }
+            CancelPendingBareWakeLocked();
+
+            if (wakeDecision.IsDirect)
+            {
+                var afterWake = wakeDecision.Command;
                 if (WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(fullText))
                 {
                     if (!_appState.IsSessionAwake)
@@ -1501,13 +1702,13 @@ public sealed class WakeAndSttController : IDisposable
                 else
                 {
                     bool isMidTask = _hasRunningTask();
-                    if (VoiceCommandParsers.IsDirectSleepCommand(afterWake, wakeWord))
+                    if (VoiceTurnPolicy.IsDirectSleepCommand(afterWake, wakeWord, lex))
                     {
                         events.Add(() => SleepRequested?.Invoke());
                         shouldResetSession = _isRunning;
                         goto Dispatch;
                     }
-                    if (isMidTask && VoiceCommandParsers.IsExplicitStopIntent(afterWake, wakeWord))
+                    if (isMidTask && VoiceTurnPolicy.IsExplicitStopIntent(afterWake, wakeWord, lex))
                     {
                         _lastEmergencyStopAt = now;
                         events.Add(() => EmergencyStopRequested?.Invoke());
@@ -1530,17 +1731,20 @@ public sealed class WakeAndSttController : IDisposable
             // 5. Open-session follow-up or mid-task steering
             var cleanOpenTail = WakeWordMatcher.TrimWhitespaceAndPunctuation(tailText);
             bool allowShortScrollCue = IsInScrollFlowLocked(now) && cleanOpenTail == "up";
+            bool allowShortAnswer = ShortAnswerWindow.IsOpenNow && ShortAnswerWindow.IsShortAnswer(cleanOpenTail, lex);
             bool ttsSpeaking = _isTtsBargeInActive && (IsTtsSpeaking?.Invoke() ?? true);
+            bool heldForMedia = _appState.SnapshotSettings().RequireWakeWordDuringMedia && (IsOpenMicHeldForMedia?.Invoke() ?? false);
             if (_appState.IsSessionAwake &&
                 !_isCommittingCommand &&
                 !_hasActiveCloudRefine &&
                 _appState.Phase != JarvisPhase.Confirming &&
                 !ttsSpeaking &&
+                !heldForMedia &&
                 tailText.Length > 0)
             {
                 if (_appState.Phase == JarvisPhase.Sleeping && !_hasRunningTask())
                 {
-                    if (tailText.Length >= 3 || allowShortScrollCue)
+                    if (tailText.Length >= 3 || allowShortScrollCue || allowShortAnswer)
                     {
                         events.AddRange(ActivateCommandCaptureLocked(
                             initialCommand: fullText,
@@ -1552,7 +1756,7 @@ public sealed class WakeAndSttController : IDisposable
                 }
                 else if (_hasRunningTask() &&
                          cleanOpenTail.Length >= 4 &&
-                         !WakeWordMatcher.IsTrivialOpenSessionNoise(cleanOpenTail, wakeWord))
+                         !VoiceTurnPolicy.IsTrivialOpenSessionNoise(cleanOpenTail, wakeWord, allowShortAnswers: false, lexicon: lex))
                 {
                     events.AddRange(ActivateCommandCaptureLocked(
                         initialCommand: fullText,
@@ -1595,6 +1799,7 @@ public sealed class WakeAndSttController : IDisposable
         _isSteeringCapture = asSteering;
         _capturedViaWakeWord = viaWakeWord;
         _capturedViaManualTrigger = manualTrigger;
+        CancelPendingBareWakeLocked();
         _hasFiredSpeculativeTarget = false;
         _hasFiredSpeculativeDraft = false;
         _hasFiredPerceptionWarmup = false;
@@ -1657,11 +1862,70 @@ public sealed class WakeAndSttController : IDisposable
             });
         }
 
+        var lex = VoiceLexicon.Active;
         int waitMs = _latestCommandText.Length == 0
-            ? 3800
-            : VoiceCommandParsers.RecommendedSilenceMs(_latestCommandText);
+            ? Math.Max(500, lex.Endpoint.EmptyWakeListenMs)
+            : VoiceEndpointPolicy.FallbackSilenceMs(_latestCommandText, lex);
         ResetSilenceCommitTimerLocked(waitMs);
         return events;
+    }
+
+    private void ScheduleBareWakeIfQuietLocked(string transcript, VoiceLexicon.Resolved lex)
+    {
+        var key = WakeWordMatcher.NormalizeForTimerComparison(transcript);
+        if (string.Equals(_pendingBareWakeKey, key, StringComparison.Ordinal) && _bareWakeTimerCts is not null)
+            return;
+
+        CancelPendingBareWakeLocked();
+        if (_disposed) return;
+
+        _pendingBareWakeKey = key;
+        int delayMs = Math.Max(100, lex.Wake.AmbiguousBareWakeDelayMs);
+        int gen = _sessionGeneration;
+        var cts = new CancellationTokenSource();
+        _bareWakeTimerCts = cts;
+        var token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested) return;
+
+                List<Action>? events = null;
+                lock (_stateLock)
+                {
+                    if (_disposed ||
+                        _sessionGeneration != gen ||
+                        !string.Equals(_pendingBareWakeKey, key, StringComparison.Ordinal) ||
+                        _isCommandActive ||
+                        _appState.IsSessionAwake)
+                    {
+                        return;
+                    }
+                    CancelPendingBareWakeLocked();
+                    _appState.IsSessionAwake = true;
+                    events = ActivateCommandCaptureLocked(
+                        initialCommand: string.Empty,
+                        asSteering: false,
+                        viaWakeWord: true,
+                        manualTrigger: false,
+                        baseline: transcript);
+                }
+
+                ResetOpenSessionIdleTimer();
+                WakeDetected?.Invoke();
+                if (events is not null) DispatchEvents(events);
+            }
+            catch (OperationCanceledException) { }
+        }, token);
+    }
+
+    private void CancelPendingBareWakeLocked()
+    {
+        CancelAndDispose(ref _bareWakeTimerCts);
+        _pendingBareWakeKey = null;
     }
 
     private bool ProcessLiveScrollPartialLocked(string cmd, string fullText, double now, List<Action> events)
@@ -1842,7 +2106,7 @@ public sealed class WakeAndSttController : IDisposable
         }
 
         var wakeWord = _appState.WakeWord;
-        if (!steering && VoiceCommandParsers.IsDirectSleepCommand(cmd, wakeWord))
+        if (!steering && VoiceTurnPolicy.IsDirectSleepCommand(cmd, wakeWord))
         {
             lock (_stateLock)
             {
@@ -1862,7 +2126,7 @@ public sealed class WakeAndSttController : IDisposable
         if (steering)
         {
             if (usedEarlybird && isRunning) BeginRecognitionSession();
-            if (fromOpenSession && WakeWordMatcher.IsTrivialOpenSessionNoise(cmd, wakeWord))
+            if (fromOpenSession && VoiceTurnPolicy.IsTrivialOpenSessionNoise(cmd, wakeWord, allowShortAnswers: false))
             {
                 if (!usedEarlybird && isRunning) BeginRecognitionSession();
                 return;
@@ -1890,18 +2154,16 @@ public sealed class WakeAndSttController : IDisposable
                     var finalNote = refined is { Text.Length: > 0 }
                         ? VoiceCommandParsers.SelectBestRefinedTranscript(cmd, refined.Value.Text)
                         : cmd;
-                    if (fromOpenSession && WakeWordMatcher.IsTrivialOpenSessionNoise(finalNote, wakeWord))
+                    if (fromOpenSession && VoiceTurnPolicy.IsTrivialOpenSessionNoise(finalNote, wakeWord, allowShortAnswers: false))
                         return;
-                    _appState.AppendLog($"STT (steer): {finalNote}");
                     lock (_stateLock) _lastCommittedWavData = wavForDecision;
-                    SteeringNoteReceived?.Invoke(finalNote, fromOpenSession);
+                    DeliverSteeringNote(finalNote, fromOpenSession);
                 }, ct);
             }
             else
             {
-                _appState.AppendLog($"STT (steer): {cmd}");
                 lock (_stateLock) _lastCommittedWavData = wavForDecision;
-                SteeringNoteReceived?.Invoke(cmd, fromOpenSession);
+                DeliverSteeringNote(cmd, fromOpenSession);
             }
 
             if (!usedEarlybird && isRunning) BeginRecognitionSession();
@@ -1910,6 +2172,19 @@ public sealed class WakeAndSttController : IDisposable
 
         if (usedEarlybird)
         {
+            float cachedMinConf = cachedEarlybirdUpdate is { Words.Count: > 0 }
+                ? cachedEarlybirdUpdate.MinCommandWordConfidence(wakeWord, wasWakeCaptured)
+                : 0.0f;
+            bool isTentativeOpenNoise = fromOpenSession &&
+                                        !allowEarlybirdEmptyPtt &&
+                                        VoiceTurnPolicy.IsTrivialOpenSessionNoise(cmd, wakeWord);
+            if (isTentativeOpenNoise && cachedMinConf >= 0.90f)
+            {
+                if (isRunning) BeginRecognitionSession();
+                ResetPhaseToSleepingIfIdle();
+                return;
+            }
+
             Guid refineId;
             CancellationToken ct;
             bool fireWarmup = false;
@@ -1918,7 +2193,7 @@ public sealed class WakeAndSttController : IDisposable
                 if (_disposed) return;
                 _isCommittingCommand = true;
                 _sessionGeneration++;
-                if (!_hasFiredPerceptionWarmup)
+                if (!isTentativeOpenNoise && !_hasFiredPerceptionWarmup)
                 {
                     _hasFiredPerceptionWarmup = true;
                     fireWarmup = true;
@@ -1939,13 +2214,11 @@ public sealed class WakeAndSttController : IDisposable
             string? cloudPrompt = _appState.SttMode.IsCloud()
                 ? CurrentSttContext(wakeWord).CloudPrompt
                 : null;
-            float cachedMinConf = cachedEarlybirdUpdate is { Words.Count: > 0 }
-                ? cachedEarlybirdUpdate.MinCommandWordConfidence(wakeWord, wasWakeCaptured)
-                : 0.0f;
-            var cloudChoice = pcmSnapshot.Length >= MinSpeechClipSamples
+            var cloudChoice = !isTentativeOpenNoise && pcmSnapshot.Length >= MinSpeechClipSamples
                 ? ResolveActiveCloudBackend(cmd, cachedMinConf)
                 : null;
-            bool cachedWantsParakeet = cloudChoice is null &&
+            bool cachedWantsParakeet = !isTentativeOpenNoise &&
+                                       cloudChoice is null &&
                                        _parakeet.IsModelDownloaded &&
                                        pcmSnapshot.Length >= MinSpeechClipSamples &&
                                        EarlybirdLocalStt.ShouldRefineWithParakeet(cachedEarlybirdUpdate, cmd, wakeWord, wasWakeCaptured);
@@ -1989,7 +2262,7 @@ public sealed class WakeAndSttController : IDisposable
                     string resolvedCmd = cmd;
                     if (finalUpdate is { Text.Length: > 0 })
                     {
-                        var extracted = WakeWordMatcher.ExtractActiveCommand(finalUpdate.Text, wakeWord, wasWakeCaptured, capturedBaseline);
+                        var extracted = VoiceTurnPolicy.ExtractActiveCommand(finalUpdate.Text, wakeWord, wasWakeCaptured, capturedBaseline);
                         if (extracted.Length > 0) resolvedCmd = extracted;
                     }
 
@@ -1998,7 +2271,14 @@ public sealed class WakeAndSttController : IDisposable
                         : 0.0f;
                     int confPct = (int)MathF.Round(minConf * 100.0f);
 
-                    if (minConf >= 0.98f && VoiceCommandParsers.IsDirectSleepCommand(resolvedCmd, wakeWord))
+                    if (fromOpenSession && VoiceTurnPolicy.IsTrivialOpenSessionNoise(resolvedCmd, wakeWord))
+                    {
+                        ClearCommittingIfCurrent(refineId);
+                        ResetPhaseToSleepingIfIdle();
+                        return;
+                    }
+
+                    if (minConf >= 0.98f && VoiceTurnPolicy.IsDirectSleepCommand(resolvedCmd, wakeWord))
                     {
                         ClearCommittingIfCurrent(refineId);
                         SleepRequested?.Invoke();
@@ -2046,7 +2326,7 @@ public sealed class WakeAndSttController : IDisposable
                             ? $"STT (Earlybird {confPct}% -> {r.Label} {r.LatencyMs}ms): {chosenText}"
                             : $"STT (kept Earlybird {confPct}% - {r.Label} clipped '{r.Text}'): {chosenText}");
                         ClearCommittingIfCurrent(refineId);
-                        if (VoiceCommandParsers.IsDirectSleepCommand(chosenText, wakeWord))
+                        if (VoiceTurnPolicy.IsDirectSleepCommand(chosenText, wakeWord))
                         {
                             SleepRequested?.Invoke();
                             return;
@@ -2065,7 +2345,7 @@ public sealed class WakeAndSttController : IDisposable
                     else
                     {
                         ClearCommittingIfCurrent(refineId);
-                        if (VoiceCommandParsers.IsDirectSleepCommand(resolvedCmd, wakeWord))
+                        if (VoiceTurnPolicy.IsDirectSleepCommand(resolvedCmd, wakeWord))
                         {
                             SleepRequested?.Invoke();
                             return;
@@ -2101,6 +2381,13 @@ public sealed class WakeAndSttController : IDisposable
                     }
                 }
             }, ct);
+            return;
+        }
+
+        if (fromOpenSession && VoiceTurnPolicy.IsTrivialOpenSessionNoise(cmd, wakeWord))
+        {
+            ResetPhaseToSleepingIfIdle();
+            if (isRunning) BeginRecognitionSession();
             return;
         }
 
@@ -2162,7 +2449,7 @@ public sealed class WakeAndSttController : IDisposable
                         finalCmd = chosenText;
                         _appState.AppendLog(usedRefined
                             ? $"STT ({label} {r.LatencyMs}ms): {finalCmd}"
-                            : $"STT (kept local — {label} clipped '{r.Text}'): {finalCmd}");
+                            : $"STT (kept local; {label} clipped '{r.Text}'): {finalCmd}");
                     }
                     else
                     {
@@ -2197,6 +2484,41 @@ public sealed class WakeAndSttController : IDisposable
         if (isRunning) BeginRecognitionSession();
     }
 
+    private void DeliverSteeringNote(string note, bool fromOpenSession)
+    {
+        double? sinceOwnCommand;
+        lock (_stateLock)
+        {
+            sinceOwnCommand = _lastOwnCommandHandedOffAt > 0.0
+                ? NowSeconds() - _lastOwnCommandHandedOffAt
+                : null;
+        }
+
+        if (fromOpenSession &&
+            _appState.SnapshotSettings().UseLocalAddresseeFilter &&
+            !OpenMicAddressee.AllowsSteering(note, sinceOwnCommand))
+        {
+            _appState.AppendLog($"Mid-task: ignored speech not addressed to Benson (say \"{_appState.WakeWord}\" to steer)");
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            _lastOwnCommandHandedOffAt = NowSeconds();
+        }
+        _appState.AppendLog($"STT (steer): {note}");
+        SteeringNoteReceived?.Invoke(note, fromOpenSession);
+    }
+
+    private void ResetPhaseToSleepingIfIdle()
+    {
+        if (!_hasRunningTask() && _appState.Phase is JarvisPhase.Listening or JarvisPhase.Thinking)
+        {
+            _appState.Phase = JarvisPhase.Sleeping;
+            _appState.LiveStatusText = string.Empty;
+        }
+    }
+
     private void DispatchFinalText(string text, bool openSession, PushToTalkMode? pttMode)
     {
         if (pttMode == PushToTalkMode.SmartDictation)
@@ -2213,6 +2535,19 @@ public sealed class WakeAndSttController : IDisposable
         }
         else
         {
+            if (openSession &&
+                VoiceTurnPolicy.ShouldDropOpenMicCommand(text, filterEnabled: _appState.SnapshotSettings().UseLocalAddresseeFilter))
+            {
+                _appState.AppendLog($"Open mic: ignored side conversation (say \"{_appState.WakeWord}\" to address Benson)");
+                ResetPhaseToSleepingIfIdle();
+                return;
+            }
+
+            ShortAnswerWindow.Close();
+            lock (_stateLock)
+            {
+                _lastOwnCommandHandedOffAt = NowSeconds();
+            }
             CommandCommitted?.Invoke(text, openSession);
         }
     }
@@ -2271,7 +2606,7 @@ public sealed class WakeAndSttController : IDisposable
     {
         var mode = _appState.SttMode;
         if (!mode.IsCloud()) return null;
-        if (minConfidence >= 0.98f && VoiceCommandParsers.ShouldSkipCloudRefine(localCmd)) return null;
+        if (minConfidence >= 0.98f && VoiceTurnPolicy.ShouldSkipCloudRefine(localCmd)) return null;
         var account = mode == STTProviderMode.Groq ? SecretAccount.Groq : SecretAccount.OpenAI;
         var key = _secrets.Load(account);
         return !string.IsNullOrEmpty(key) ? (mode, key) : null;
@@ -2281,7 +2616,7 @@ public sealed class WakeAndSttController : IDisposable
     {
         var mode = _appState.SttMode;
         if (mode is STTProviderMode.WindowsLocal or STTProviderMode.Earlybird) return null;
-        if (VoiceCommandParsers.ShouldSkipCloudRefine(localCmd)) return null;
+        if (VoiceTurnPolicy.ShouldSkipCloudRefine(localCmd)) return null;
         if (mode == STTProviderMode.Parakeet)
         {
             return _parakeet.IsModelDownloaded ? new RefinementBackend(STTProviderMode.Parakeet, null) : null;
@@ -2361,12 +2696,12 @@ public sealed class WakeAndSttController : IDisposable
 
         if (capturedViaWakeWord)
         {
-            var afterLeading = WakeWordMatcher.StripLeadingWakeWord(output, wakeWord);
+            var afterLeading = VoiceTurnPolicy.StripLeadingWakeWord(output, wakeWord);
             if (afterLeading is not null)
             {
                 output = afterLeading;
             }
-            else if (WakeWordMatcher.ExtractAfterWakeWord(output, wakeWord, requireDirectAddress: true) is { } afterWake &&
+            else if (VoiceTurnPolicy.ExtractAfterWakeWord(output, wakeWord, requireDirectAddress: true) is { } afterWake &&
                      (afterWake.Length > 0 || output.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length <= 2))
             {
                 output = afterWake;
@@ -2374,7 +2709,11 @@ public sealed class WakeAndSttController : IDisposable
             else
             {
                 bool stripped = false;
-                foreach (var nearMiss in WakeWordMatcher.PhoneticWakeNearMissesFor(wakeWord))
+                var wakeLow = (wakeWord ?? string.Empty).Trim().ToLowerInvariant();
+                IReadOnlyList<string> nearMisses = VoiceLexicon.Active.Wake.NearMisses.TryGetValue(wakeLow, out var lexMisses)
+                    ? lexMisses
+                    : WakeWordMatcher.PhoneticWakeNearMissesFor(wakeWord ?? string.Empty);
+                foreach (var nearMiss in nearMisses)
                 {
                     if (output.StartsWith(nearMiss, StringComparison.OrdinalIgnoreCase))
                     {
@@ -2389,20 +2728,20 @@ public sealed class WakeAndSttController : IDisposable
                 }
                 if (!stripped)
                 {
-                    output = CloudSttClient.CleanCloudTranscript(output, wakeWord);
+                    output = CloudSttClient.CleanCloudTranscript(output, wakeWord ?? string.Empty);
                 }
             }
         }
         else if (!WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(output))
         {
-            var afterDirect = WakeWordMatcher.ExtractAfterWakeWord(output, wakeWord, requireDirectAddress: true);
+            var afterDirect = VoiceTurnPolicy.ExtractAfterWakeWord(output, wakeWord, requireDirectAddress: true);
             if (!string.IsNullOrEmpty(afterDirect))
             {
                 output = afterDirect;
             }
             else
             {
-                var afterLead = WakeWordMatcher.StripLeadingWakeWord(output, wakeWord);
+                var afterLead = VoiceTurnPolicy.StripLeadingWakeWord(output, wakeWord);
                 if (afterLead is not null) output = afterLead;
             }
         }
@@ -2418,6 +2757,7 @@ public sealed class WakeAndSttController : IDisposable
             if (!_isRunning) return;
             _sessionGeneration++;
             CancelAndDispose(ref _silenceTimerCts);
+            CancelPendingBareWakeLocked();
             usingEb = _usingEarlybird;
             _latestEarlybirdUpdate = null;
             _lastProcessedTranscriptLength = 0;
@@ -2456,6 +2796,7 @@ public sealed class WakeAndSttController : IDisposable
         _capturedViaWakeWord = false;
         _capturedViaManualTrigger = false;
         _capturedViaPushToTalk = false;
+        CancelPendingBareWakeLocked();
         _hasFiredSpeculativeTarget = false;
         _hasFiredSpeculativeDraft = false;
         _hasFiredPerceptionWarmup = false;

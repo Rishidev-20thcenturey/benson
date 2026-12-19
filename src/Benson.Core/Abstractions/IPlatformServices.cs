@@ -75,6 +75,36 @@ public enum MediaKeyKind
     PreviousTrack
 }
 
+public sealed record OcrTextTarget(
+    string Text,
+    RectD LogicalBounds,
+    PointD Center,
+    float Confidence = 1.0f);
+
+public sealed record AudioInputDeviceInfo(
+    string Id,
+    string Name,
+    bool IsDefault,
+    bool IsBluetooth,
+    bool IsBuiltIn = false);
+
+public interface IWindowTextReader
+{
+    Task<string?> ReadFocusedWindowTextAsync(
+        string? scope,
+        int maxChars,
+        bool privacyShieldEnabled,
+        IReadOnlyCollection<string> excludedApps,
+        CancellationToken ct = default);
+}
+
+public interface IAudioInputDeviceProvider
+{
+    IReadOnlyList<AudioInputDeviceInfo> GetInputDevices();
+    AudioInputDeviceInfo? GetDefaultInputDevice() => GetInputDevices().FirstOrDefault(d => d.IsDefault);
+    bool IsDefaultOutputBluetooth() => false;
+}
+
 public interface IScreenVisionEngine : IDisposable
 {
     bool HasPermission { get; }
@@ -113,6 +143,11 @@ public interface IScreenVisionEngine : IDisposable
         Task.Delay(Math.Clamp(maxWaitMs, 0, 140), ct);
     IReadOnlyList<OcrLine>? CachedOcrLinesForFrame(ulong dHash, RectD logicalBounds) => null;
     Task<OcrHit?> FindTextOnScreenAsync(string query, bool privacyShieldEnabled = true, PointD? nearPoint = null, bool accurate = false, CancellationToken ct = default);
+    Task<IReadOnlyList<OcrTextTarget>> ExtractOcrTargetsAsync(
+        bool privacyShieldEnabled = true,
+        bool accurate = false,
+        CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<OcrTextTarget>>(Array.Empty<OcrTextTarget>());
     short[] SnapshotSystemAudio16k(int? lastSeconds = null);
     void PurgeSystemAudio();
 }
@@ -151,6 +186,13 @@ public interface ISystemToolsEngine
     void OpenFileInDefaultEditor(string path);
     void OpenUrlExternal(string url);
     PermissionStatus CheckPermissions();
+    Task<string?> ReadFocusedWindowTextAsync(
+        string? scope,
+        int maxChars,
+        bool privacyShieldEnabled,
+        IReadOnlyCollection<string> excludedApps,
+        CancellationToken ct = default) =>
+        Task.FromResult<string?>(null);
 }
 
 public interface IAudioCaptureService : IDisposable
@@ -158,9 +200,12 @@ public interface IAudioCaptureService : IDisposable
     event Action<float[], short[]>? AudioFrameCaptured16k;
     bool IsRunning { get; }
     bool IsVoiceProcessingEnabled { get; }
+    string? SelectedDeviceId => null;
+    bool PreferBuiltInMicOverBluetooth => true;
     void Start();
     void Stop();
     bool SetVoiceProcessingEnabled(bool enabled);
+    void ConfigureInputDevice(string? selectedDeviceId, bool preferBuiltInMicOverBluetooth) { }
 }
 
 public interface IParakeetStt : IDisposable

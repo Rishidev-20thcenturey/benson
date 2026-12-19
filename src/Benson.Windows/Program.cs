@@ -1,3 +1,4 @@
+using Benson.Core.Audio;
 using Benson.Core.MCP;
 using Benson.Core.State;
 using Benson.Windows.Hands;
@@ -14,6 +15,15 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Contains("--voice-regression", StringComparer.Ordinal))
+        {
+            if (!Console.IsOutputRedirected)
+            {
+                _ = WpfHelpers.AttachConsole(AttachParentProcess);
+            }
+            return VoiceRegressionHarness.RunCommandLine(args);
+        }
+
         if (args.Contains("--mcp", StringComparer.Ordinal))
         {
             return RunMcpServer();

@@ -39,6 +39,7 @@ internal sealed class OnboardingWindow : Wpf.Window
     private readonly Func<Task> _onDownloadParakeet;
     private readonly Func<Task> _onDownloadSileroVad;
     private readonly Action _onRefreshPermissions;
+    private readonly Action? _onStartBackgroundVoiceDownload;
     private readonly int _initialStep;
 
     private readonly WpfControls.StackPanel _dotsPanel;
@@ -52,6 +53,10 @@ internal sealed class OnboardingWindow : Wpf.Window
     private string _localUrl;
     private string _localModel;
     private string? _keyError;
+    private bool _allowContinueDespiteKeyProblem;
+    private bool _isValidatingKey;
+    private int _validationGeneration;
+    private CancellationTokenSource? _validationCts;
 
     private bool _useCloudStt;
     private STTProviderMode _cloudStt;
@@ -61,10 +66,18 @@ internal sealed class OnboardingWindow : Wpf.Window
     private string? _downloadError;
     private bool _closed;
 
+    // Live-updated controls on step 1
+    private readonly List<WpfControls.Button> _providerTabBtns = [];
+    private WpfControls.PasswordBox? _providerKeyBox;
+    private WpfControls.TextBlock? _providerErrorText;
+    private WpfControls.Button? _providerPrimaryBtn;
+    private WpfControls.Button? _providerBackBtn;
+
     // Live-updated controls on step 2 (avoid rebuilding TextBox/PasswordBox on every PropertyChanged)
     private WpfControls.TextBlock? _sileroBadge;
     private WpfControls.TextBlock? _parakeetBadge;
     private WpfControls.TextBlock? _parakeetDetail;
+    private WpfControls.ProgressBar? _voiceProgressBar;
     private WpfControls.TextBlock? _downloadErrorText;
     private WpfControls.Button? _voicePrimaryBtn;
     private WpfControls.Button? _voiceBackBtn;
@@ -73,23 +86,27 @@ internal sealed class OnboardingWindow : Wpf.Window
     private WpfControls.TextBlock? _micStatusText;
     private readonly List<WpfControls.Button> _parakeetChoiceBtns = [];
 
+    public bool BackgroundVoiceDownloadRequested { get; private set; }
+
     public OnboardingWindow(
         AppState state,
         ISecretStore secrets,
         Func<Task> onDownloadParakeet,
         Func<Task> onDownloadSileroVad,
         Action onRefreshPermissions,
-        int startStep = 0)
+        int startStep = 0,
+        Action? onStartBackgroundVoiceDownload = null)
     {
         _state = state;
         _secrets = secrets;
         _onDownloadParakeet = onDownloadParakeet;
         _onDownloadSileroVad = onDownloadSileroVad;
         _onRefreshPermissions = onRefreshPermissions;
+        _onStartBackgroundVoiceDownload = onStartBackgroundVoiceDownload;
         _initialStep = Math.Clamp(startStep, 0, 2);
         _step = _initialStep;
 
-        _provider = _state.ProviderChoice is LLMProviderChoice.OpenAI or LLMProviderChoice.Custom
+        _provider = _state.ProviderChoice is LLMProviderChoice.OpenAI or LLMProviderChoice.OpenRouter or LLMProviderChoice.Custom
             ? _state.ProviderChoice
             : LLMProviderChoice.Anthropic;
         bool isLocal = CustomOpenAIClient.ResolvedEndpointUrl(_state.CustomBaseUrl) is { } uri &&
@@ -198,6 +215,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         Closed += (_, _) =>
         {
             _closed = true;
+            CancelKeyValidation();
             _state.PropertyChanged -= OnStatePropertyChanged;
         };
 
@@ -214,6 +232,7 @@ internal sealed class OnboardingWindow : Wpf.Window
             or nameof(AppState.IsSileroVadInstalled)
             or nameof(AppState.IsSileroVadDownloading)
             or nameof(AppState.HasOpenAIKey)
+            or nameof(AppState.HasOpenRouterKey)
             or nameof(AppState.HasGroqKey)
             or nameof(AppState.HasAnthropicKey)
             or nameof(AppState.Permissions)))
@@ -233,9 +252,15 @@ internal sealed class OnboardingWindow : Wpf.Window
 
     private void ClearVoiceStepRefs()
     {
+        _providerTabBtns.Clear();
+        _providerKeyBox = null;
+        _providerErrorText = null;
+        _providerPrimaryBtn = null;
+        _providerBackBtn = null;
         _sileroBadge = null;
         _parakeetBadge = null;
         _parakeetDetail = null;
+        _voiceProgressBar = null;
         _downloadErrorText = null;
         _voicePrimaryBtn = null;
         _voiceBackBtn = null;
@@ -243,6 +268,19 @@ internal sealed class OnboardingWindow : Wpf.Window
         _voiceModeToggleBtn = null;
         _micStatusText = null;
         _parakeetChoiceBtns.Clear();
+    }
+
+    private void CancelKeyValidation()
+    {
+        _validationGeneration++;
+        _isValidatingKey = false;
+        var cts = _validationCts;
+        _validationCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
     }
 
     private void GoTo(int next)
@@ -320,8 +358,9 @@ internal sealed class OnboardingWindow : Wpf.Window
             "Connect a model",
             "Tuned best for Claude Haiku 5.5. Local models are experimental."));
 
-        // Segmented control
+        // Segmented control (Anthropic | OpenAI | OpenRouter | Local)
         var segGrid = new WpfControls.Grid();
+        segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
         segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
@@ -329,6 +368,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         {
             (Choice: LLMProviderChoice.Anthropic, Label: "Anthropic"),
             (Choice: LLMProviderChoice.OpenAI, Label: "OpenAI"),
+            (Choice: LLMProviderChoice.OpenRouter, Label: "OpenRouter"),
             (Choice: LLMProviderChoice.Custom, Label: "Local")
         };
         for (int i = 0; i < options.Length; i++)
@@ -339,9 +379,12 @@ internal sealed class OnboardingWindow : Wpf.Window
                 content: opt.Label,
                 onClick: () =>
                 {
+                    if (_isValidatingKey) return;
+                    CancelKeyValidation();
                     _provider = opt.Choice;
                     _pendingApiKey = string.Empty;
                     _keyError = null;
+                    _allowContinueDespiteKeyProblem = false;
                     RenderStep();
                 },
                 cornerRadius: 15,
@@ -350,37 +393,28 @@ internal sealed class OnboardingWindow : Wpf.Window
                 hoverBackground: active ? SegmentActiveBrush : WpfHelpers.HexBrush("#18FFFFFF"),
                 foreground: active ? WpfHelpers.WhiteBrush : WpfHelpers.TextSecondaryBrush,
                 borderBrush: WpfHelpers.TransparentBrush,
-                fontSize: 12,
+                fontSize: 11.5,
                 fontWeight: active ? Wpf.FontWeights.SemiBold : Wpf.FontWeights.Medium);
             btn.Height = 30;
             WpfControls.Grid.SetColumn(btn, i);
             segGrid.Children.Add(btn);
+            _providerTabBtns.Add(btn);
         }
         var segWrap = WpfHelpers.MakeRoundedBorder(segGrid, cornerRadius: 18, background: SegmentTrackBrush, padding: new Wpf.Thickness(3));
         segWrap.Margin = new Wpf.Thickness(0, 22, 0, 0);
         stack.Children.Add(segWrap);
 
         bool alreadySaved = IsSelectedProviderSaved();
-        WpfControls.Button? primaryBtn = null;
-
-        void RefreshPrimaryLabel()
-        {
-            if (primaryBtn is null) return;
-            bool ready = IsSelectedProviderSaved() ||
-                         (_provider != LLMProviderChoice.Custom && _pendingApiKey.Trim().Length >= 6);
-            primaryBtn.Content = ready ? "Continue" : "Skip for now";
-            primaryBtn.Opacity = ready ? 1.0 : 0.78;
-        }
 
         if (_provider == LLMProviderChoice.Custom)
         {
             var urlLabel = new WpfControls.TextBlock { Text = "Endpoint URL", FontSize = 11.5, Foreground = WpfHelpers.TextSecondaryBrush, Margin = new Wpf.Thickness(0, 18, 0, 5) };
             var (urlCont, urlBox, _) = WpfHelpers.MakeDarkTextBox("http://127.0.0.1:11434/v1", _localUrl, fontSize: 12.5, height: 36);
-            urlBox.TextChanged += (_, _) => { _localUrl = urlBox.Text; RefreshPrimaryLabel(); };
+            urlBox.TextChanged += (_, _) => { _localUrl = urlBox.Text; RefreshProviderStepVisuals(); };
 
             var modelLabel = new WpfControls.TextBlock { Text = "Model ID", FontSize = 11.5, Foreground = WpfHelpers.TextSecondaryBrush, Margin = new Wpf.Thickness(0, 12, 0, 5) };
             var (modelCont, modelBox, _) = WpfHelpers.MakeDarkTextBox("qwen2.5vl:7b", _localModel, fontSize: 12.5, height: 36);
-            modelBox.TextChanged += (_, _) => { _localModel = modelBox.Text; RefreshPrimaryLabel(); };
+            modelBox.TextChanged += (_, _) => { _localModel = modelBox.Text; RefreshProviderStepVisuals(); };
 
             stack.Children.Add(urlLabel);
             stack.Children.Add(urlCont);
@@ -397,11 +431,27 @@ internal sealed class OnboardingWindow : Wpf.Window
         }
         else
         {
-            string name = _provider == LLMProviderChoice.Anthropic ? "Anthropic" : "OpenAI";
-            string ph = _provider == LLMProviderChoice.Anthropic ? "sk-ant-api03-..." : "sk-proj-...";
-            string hint = _provider == LLMProviderChoice.Anthropic
-                ? "Recommended. Benson is tuned for Claude Haiku 5.5."
-                : "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5.";
+            string name = _provider switch
+            {
+                LLMProviderChoice.Anthropic => "Anthropic",
+                LLMProviderChoice.OpenAI => "OpenAI",
+                LLMProviderChoice.OpenRouter => "OpenRouter",
+                _ => "Provider"
+            };
+            string ph = _provider switch
+            {
+                LLMProviderChoice.Anthropic => "sk-ant-api03-...",
+                LLMProviderChoice.OpenAI => "sk-proj-...",
+                LLMProviderChoice.OpenRouter => "sk-or-v1-...",
+                _ => "API key"
+            };
+            string hint = _provider switch
+            {
+                LLMProviderChoice.Anthropic => "Recommended. Benson is tuned for Claude Haiku 5.5.",
+                LLMProviderChoice.OpenAI => "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5.",
+                LLMProviderChoice.OpenRouter => "Defaults to anthropic/claude-haiku-5.5. Change models anytime in Settings.",
+                _ => string.Empty
+            };
 
             stack.Children.Add(new WpfControls.TextBlock
             {
@@ -427,10 +477,17 @@ internal sealed class OnboardingWindow : Wpf.Window
             {
                 var (pbCont, pb, _) = WpfHelpers.MakeDarkPasswordBox(ph, fontSize: 12.5, height: 38);
                 pb.FontFamily = WpfHelpers.MonoFont;
+                _providerKeyBox = pb;
                 pb.PasswordChanged += (_, _) =>
                 {
                     _pendingApiKey = pb.Password ?? string.Empty;
-                    RefreshPrimaryLabel();
+                    if (_allowContinueDespiteKeyProblem || _keyError is not null || _isValidatingKey)
+                    {
+                        CancelKeyValidation();
+                        _allowContinueDespiteKeyProblem = false;
+                        _keyError = null;
+                    }
+                    RefreshProviderStepVisuals();
                 };
                 stack.Children.Add(pbCont);
             }
@@ -445,17 +502,16 @@ internal sealed class OnboardingWindow : Wpf.Window
             });
         }
 
-        if (!string.IsNullOrEmpty(_keyError))
+        _providerErrorText = new WpfControls.TextBlock
         {
-            stack.Children.Add(new WpfControls.TextBlock
-            {
-                Text = _keyError,
-                FontSize = 11.5,
-                Foreground = WpfHelpers.AccentAmberBrush,
-                TextWrapping = Wpf.TextWrapping.Wrap,
-                Margin = new Wpf.Thickness(0, 10, 0, 0)
-            });
-        }
+            Text = _keyError ?? string.Empty,
+            FontSize = 11.5,
+            Foreground = WpfHelpers.AccentAmberBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(0, 10, 0, 0),
+            Visibility = string.IsNullOrEmpty(_keyError) ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible
+        };
+        stack.Children.Add(_providerErrorText);
 
         WpfControls.Grid.SetRow(stack, 0);
         grid.Children.Add(stack);
@@ -468,12 +524,62 @@ internal sealed class OnboardingWindow : Wpf.Window
             Foreground = WpfHelpers.TextMutedBrush,
             Margin = new Wpf.Thickness(0, 0, 0, 14)
         });
-        primaryBtn = MakePrimaryPill(alreadySaved ? "Continue" : "Skip for now", CommitProviderAndContinue, highlighted: true);
-        primaryBtn.Opacity = alreadySaved ? 1.0 : 0.78;
-        footerStack.Children.Add(MakeFooterRow(() => GoTo(0), primaryBtn, out _));
+        _providerPrimaryBtn = MakePrimaryPill(alreadySaved ? "Continue" : "Skip for now", CommitProviderAndContinue, highlighted: true);
+        footerStack.Children.Add(MakeFooterRow(() =>
+        {
+            if (_isValidatingKey) return;
+            CancelKeyValidation();
+            GoTo(0);
+        }, _providerPrimaryBtn, out _providerBackBtn));
         WpfControls.Grid.SetRow(footerStack, 1);
         grid.Children.Add(footerStack);
+
+        RefreshProviderStepVisuals();
         return grid;
+    }
+
+    private void RefreshProviderStepVisuals()
+    {
+        if (_providerErrorText is not null)
+        {
+            _providerErrorText.Text = _keyError ?? string.Empty;
+            _providerErrorText.Visibility = string.IsNullOrWhiteSpace(_keyError)
+                ? Wpf.Visibility.Collapsed
+                : Wpf.Visibility.Visible;
+        }
+
+        foreach (var b in _providerTabBtns)
+            b.IsEnabled = !_isValidatingKey;
+
+        if (_providerKeyBox is not null)
+            _providerKeyBox.IsEnabled = !_isValidatingKey;
+
+        if (_providerBackBtn is not null)
+            _providerBackBtn.IsEnabled = !_isValidatingKey;
+
+        if (_providerPrimaryBtn is not null)
+        {
+            bool ready = IsSelectedProviderSaved() ||
+                         (_provider != LLMProviderChoice.Custom && _pendingApiKey.Trim().Length >= 6);
+            if (_isValidatingKey)
+            {
+                _providerPrimaryBtn.Content = "Checking key...";
+                _providerPrimaryBtn.IsEnabled = false;
+                _providerPrimaryBtn.Opacity = 0.72;
+            }
+            else if (_allowContinueDespiteKeyProblem)
+            {
+                _providerPrimaryBtn.Content = "Continue anyway";
+                _providerPrimaryBtn.IsEnabled = true;
+                _providerPrimaryBtn.Opacity = 1.0;
+            }
+            else
+            {
+                _providerPrimaryBtn.Content = ready ? "Continue" : "Skip for now";
+                _providerPrimaryBtn.IsEnabled = true;
+                _providerPrimaryBtn.Opacity = ready ? 1.0 : 0.78;
+            }
+        }
     }
 
     private bool IsSelectedProviderSaved()
@@ -482,6 +588,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         {
             LLMProviderChoice.Anthropic => _state.HasAnthropicKey,
             LLMProviderChoice.OpenAI => _state.HasOpenAIKey,
+            LLMProviderChoice.OpenRouter => _state.HasOpenRouterKey,
             LLMProviderChoice.Custom =>
                 !string.IsNullOrWhiteSpace(_localModel) &&
                 CustomOpenAIClient.ResolvedEndpointUrl(_localUrl) is { } uri &&
@@ -492,32 +599,133 @@ internal sealed class OnboardingWindow : Wpf.Window
 
     private void CommitProviderAndContinue()
     {
-        _keyError = null;
-        if (_provider is LLMProviderChoice.Anthropic or LLMProviderChoice.OpenAI)
+        if (_isValidatingKey) return;
+
+        if (_provider is LLMProviderChoice.Anthropic or LLMProviderChoice.OpenAI or LLMProviderChoice.OpenRouter)
         {
-            string trimmed = _pendingApiKey.Trim();
-            if (trimmed.Length > 0)
+            string trimmed = (_providerKeyBox?.Password ?? _pendingApiKey).Trim();
+            if (trimmed.Length == 0)
             {
-                var acct = _provider == LLMProviderChoice.Anthropic ? SecretAccount.Anthropic : SecretAccount.OpenAI;
-                if (!_secrets.Save(trimmed, acct))
+                if (IsSelectedProviderSaved())
                 {
-                    _keyError = "Could not save API key to Windows Credential Manager.";
-                    RenderStep();
-                    return;
+                    _state.ProviderChoice = _provider;
                 }
-                _pendingApiKey = string.Empty;
-                _state.RefreshSecretStatus();
+                _onRefreshPermissions();
+                GoTo(2);
+                return;
             }
-            _state.ProviderChoice = _provider;
+
+            if (_allowContinueDespiteKeyProblem)
+            {
+                if (!SaveProviderKeyAndAdvance(_provider, trimmed))
+                    RefreshProviderStepVisuals();
+                return;
+            }
+
+            StartLiveKeyValidation(_provider, trimmed);
+            return;
         }
-        else
-        {
-            if (!string.IsNullOrWhiteSpace(_localUrl)) _state.CustomBaseUrl = _localUrl.Trim();
-            if (!string.IsNullOrWhiteSpace(_localModel)) _state.CustomModelId = _localModel.Trim();
-            if (IsSelectedProviderSaved()) _state.ProviderChoice = LLMProviderChoice.Custom;
-        }
+
+        _keyError = null;
+        if (!string.IsNullOrWhiteSpace(_localUrl)) _state.CustomBaseUrl = _localUrl.Trim();
+        if (!string.IsNullOrWhiteSpace(_localModel)) _state.CustomModelId = _localModel.Trim();
+        if (IsSelectedProviderSaved()) _state.ProviderChoice = LLMProviderChoice.Custom;
         _onRefreshPermissions();
         GoTo(2);
+    }
+
+    private void StartLiveKeyValidation(LLMProviderChoice provider, string trimmedKey)
+    {
+        CancelKeyValidation();
+        int gen = ++_validationGeneration;
+        var cts = new CancellationTokenSource();
+        _validationCts = cts;
+        _isValidatingKey = true;
+        _keyError = null;
+        _allowContinueDespiteKeyProblem = false;
+        RefreshProviderStepVisuals();
+
+        var target = provider switch
+        {
+            LLMProviderChoice.Anthropic => ApiKeyValidationTarget.Anthropic,
+            LLMProviderChoice.OpenAI => ApiKeyValidationTarget.OpenAI,
+            LLMProviderChoice.OpenRouter => ApiKeyValidationTarget.OpenRouter,
+            _ => ApiKeyValidationTarget.Anthropic
+        };
+
+        _ = Task.Run(async () =>
+        {
+            ApiKeyCheckResult result;
+            try
+            {
+                result = await ApiKeyValidator.ValidateAsync(target, trimmedKey, ct: cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                result = ApiKeyCheckResult.Inconclusive("network error");
+            }
+
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_closed || gen != _validationGeneration) return;
+                _isValidatingKey = false;
+
+                // Never discard a key the user edited while a check was finishing.
+                string latestKey = (_providerKeyBox?.Password ?? _pendingApiKey).Trim();
+                if (!string.Equals(latestKey, trimmedKey, StringComparison.Ordinal))
+                {
+                    _allowContinueDespiteKeyProblem = false;
+                    _keyError = null;
+                    RefreshProviderStepVisuals();
+                    return;
+                }
+
+                if (result.IsProblem)
+                {
+                    _allowContinueDespiteKeyProblem = true;
+                    _keyError = result.Status == ApiKeyCheckStatus.NoCredits
+                        ? "Key accepted, but this account has no credits. Add credits, or click Continue anyway."
+                        : "The provider rejected this API key. Check for a typo, or click Continue anyway.";
+                    RefreshProviderStepVisuals();
+                    return;
+                }
+
+                if (!SaveProviderKeyAndAdvance(provider, latestKey))
+                {
+                    RefreshProviderStepVisuals();
+                }
+            });
+        });
+    }
+
+    private bool SaveProviderKeyAndAdvance(LLMProviderChoice provider, string trimmedKey)
+    {
+        var acct = provider switch
+        {
+            LLMProviderChoice.Anthropic => SecretAccount.Anthropic,
+            LLMProviderChoice.OpenAI => SecretAccount.OpenAI,
+            LLMProviderChoice.OpenRouter => SecretAccount.OpenRouter,
+            _ => SecretAccount.Anthropic
+        };
+
+        if (!_secrets.Save(trimmedKey, acct))
+        {
+            _keyError = "Could not save API key to Windows Credential Manager.";
+            return false;
+        }
+
+        _pendingApiKey = string.Empty;
+        _allowContinueDespiteKeyProblem = false;
+        _keyError = null;
+        _state.RefreshSecretStatus();
+        _state.ProviderChoice = provider;
+        _onRefreshPermissions();
+        GoTo(2);
+        return true;
     }
 
     private Wpf.UIElement BuildVoicePackStep()
@@ -528,8 +736,8 @@ internal sealed class OnboardingWindow : Wpf.Window
 
         var stack = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 12, 0, 0) };
         stack.Children.Add(MakeStepHeader(
-            "Download voice pack",
-            "Required once for accurate speech recognition and noise filtering."));
+            "Voice & microphone",
+            "Benson downloads the voice pack in the background so you can start right away."));
 
         var sileroRow = MakeModelRow(
             "Smart Speech Detection (Silero VAD)",
@@ -689,12 +897,24 @@ internal sealed class OnboardingWindow : Wpf.Window
         micGrid.Children.Add(micBtn);
         stack.Children.Add(WpfHelpers.MakeRoundedBorder(micGrid, cornerRadius: 11, background: CardBrush, borderBrush: CardBorderBrush, borderThickness: 0.8, padding: new Wpf.Thickness(12, 6, 10, 6)));
 
+        _voiceProgressBar = new WpfControls.ProgressBar
+        {
+            Height = 5,
+            IsIndeterminate = true,
+            Foreground = WpfHelpers.AccentBlueBrush,
+            Background = WpfHelpers.HexBrush("#22FFFFFF"),
+            BorderThickness = new Wpf.Thickness(0),
+            Margin = new Wpf.Thickness(0, 10, 0, 0),
+            Visibility = Wpf.Visibility.Collapsed
+        };
+        stack.Children.Add(_voiceProgressBar);
+
         _downloadErrorText = new WpfControls.TextBlock
         {
             FontSize = 11.5,
             Foreground = WpfHelpers.AccentAmberBrush,
             TextWrapping = Wpf.TextWrapping.Wrap,
-            Margin = new Wpf.Thickness(0, 10, 0, 0),
+            Margin = new Wpf.Thickness(0, 8, 0, 0),
             Visibility = Wpf.Visibility.Collapsed
         };
         stack.Children.Add(_downloadErrorText);
@@ -703,13 +923,13 @@ internal sealed class OnboardingWindow : Wpf.Window
         grid.Children.Add(stack);
 
         var footerStack = new WpfControls.StackPanel();
-        _voicePrimaryBtn = MakePrimaryPill("Download & Continue", OnVoicePrimaryClicked, highlighted: true);
+        _voicePrimaryBtn = MakePrimaryPill("Finish & Download in Background", OnVoicePrimaryClicked, highlighted: true);
         Action? backAction = _initialStep == 0 ? () => GoTo(1) : null;
         footerStack.Children.Add(MakeFooterRow(backAction, _voicePrimaryBtn, out _voiceBackBtn));
 
         _voiceFallbackBtn = WpfHelpers.MakeModernButton(
-            content: "Continue with lighter voice for now",
-            onClick: () => CompleteVoiceSetup(fallbackOffline: true),
+            content: "Download now while keeping this window open",
+            onClick: () => _ = DownloadVoicePackAsync(),
             cornerRadius: 6,
             padding: new Wpf.Thickness(6, 4, 6, 4),
             background: WpfHelpers.TransparentBrush,
@@ -795,19 +1015,21 @@ internal sealed class OnboardingWindow : Wpf.Window
                 : Wpf.Visibility.Visible;
         }
 
+        if (_voiceProgressBar is not null)
+        {
+            _voiceProgressBar.Visibility = busy ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        }
+
         if (_voicePrimaryBtn is not null)
         {
-            _voicePrimaryBtn.Content = busy
-                ? "Downloading\u2026"
-                : ready
-                    ? "Finish Setup"
-                    : _downloadFailed
-                        ? "Retry Download"
-                        : (_useCloudStt ? "Download & Continue (~2 MB)" : "Download & Continue");
-            _voicePrimaryBtn.IsEnabled = !busy && keyOk;
-            bool highlight = !busy && keyOk;
-            _voicePrimaryBtn.Background = highlight ? PrimaryBgBrush : MutedBgBrush;
-            _voicePrimaryBtn.Foreground = highlight ? PrimaryFgBrush : MutedFgBrush;
+            _voicePrimaryBtn.Content = ready
+                ? "Finish Setup"
+                : busy
+                    ? "Finish (Continue in Background)"
+                    : "Finish & Download in Background";
+            _voicePrimaryBtn.IsEnabled = keyOk;
+            _voicePrimaryBtn.Background = keyOk ? PrimaryBgBrush : MutedBgBrush;
+            _voicePrimaryBtn.Foreground = keyOk ? PrimaryFgBrush : MutedFgBrush;
         }
 
         if (_voiceBackBtn is not null) _voiceBackBtn.IsEnabled = !busy;
@@ -815,7 +1037,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         foreach (var b in _parakeetChoiceBtns) b.IsEnabled = !busy;
         if (_voiceFallbackBtn is not null)
         {
-            _voiceFallbackBtn.Visibility = _downloadFailed && !busy && !ready
+            _voiceFallbackBtn.Visibility = !ready && !busy && keyOk
                 ? Wpf.Visibility.Visible
                 : Wpf.Visibility.Collapsed;
         }
@@ -823,12 +1045,66 @@ internal sealed class OnboardingWindow : Wpf.Window
 
     private void OnVoicePrimaryClicked()
     {
-        if (AreRequiredModelsInstalled())
+        if (!SaveVoicePreferencesAndMarkCompleted())
         {
-            CompleteVoiceSetup(fallbackOffline: false);
             return;
         }
-        _ = DownloadVoicePackAsync();
+
+        if (!AreRequiredModelsInstalled())
+        {
+            BackgroundVoiceDownloadRequested = true;
+            if (_onStartBackgroundVoiceDownload is not null)
+            {
+                _onStartBackgroundVoiceDownload();
+            }
+            else if (!_isDownloading)
+            {
+                _ = StartVoicePackDownloadFireAndForgetAsync();
+            }
+        }
+
+        GoTo(3);
+    }
+
+    private bool SaveVoicePreferencesAndMarkCompleted()
+    {
+        if (_useCloudStt && _cloudStt == STTProviderMode.Groq && !_state.HasGroqKey)
+        {
+            string trimmed = _pendingGroqKey.Trim();
+            if (trimmed.Length > 0)
+            {
+                if (!_secrets.Save(trimmed, SecretAccount.Groq))
+                {
+                    _downloadError = "Could not save Groq API key to Windows Credential Manager.";
+                    RefreshVoiceStepVisuals();
+                    return false;
+                }
+                _pendingGroqKey = string.Empty;
+                _state.RefreshSecretStatus();
+            }
+        }
+
+        _state.UseSileroVad = true;
+        _state.SttMode = _useCloudStt
+            ? _cloudStt
+            : (EarlybirdLocalStt.IsAvailableOnDisk() ? STTProviderMode.Earlybird : STTProviderMode.Parakeet);
+        _state.HasCompletedOnboarding = true;
+        return true;
+    }
+
+    private async Task StartVoicePackDownloadFireAndForgetAsync()
+    {
+        try
+        {
+            var tasks = new List<Task>(2);
+            if (!_state.IsSileroVadInstalled) tasks.Add(_onDownloadSileroVad());
+            if (!_useCloudStt && !_state.IsParakeetInstalled) tasks.Add(_onDownloadParakeet());
+            if (tasks.Count > 0) await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Status note in Settings surfaces any background download error.
+        }
     }
 
     private async Task DownloadVoicePackAsync()
@@ -955,6 +1231,34 @@ internal sealed class OnboardingWindow : Wpf.Window
         tip2.Margin = new Wpf.Thickness(0, 10, 0, 0);
         center.Children.Add(tip1);
         center.Children.Add(tip2);
+        if (BackgroundVoiceDownloadRequested || _state.IsParakeetDownloading || _state.IsSileroVadDownloading)
+        {
+            var dlStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+            dlStack.Children.Add(new WpfControls.TextBlock
+            {
+                Text = "Downloading voice pack in the background...",
+                FontSize = 11.5,
+                Foreground = WpfHelpers.TextSecondaryBrush
+            });
+            dlStack.Children.Add(new WpfControls.ProgressBar
+            {
+                Height = 4,
+                IsIndeterminate = true,
+                Foreground = WpfHelpers.AccentBlueBrush,
+                Background = WpfHelpers.HexBrush("#22FFFFFF"),
+                BorderThickness = new Wpf.Thickness(0),
+                Margin = new Wpf.Thickness(0, 6, 0, 0)
+            });
+            var dlCard = WpfHelpers.MakeRoundedBorder(
+                dlStack,
+                cornerRadius: 10,
+                background: CardBrush,
+                borderBrush: CardBorderBrush,
+                borderThickness: 0.8,
+                padding: new Wpf.Thickness(12, 8, 12, 8));
+            dlCard.Margin = new Wpf.Thickness(0, 10, 0, 0);
+            center.Children.Add(dlCard);
+        }
         WpfControls.Grid.SetRow(center, 0);
         grid.Children.Add(center);
 

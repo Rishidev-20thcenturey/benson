@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Benson.Core.Abstractions;
+using Benson.Core.Audio;
 using Benson.Core.Models;
 using Benson.Core.Networking;
 using Benson.Core.Security;
@@ -149,6 +150,7 @@ public sealed class AppState : INotifyPropertyChanged
     private readonly List<string> _recentLog = [];
     private bool _logFlushPending;
     private CancellationTokenSource? _replyHideCts;
+    private CancellationTokenSource? _errorPillHideCts;
     private CancellationTokenSource? _cursorHideCts;
     private CancellationTokenSource? _undoHideCts;
     private CancellationTokenSource? _drawingsHideCts;
@@ -177,6 +179,9 @@ public sealed class AppState : INotifyPropertyChanged
         _settingsPath = settingsPath;
         _eventsLogPath = eventsLogPath ?? BensonPaths.EventsLogPath;
         _settings = SettingsStore.Load(settingsPath);
+        if (string.IsNullOrWhiteSpace(_settings.OpenRouterModelId))
+            _settings.OpenRouterModelId = OpenRouterCatalog.DefaultModel;
+        _isWakeListeningEnabled = ListeningPersistencePolicy.ResolveInitialListeningEnabled(_settings);
         _isEarlybirdAvailable = earlybirdAvailable;
         if (!earlybirdAvailable && _settings.SttMode == STTProviderMode.Earlybird)
             _settings.SttMode = STTProviderMode.WindowsLocal;
@@ -199,7 +204,52 @@ public sealed class AppState : INotifyPropertyChanged
     public bool IsSessionAwake { get => _isSessionAwake; set => SetField(ref _isSessionAwake, value); }
 
     private bool _isWakeListeningEnabled = true;
-    public bool IsWakeListeningEnabled { get => _isWakeListeningEnabled; set => SetField(ref _isWakeListeningEnabled, value); }
+    public bool IsWakeListeningEnabled
+    {
+        get => _isWakeListeningEnabled;
+        set
+        {
+            if (_isWakeListeningEnabled == value && _settings.ListeningEnabled == value) return;
+            _isWakeListeningEnabled = value;
+            _settings.ListeningEnabled = value;
+            Persist();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ListeningEnabled));
+        }
+    }
+
+    private string? _errorPillLabel;
+    public string? ErrorPillLabel { get => _errorPillLabel; set => SetField(ref _errorPillLabel, value); }
+
+    private bool _pausedByUserTakeover;
+    public bool PausedByUserTakeover { get => _pausedByUserTakeover; set => SetField(ref _pausedByUserTakeover, value); }
+
+    private bool _isListeningPausedForLock;
+    public bool IsListeningPausedForLock { get => _isListeningPausedForLock; set => SetField(ref _isListeningPausedForLock, value); }
+
+    private DateTimeOffset? _openSessionDeadline;
+    public DateTimeOffset? OpenSessionDeadline { get => _openSessionDeadline; set => SetField(ref _openSessionDeadline, value); }
+
+    private double _openSessionDuration;
+    public double OpenSessionDuration { get => _openSessionDuration; set => SetField(ref _openSessionDuration, value); }
+
+    private bool _isReplyError;
+    public bool IsReplyError { get => _isReplyError; private set => SetField(ref _isReplyError, value); }
+
+    private string? _replyActionLabel;
+    public string? ReplyActionLabel { get => _replyActionLabel; set => SetField(ref _replyActionLabel, value); }
+
+    private Action? _replyAction;
+    public Action? ReplyAction { get => _replyAction; set => SetField(ref _replyAction, value); }
+
+    private string? _lastHeardCommand;
+    public string? LastHeardCommand { get => _lastHeardCommand; set => SetField(ref _lastHeardCommand, value); }
+
+    private string? _lastErrorMessage;
+    public string? LastErrorMessage { get => _lastErrorMessage; private set => SetField(ref _lastErrorMessage, value); }
+
+    private DateTimeOffset? _lastErrorAt;
+    public DateTimeOffset? LastErrorAt { get => _lastErrorAt; private set => SetField(ref _lastErrorAt, value); }
 
     private string? _replyText;
     public string? ReplyText { get => _replyText; set => SetField(ref _replyText, value); }
@@ -341,19 +391,34 @@ public sealed class AppState : INotifyPropertyChanged
     // Secret presence flags
     private bool _hasOpenAIKey; public bool HasOpenAIKey { get => _hasOpenAIKey; private set => SetField(ref _hasOpenAIKey, value); }
     private bool _hasAnthropicKey; public bool HasAnthropicKey { get => _hasAnthropicKey; private set => SetField(ref _hasAnthropicKey, value); }
+    private bool _hasOpenRouterKey;
+    public bool HasOpenRouterKey
+    {
+        get => _hasOpenRouterKey;
+        set
+        {
+            if (SetField(ref _hasOpenRouterKey, value))
+            {
+                OnPropertyChanged(nameof(HasAnyPrimaryKey));
+                OnPropertyChanged(nameof(HasUsablePrimaryProvider));
+            }
+        }
+    }
     private bool _hasCustomKey; public bool HasCustomKey { get => _hasCustomKey; private set => SetField(ref _hasCustomKey, value); }
     private bool _hasJevKey; public bool HasJevKey { get => _hasJevKey; private set => SetField(ref _hasJevKey, value); }
     private bool _hasGeminiDecisionKey; public bool HasGeminiDecisionKey { get => _hasGeminiDecisionKey; private set => SetField(ref _hasGeminiDecisionKey, value); }
     private bool _hasGroqKey; public bool HasGroqKey { get => _hasGroqKey; private set => SetField(ref _hasGroqKey, value); }
 
-    public bool HasAnyPrimaryKey => HasAnthropicKey || HasOpenAIKey || HasCustomKey;
+    public bool HasAnyPrimaryKey => HasAnthropicKey || HasOpenAIKey || HasOpenRouterKey || HasCustomKey;
 
     public bool HasKeylessLocalCustomEndpoint =>
         !string.IsNullOrWhiteSpace(CustomModelId) &&
         CustomOpenAIClient.ResolvedEndpointUrl(CustomBaseUrl) is { } uri &&
         CustomOpenAIClient.IsLocalEndpoint(uri);
 
-    public bool HasUsablePrimaryProvider => HasAnyPrimaryKey || HasKeylessLocalCustomEndpoint;
+    public bool HasUsablePrimaryProvider => ProviderChoice == LLMProviderChoice.OpenRouter
+        ? HasOpenRouterKey
+        : (HasAnthropicKey || HasOpenAIKey || HasCustomKey || HasKeylessLocalCustomEndpoint);
 
     /// <summary>
     /// Returns true when required default voice-pack models are still missing for the chosen STT mode.
@@ -395,10 +460,13 @@ public sealed class AppState : INotifyPropertyChanged
     {
         HasOpenAIKey = _secrets.Exists(SecretAccount.OpenAI);
         HasAnthropicKey = _secrets.Exists(SecretAccount.Anthropic);
+        HasOpenRouterKey = _secrets.Exists(SecretAccount.OpenRouter);
         HasCustomKey = _secrets.Exists(SecretAccount.Custom);
         HasJevKey = _secrets.Exists(SecretAccount.Jev);
         HasGeminiDecisionKey = _secrets.Exists(SecretAccount.GeminiDecision);
         HasGroqKey = _secrets.Exists(SecretAccount.Groq);
+        OnPropertyChanged(nameof(HasAnyPrimaryKey));
+        OnPropertyChanged(nameof(HasUsablePrimaryProvider));
     }
 
     // Persisted preferences
@@ -410,7 +478,20 @@ public sealed class AppState : INotifyPropertyChanged
         }
     }
 
-    public LLMProviderChoice ProviderChoice { get => _settings.ProviderChoice; set { if (_settings.ProviderChoice != value) { _settings.ProviderChoice = value; Persist(); OnPropertyChanged(); } } }
+    public LLMProviderChoice ProviderChoice
+    {
+        get => _settings.ProviderChoice;
+        set
+        {
+            if (_settings.ProviderChoice != value)
+            {
+                _settings.ProviderChoice = value;
+                Persist();
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(HasUsablePrimaryProvider));
+            }
+        }
+    }
     public ReasoningEffortLevel ReasoningEffort { get => _settings.ReasoningEffort; set { if (_settings.ReasoningEffort != value) { _settings.ReasoningEffort = value; Persist(); OnPropertyChanged(); } } }
     public string WakeWord { get => _settings.WakeWord; set { var v = string.IsNullOrWhiteSpace(value) ? "benson" : value.Trim(); if (_settings.WakeWord != v) { _settings.WakeWord = v; Persist(); OnPropertyChanged(); } } }
     public bool EnableChimes { get => _settings.EnableChimes; set { if (_settings.EnableChimes != value) { _settings.EnableChimes = value; Persist(); OnPropertyChanged(); } } }
@@ -445,7 +526,21 @@ public sealed class AppState : INotifyPropertyChanged
     public bool BackgroundModeEnabled { get => _settings.BackgroundModeEnabled; set { if (_settings.BackgroundModeEnabled != value) { _settings.BackgroundModeEnabled = value; Persist(); OnPropertyChanged(); } } }
     public bool EnablePrivacyShield { get => _settings.EnablePrivacyShield; set { if (_settings.EnablePrivacyShield != value) { _settings.EnablePrivacyShield = value; Persist(); OnPropertyChanged(); } } }
     public string ExcludedPrivacyApps { get => _settings.ExcludedPrivacyApps; set { if (_settings.ExcludedPrivacyApps != value) { _settings.ExcludedPrivacyApps = value; Persist(); OnPropertyChanged(); } } }
-    public bool EnableShellAndScripts { get => _settings.EnableShellAndScripts; set { if (_settings.EnableShellAndScripts != value) { _settings.EnableShellAndScripts = value; Persist(); OnPropertyChanged(); } } }
+    public bool EnableShellAndScripts
+    {
+        get => _settings.EnableShellAndScripts;
+        set
+        {
+            if (_settings.EnableShellAndScripts != value || _settings.AllowShellCommands != value)
+            {
+                _settings.EnableShellAndScripts = value;
+                _settings.AllowShellCommands = value;
+                Persist();
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(AllowShellCommands));
+            }
+        }
+    }
     public bool EnableBrowserCdp { get => _settings.EnableBrowserCdp; set { if (_settings.EnableBrowserCdp != value) { _settings.EnableBrowserCdp = value; Persist(); OnPropertyChanged(); } } }
     public int CdpPort { get => _settings.CdpPort; set { var c = Math.Clamp(value, 1024, 65535); if (_settings.CdpPort != c) { _settings.CdpPort = c; Persist(); OnPropertyChanged(); } } }
     public bool RequireVoiceConfirmation { get => _settings.RequireVoiceConfirmation; set { if (_settings.RequireVoiceConfirmation != value) { _settings.RequireVoiceConfirmation = value; Persist(); OnPropertyChanged(); } } }
@@ -466,9 +561,118 @@ public sealed class AppState : INotifyPropertyChanged
     public string OpenAIDeepModel { get => _settings.OpenAIDeepModel; set { if (_settings.OpenAIDeepModel != value) { _settings.OpenAIDeepModel = value; Persist(); OnPropertyChanged(); } } }
     public string AnthropicFastModel { get => _settings.AnthropicFastModel; set { if (_settings.AnthropicFastModel != value) { _settings.AnthropicFastModel = value; Persist(); OnPropertyChanged(); } } }
     public string AnthropicDeepModel { get => _settings.AnthropicDeepModel; set { if (_settings.AnthropicDeepModel != value) { _settings.AnthropicDeepModel = value; Persist(); OnPropertyChanged(); } } }
-    public string CustomBaseUrl { get => _settings.CustomBaseUrl; set { if (_settings.CustomBaseUrl != value) { _settings.CustomBaseUrl = value; Persist(); OnPropertyChanged(); } } }
-    public string CustomModelId { get => _settings.CustomModelId; set { if (_settings.CustomModelId != value) { _settings.CustomModelId = value; Persist(); OnPropertyChanged(); } } }
+    public string CustomBaseUrl
+    {
+        get => _settings.CustomBaseUrl;
+        set
+        {
+            if (_settings.CustomBaseUrl != value)
+            {
+                _settings.CustomBaseUrl = value;
+                Persist();
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(HasKeylessLocalCustomEndpoint));
+                OnPropertyChanged(nameof(HasUsablePrimaryProvider));
+            }
+        }
+    }
+    public string CustomModelId
+    {
+        get => _settings.CustomModelId;
+        set
+        {
+            if (_settings.CustomModelId != value)
+            {
+                _settings.CustomModelId = value;
+                Persist();
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(HasKeylessLocalCustomEndpoint));
+                OnPropertyChanged(nameof(HasUsablePrimaryProvider));
+            }
+        }
+    }
     public ModelCoordinateSpace CustomCoordinateSpace { get => _settings.CustomCoordinateSpace; set { if (_settings.CustomCoordinateSpace != value) { _settings.CustomCoordinateSpace = value; Persist(); OnPropertyChanged(); } } }
+
+    public string OpenRouterModelId
+    {
+        get => string.IsNullOrWhiteSpace(_settings.OpenRouterModelId) ? OpenRouterCatalog.DefaultModel : _settings.OpenRouterModelId;
+        set
+        {
+            var v = string.IsNullOrWhiteSpace(value) ? OpenRouterCatalog.DefaultModel : value.Trim();
+            if (_settings.OpenRouterModelId != v) { _settings.OpenRouterModelId = v; Persist(); OnPropertyChanged(); }
+        }
+    }
+    public bool HighResScreenshots { get => _settings.HighResScreenshots; set { if (_settings.HighResScreenshots != value) { _settings.HighResScreenshots = value; Persist(); OnPropertyChanged(); } } }
+    public bool UseOpenAITerraForVision { get => _settings.UseOpenAITerraForVision; set { if (_settings.UseOpenAITerraForVision != value) { _settings.UseOpenAITerraForVision = value; Persist(); OnPropertyChanged(); } } }
+    public bool EnableAnthropicWebSearch { get => _settings.EnableAnthropicWebSearch; set { if (_settings.EnableAnthropicWebSearch != value) { _settings.EnableAnthropicWebSearch = value; Persist(); OnPropertyChanged(); } } }
+    public string? SelectedAudioInputDeviceId
+    {
+        get => _settings.SelectedAudioInputDeviceId;
+        set
+        {
+            var v = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            if (_settings.SelectedAudioInputDeviceId != v) { _settings.SelectedAudioInputDeviceId = v; Persist(); OnPropertyChanged(); }
+        }
+    }
+    public bool PreferBuiltInMicOverBluetooth { get => _settings.PreferBuiltInMicOverBluetooth; set { if (_settings.PreferBuiltInMicOverBluetooth != value) { _settings.PreferBuiltInMicOverBluetooth = value; Persist(); OnPropertyChanged(); } } }
+    public bool ShowDeveloperControls { get => _settings.ShowDeveloperControls; set { if (_settings.ShowDeveloperControls != value) { _settings.ShowDeveloperControls = value; Persist(); OnPropertyChanged(); } } }
+    public bool AllowShellCommands
+    {
+        get => _settings.AllowShellCommands && _settings.EnableShellAndScripts;
+        set
+        {
+            if (_settings.AllowShellCommands != value || _settings.EnableShellAndScripts != value)
+            {
+                _settings.AllowShellCommands = value;
+                _settings.EnableShellAndScripts = value;
+                Persist();
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(EnableShellAndScripts));
+            }
+        }
+    }
+    public bool ConfirmSends { get => _settings.ConfirmSends; set { if (_settings.ConfirmSends != value) { _settings.ConfirmSends = value; Persist(); OnPropertyChanged(); } } }
+    public bool GuardUnrequestedLinks { get => _settings.GuardUnrequestedLinks; set { if (_settings.GuardUnrequestedLinks != value) { _settings.GuardUnrequestedLinks = value; Persist(); OnPropertyChanged(); } } }
+    public bool ListeningEnabled
+    {
+        get => _settings.ListeningEnabled;
+        set
+        {
+            if (_settings.ListeningEnabled != value || _isWakeListeningEnabled != value)
+            {
+                _settings.ListeningEnabled = value;
+                _isWakeListeningEnabled = value;
+                Persist();
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IsWakeListeningEnabled));
+            }
+        }
+    }
+    public string CompletionCheckMode
+    {
+        get => string.IsNullOrWhiteSpace(_settings.CompletionCheckMode) ? "local" : _settings.CompletionCheckMode;
+        set
+        {
+            var v = string.IsNullOrWhiteSpace(value) ? "local" : value.Trim();
+            if (_settings.CompletionCheckMode != v) { _settings.CompletionCheckMode = v; Persist(); OnPropertyChanged(); }
+        }
+    }
+    public string StatusPillPlacement
+    {
+        get => string.IsNullOrWhiteSpace(_settings.StatusPillPlacement) ? "topCenter" : _settings.StatusPillPlacement;
+        set
+        {
+            var v = string.IsNullOrWhiteSpace(value) ? "topCenter" : value.Trim();
+            if (_settings.StatusPillPlacement != v) { _settings.StatusPillPlacement = v; Persist(); OnPropertyChanged(); }
+        }
+    }
+    public bool ScreenshotEveryTurn { get => _settings.ScreenshotEveryTurn; set { if (_settings.ScreenshotEveryTurn != value) { _settings.ScreenshotEveryTurn = value; Persist(); OnPropertyChanged(); } } }
+    public bool SnapNearMissClicks { get => _settings.SnapNearMissClicks; set { if (_settings.SnapNearMissClicks != value) { _settings.SnapNearMissClicks = value; Persist(); OnPropertyChanged(); } } }
+    public bool NumberedMarksForCustomModels { get => _settings.NumberedMarksForCustomModels; set { if (_settings.NumberedMarksForCustomModels != value) { _settings.NumberedMarksForCustomModels = value; Persist(); OnPropertyChanged(); } } }
+    public bool UseDeepEscalation { get => _settings.UseDeepEscalation; set { if (_settings.UseDeepEscalation != value) { _settings.UseDeepEscalation = value; Persist(); OnPropertyChanged(); } } }
+    public bool UseLocalAddresseeFilter { get => _settings.UseLocalAddresseeFilter; set { if (_settings.UseLocalAddresseeFilter != value) { _settings.UseLocalAddresseeFilter = value; Persist(); OnPropertyChanged(); } } }
+    public bool RequireWakeWordDuringMedia { get => _settings.RequireWakeWordDuringMedia; set { if (_settings.RequireWakeWordDuringMedia != value) { _settings.RequireWakeWordDuringMedia = value; Persist(); OnPropertyChanged(); } } }
+    public bool PauseListeningWhenLocked { get => _settings.PauseListeningWhenLocked; set { if (_settings.PauseListeningWhenLocked != value) { _settings.PauseListeningWhenLocked = value; Persist(); OnPropertyChanged(); } } }
 
     public HashSet<string> ExcludedAppNameSet() => EnablePrivacyShield
         ? PrivacyAppPolicy.ParseExcludedAppNames(ExcludedPrivacyApps)
@@ -531,10 +735,81 @@ public sealed class AppState : INotifyPropertyChanged
         if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
     }
 
-    public void ShowReply(string text, double autoHideAfter = 6.0, bool speak = true, PointD? anchor = null, RectD? avoidRect = null)
+    public void DismissErrorPill()
+    {
+        _errorPillHideCts?.Cancel();
+        ErrorPillLabel = null;
+        if (Phase == JarvisPhase.Error)
+            Phase = JarvisPhase.Sleeping;
+    }
+
+    public void ShowErrorPill(string label, double autoHideAfter = 8.0)
+    {
+        var clean = PrivacyRedactor.RedactText(label).Trim();
+        ErrorPillLabel = clean.Length == 0 ? "Error" : clean;
+        Phase = JarvisPhase.Error;
+        ScheduleErrorPillAutoHide(ErrorPillLabel, Math.Max(0.05, autoHideAfter));
+    }
+
+    private void ScheduleErrorPillAutoHide(string expectedLabel, double delaySeconds)
+    {
+        _errorPillHideCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _errorPillHideCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested && ErrorPillLabel == expectedLabel)
+                {
+                    ErrorPillLabel = null;
+                    if (Phase == JarvisPhase.Error)
+                        Phase = JarvisPhase.Sleeping;
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    public void ShowReply(
+        string text,
+        double autoHideAfter = 6.0,
+        bool speak = true,
+        PointD? anchor = null,
+        RectD? avoidRect = null,
+        bool isError = false,
+        string? actionLabel = null,
+        Action? action = null)
     {
         var clean = PrivacyRedactor.RedactText(text).Trim();
         if (clean.Length == 0) return;
+
+        bool invitesAnswer = ShortAnswerWindow.ReplyInvitesAnswer(clean);
+        string display = clean;
+        if ((isError || invitesAnswer) &&
+            !string.IsNullOrWhiteSpace(_lastHeardCommand) &&
+            !display.Contains("Heard:", StringComparison.OrdinalIgnoreCase))
+        {
+            var heard = PrivacyRedactor.RedactText(_lastHeardCommand).Trim();
+            if (heard.Length > 0)
+            {
+                if (heard.Length > 100) heard = heard[..100] + "...";
+                display = $"{display}\nHeard: \"{heard}\"";
+            }
+        }
+
+        if (isError)
+        {
+            _errorPillHideCts?.Cancel();
+            LastErrorMessage = clean;
+            LastErrorAt = DateTimeOffset.UtcNow;
+        }
+        else
+        {
+            _errorPillHideCts?.Cancel();
+            ErrorPillLabel = null;
+        }
 
         bool wasStreaming = IsReplyStreaming;
         if (!wasStreaming && RegionLuminanceSampler is not null)
@@ -546,9 +821,17 @@ public sealed class AppState : INotifyPropertyChanged
             if (luma.HasValue) ReplyUseLightSurface = luma.Value < 0.44;
         }
         IsReplyStreaming = false;
+        IsReplyError = isError;
+        ReplyActionLabel = string.IsNullOrWhiteSpace(actionLabel) ? null : actionLabel.Trim();
+        ReplyAction = action;
         ReplyAnchorPoint = anchor;
         ReplyAvoidRect = avoidRect;
-        ReplyText = clean;
+        ReplyText = display;
+
+        if (invitesAnswer)
+            ShortAnswerWindow.Open(Math.Max(autoHideAfter, 15.0));
+        else
+            ShortAnswerWindow.Close();
 
         if (speak && VoiceReplyChoice != DarianVoiceChoice.Off)
             ReplySpeakRequested?.Invoke(clean, EnableTtsBargeIn);
@@ -564,7 +847,14 @@ public sealed class AppState : INotifyPropertyChanged
             _replyHideCts?.Cancel();
             return;
         }
-        ScheduleReplyAutoHide(clean, effective);
+        ScheduleReplyAutoHide(display, effective, isError);
+    }
+
+    public void InvokeReplyAction()
+    {
+        var act = ReplyAction;
+        HideReply();
+        try { act?.Invoke(); } catch { }
     }
 
     public void SetReplyHoverPaused(bool paused)
@@ -578,11 +868,11 @@ public sealed class AppState : INotifyPropertyChanged
         else if (!IsReplyStreaming && ReplyText is { Length: > 0 } current)
         {
             double resume = Math.Clamp(_lastReplyAutoHideSeconds * 0.6, 2.5, 6.0);
-            ScheduleReplyAutoHide(current, resume);
+            ScheduleReplyAutoHide(current, resume, IsReplyError);
         }
     }
 
-    private void ScheduleReplyAutoHide(string expectedText, double delaySeconds)
+    private void ScheduleReplyAutoHide(string expectedText, double delaySeconds, bool isError = false)
     {
         _replyHideCts?.Cancel();
         var cts = new CancellationTokenSource();
@@ -597,6 +887,16 @@ public sealed class AppState : INotifyPropertyChanged
                     ReplyText = null;
                     ReplyAnchorPoint = null;
                     ReplyAvoidRect = null;
+                    ReplyActionLabel = null;
+                    ReplyAction = null;
+                    IsReplyError = false;
+                    ShortAnswerWindow.Close();
+                    if (isError)
+                    {
+                        ErrorPillLabel = null;
+                        if (Phase == JarvisPhase.Error)
+                            Phase = JarvisPhase.Sleeping;
+                    }
                 }
             }
             catch (OperationCanceledException) { }
@@ -606,11 +906,18 @@ public sealed class AppState : INotifyPropertyChanged
     public void HideReply()
     {
         _replyHideCts?.Cancel();
+        bool wasError = IsReplyError;
         _isReplyHoverPaused = false;
         IsReplyStreaming = false;
+        IsReplyError = false;
         ReplyText = null;
         ReplyAnchorPoint = null;
         ReplyAvoidRect = null;
+        ReplyActionLabel = null;
+        ReplyAction = null;
+        ShortAnswerWindow.Close();
+        if (wasError)
+            DismissErrorPill();
     }
 
     public void DismissReply() => HideReply();

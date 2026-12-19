@@ -22,7 +22,8 @@ public sealed record PendingConfirmation(
     string Reason,
     string CommandPreview,
     RectD? TargetRect = null,
-    bool AllowSessionRemember = true);
+    bool AllowSessionRemember = true,
+    double? AutoProceedSeconds = null);
 
 public sealed record PermissionStatus(
     bool Microphone = false,
@@ -125,9 +126,12 @@ public sealed record SafetyRisk(
     bool HardBlocked = false,
     RectD? TargetRect = null,
     bool AllowSessionRemember = true,
-    string? FullPayload = null)
+    string? FullPayload = null,
+    double? AutoProceedSeconds = null,
+    bool IgnoresGlobalToggle = false)
 {
     public bool AllowSessionRemember { get; init; } = !HardBlocked && AllowSessionRemember;
+    public double? AutoProceedSeconds { get; init; } = HardBlocked ? null : AutoProceedSeconds;
     public SafetyRisk WithTargetRect(RectD? rect) => this with { TargetRect = rect ?? TargetRect };
 }
 
@@ -139,7 +143,11 @@ public sealed record AXNodeSnapshot(
     int X,
     int Y,
     int W,
-    int H)
+    int H,
+    bool IsFocused = false,
+    bool? IsEnabled = null,
+    bool? IsSelected = null,
+    bool? IsExpanded = null)
 {
     public PointD Center => new(X + W * 0.5, Y + H * 0.5);
     public RectD Frame => new(X, Y, W, H);
@@ -155,6 +163,11 @@ public sealed record AXNodeSnapshot(
             if (safeV.Length > 40) safeV = safeV[..40];
             valPart = $" val=\"{safeV}\"";
         }
+        var statePart = string.Empty;
+        if (IsFocused) statePart += " *focused";
+        if (IsEnabled == false) statePart += " [disabled]";
+        if (IsSelected == true) statePart += " [selected]";
+        if (IsExpanded.HasValue) statePart += IsExpanded.Value ? " [expanded]" : " [collapsed]";
         if (imageLogicalBounds is { Width: > 0, Height: > 0 } bounds &&
             imageEncodedSize is { Width: > 0, Height: > 0 } encoded)
         {
@@ -168,13 +181,13 @@ public sealed record AXNodeSnapshot(
                 var py = (int)Math.Round((cy - bounds.Y) * sy);
                 var pw = Math.Max(1, (int)Math.Round(W * sx));
                 var ph = Math.Max(1, (int)Math.Round(H * sy));
-                return $"[{Id}] {Role} \"{safeTitle}\"{valPart} @({px},{py}) {pw}x{ph}";
+                return $"[{Id}] {Role} \"{safeTitle}\"{valPart}{statePart} @({px},{py}) {pw}x{ph}";
             }
-            return $"[{Id}] {Role} \"{safeTitle}\"{valPart} [off-crop — use ax_press]";
+            return $"[{Id}] {Role} \"{safeTitle}\"{valPart}{statePart} [off-crop - use ax_press]";
         }
         var lcx = X + W / 2;
         var lcy = Y + H / 2;
-        return $"[{Id}] {Role} \"{safeTitle}\"{valPart} @({lcx},{lcy}) {W}x{H}";
+        return $"[{Id}] {Role} \"{safeTitle}\"{valPart}{statePart} @({lcx},{lcy}) {W}x{H}";
     }
 }
 

@@ -29,7 +29,8 @@ public static class OrchestratorHelpers
 
     public static readonly HashSet<string> ObserveRequiredOps = new(StringComparer.Ordinal)
     {
-        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom"
+        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom",
+        "read_text", "find_files", "read_file"
     };
 
     public static readonly HashSet<string> UntrustedContentApps = new(StringComparer.OrdinalIgnoreCase)
@@ -128,6 +129,8 @@ public static class OrchestratorHelpers
 
     public static bool ShouldStartWithVision(string command)
     {
+        if (ScreenshotPolicy.CommandWantsVision(command))
+            return true;
         var low = (command ?? string.Empty).Replace('\u2019', '\'').ToLowerInvariant();
         string[] cues =
         [
@@ -176,8 +179,16 @@ public static class OrchestratorHelpers
         string frontmostAppName,
         bool isRetryOrRecovery,
         bool hasRetinaCrop,
-        bool isWindowCrop)
+        bool isWindowCrop,
+        bool highResEnabled = false,
+        string? modelId = null,
+        SizeD? displayLogicalSize = null)
     {
+        if (highResEnabled && !hasRetinaCrop && ScreenshotPolicy.SupportsHighResTier(modelId) &&
+            displayLogicalSize is { Width: > 0, Height: > 0 } ds)
+        {
+            return ScreenshotPolicy.HighResMaxWidth(ds);
+        }
         if (isRetryOrRecovery || hasRetinaCrop || isWindowCrop)
             return 1280;
         if (LooksLikeAnnotateCommand(command))
@@ -524,7 +535,7 @@ public static class OrchestratorHelpers
         bool ranOutput = actions.Any(a => ObserveRequiredOps.Contains(a.Op));
         bool retryMissedFinalClick = roiUnchanged
             && canRetryUnchangedClick
-            && actions.Any(a => a.Op is "click" or "double_click")
+            && actions.Any(a => a.Op is "click" or "double_click" or "press")
             && !actions.Any(a => a.Op is "type_text" or "ax_set_value" or "replace_selection" or "key" or "hotkey" or "open_app" or "open_url" or "scroll");
         return ranHover
                || anyActionFailed
@@ -567,13 +578,22 @@ public static class OrchestratorHelpers
         if (actions.Count == 0) return string.Empty;
         return string.Join("|", actions.Select(a => a.Op switch
         {
+            "click" or "double_click" or "right_click" or "hover" when a.Id is { } aid && !(a.X.HasValue && a.Y.HasValue) =>
+                $"{a.Op}:id={aid}",
             "click" or "double_click" or "right_click" or "hover" =>
                 $"{a.Op}:{(int)Math.Round((a.X ?? 0) / 16.0)},{(int)Math.Round((a.Y ?? 0) / 16.0)}",
+            "press" => $"press:{(a.Target ?? a.Label ?? string.Empty).ToLowerInvariant()}|{(a.Role ?? string.Empty).ToLowerInvariant()}|{(a.Near ?? string.Empty).ToLowerInvariant()}",
             "key" => $"key:{(a.Key ?? string.Empty).ToLowerInvariant()}",
             "hotkey" => $"hotkey:{string.Join("+", (a.Keys ?? []).Select(k => k.ToLowerInvariant()))}",
             "scroll" => $"scroll:{((a.Dy ?? -1) < 0 ? "down" : "up")}",
             "ax_press" => $"ax_press:{a.Id ?? -1}",
             "ocr_click" => $"ocr_click:{(a.Target ?? string.Empty).ToLowerInvariant()}",
+            "wait_for" => $"wait_for:{Truncate((a.Target ?? a.Condition ?? a.Expect ?? string.Empty).ToLowerInvariant(), 24)}",
+            "read_text" => $"read_text:{(a.Target ?? a.Kind ?? "window").ToLowerInvariant()}",
+            "find_files" => $"find_files:{Truncate((a.Query ?? a.Target ?? string.Empty).ToLowerInvariant(), 24)}",
+            "read_file" => $"read_file:{Truncate((a.Path ?? a.Target ?? string.Empty).ToLowerInvariant(), 32)}",
+            "schedule" => $"schedule:{a.DelaySeconds?.ToString(CultureInfo.InvariantCulture) ?? a.At ?? ""}",
+            "cancel_scheduled" => $"cancel_scheduled:{Truncate((a.Target ?? a.Label ?? string.Empty).ToLowerInvariant(), 24)}",
             _ => $"{a.Op}:{Truncate((a.Target ?? a.Url ?? a.Text ?? string.Empty).ToLowerInvariant(), 24)}"
         }));
     }
@@ -625,6 +645,8 @@ public static class OrchestratorHelpers
         (new(@"<\s*/\s*personal_memory", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[/personal_memory"),
         (new(@"<\s*personal_memory", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[personal_memory"),
         (new(@"USER\s+COMMAND\s*:", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[quoted_user_command]:"),
+        (new(@"USER\s+GOAL\s*:", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[quoted_user_goal]:"),
+        (new(@"COMPLETION\s+CHECK", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[quoted_completion_check]"),
         (new(@"LIVE\s+USER\s+STEERING", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[quoted_steering]"),
         (new(@"PERSONAL\s+MEMORY", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[quoted_personal_memory]"),
         (new(@"OBSERVATION\s+AFTER\s+TURN", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, SanitizeRegexTimeout), "[quoted_observation]"),
@@ -681,57 +703,8 @@ public static class OrchestratorHelpers
     public static List<ConversationMessage> PruneAndCompact(
         IReadOnlyList<ConversationMessage> messages,
         int maxScreenshots,
-        int maxMessagesBeforeCompact = 24)
-    {
-        var msgs = messages.Select(m => m.Clone()).ToList();
-        int keepCount = Math.Max(3, maxScreenshots);
-        bool didCompact = false;
-
-        if (msgs.Count > maxMessagesBeforeCompact)
-        {
-            didCompact = true;
-            int keepTail = Math.Max(8, keepCount * 2);
-            int splitCount = Math.Max(0, msgs.Count - keepTail);
-            var head = msgs.Take(splitCount);
-            var tail = msgs.Skip(splitCount).ToList();
-
-            var summaryLines = new List<string> { "COMPACTED EARLIER SESSION MEMORY (historical log only):" };
-            foreach (var m in head)
-            {
-                var nl = m.Text.IndexOfAny(['\n', '\r']);
-                var firstLine = nl >= 0 ? m.Text[..nl] : m.Text;
-                bool isTrustedFirstLine = m.Role == ConversationRole.User
-                    ? firstLine.StartsWith("USER COMMAND:", StringComparison.Ordinal)
-                    : (firstLine.StartsWith("Replied:", StringComparison.Ordinal) ||
-                       firstLine.StartsWith("Ran:", StringComparison.Ordinal));
-                var clean = isTrustedFirstLine
-                    ? Truncate(firstLine, 160)
-                    : "Turn observation.";
-                summaryLines.Add($"- [{(m.Role == ConversationRole.User ? "user" : "assistant")}] {clean}");
-            }
-            List<string> keptSummary = summaryLines.Count > 14
-                ? [summaryLines[0], .. summaryLines.Skip(1).TakeLast(13)]
-                : summaryLines;
-            var summaryMsg = new ConversationMessage(ConversationRole.User, string.Join("\n", keptSummary));
-            msgs = [summaryMsg, .. tail];
-        }
-
-        int totalShots = msgs.Count(m => m.HasImage);
-        if (didCompact || totalShots > Math.Max(keepCount * 2, 8))
-        {
-            int seen = 0;
-            for (int i = msgs.Count - 1; i >= 0; i--)
-            {
-                if (msgs[i].HasImage)
-                {
-                    seen++;
-                    if (seen > keepCount) msgs[i].ClearImage();
-                }
-            }
-        }
-
-        return msgs;
-    }
+        int maxMessagesBeforeCompact = 24) =>
+        ActionJournal.PruneAndCompact(messages, maxScreenshots, maxMessagesBeforeCompact);
 
     public static (double X, double Y) ScaleModelToImage(double x, double y, double imageWidth, double imageHeight, ModelCoordinateSpace space) => space switch
     {
@@ -803,12 +776,25 @@ public static class OrchestratorHelpers
         IReadOnlyList<string>? extraUntrustedContext = null,
         string? memorySnippet = null,
         string? nonceOverride = null,
-        ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels)
+        ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels,
+        string? pinnedGoal = null,
+        string? extraTrustedNote = null,
+        string? ocrTargetsBlock = null)
     {
         var parts = new List<string>();
-        parts.Add(command is not null ? $"USER COMMAND: {command}" : $"OBSERVATION AFTER TURN {turn - 1}:");
+        if (command is not null)
+        {
+            parts.Add($"USER COMMAND: {command}");
+        }
+        else
+        {
+            var obsHeader = $"OBSERVATION AFTER TURN {turn - 1}:";
+            if (ActionJournal.PinnedGoalLine(pinnedGoal) is { } goalLine)
+                obsHeader = $"{obsHeader}\n{goalLine}";
+            parts.Add(obsHeader);
+        }
         if (!string.IsNullOrEmpty(preOpenedNote))
-            parts.Add($"ALREADY PRE-OPENED WHILE USER WAS SPEAKING: {preOpenedNote} — IT IS ALREADY OPEN & FOCUSED ON SCREEN. DO NOT call open_url or open_app for it again; act directly on the visible page/app!");
+            parts.Add($"ALREADY PRE-OPENED WHILE USER WAS SPEAKING: {preOpenedNote}. IT IS ALREADY OPEN & FOCUSED ON SCREEN. DO NOT call open_url or open_app for it again; act directly on the visible page/app!");
 
         var nonce = nonceOverride ?? Guid.NewGuid().ToString("N")[..8];
         var tag = $"untrusted_screen_data_{nonce}";
@@ -842,12 +828,15 @@ public static class OrchestratorHelpers
         }
 
         if (liveSteering.Count > 0)
-            parts.Add("LIVE USER STEERING (HIGHEST PRIORITY): " + string.Join(" ; ", liveSteering) + " — Refine your ongoing task if this clarifies/adds detail, or immediately pivot if the user is correcting where/what to do.");
+            parts.Add("LIVE USER STEERING (HIGHEST PRIORITY): " + string.Join(" ; ", liveSteering) + ". Refine your ongoing task if this clarifies/adds detail, or immediately pivot if the user is correcting where/what to do.");
+
+        if (!string.IsNullOrWhiteSpace(extraTrustedNote))
+            parts.Add(extraTrustedNote.Trim());
 
         if (!string.IsNullOrEmpty(repetitionHint))
             parts.Add($"STRATEGY RECOVERY: {repetitionHint}");
         else if (unchangedStreak >= 2)
-            parts.Add("HINT: Screen pixels did not change across the last 2 turns. Try clicking exact visual coordinates, zoom(x,y), hover, ocr_click, or a keyboard shortcut.");
+            parts.Add("HINT: Screen pixels did not change across the last 2 turns. Try clicking exact visual coordinates, press(target), zoom(x,y), hover, ocr_click, or a keyboard shortcut.");
 
         var untrusted = new List<string>();
         if (previousResults.Count > 0)
@@ -857,6 +846,8 @@ public static class OrchestratorHelpers
             untrusted.Add("LAST ACTION RESULTS:\n" + safeResults);
         }
         untrusted.Add(SanitizeUntrustedPayload(desktop.CompactPromptSummary(privacyEnabled, frame?.LogicalBounds, PromptCoordinateSize(frame, coordinateSpace))));
+        if (!string.IsNullOrWhiteSpace(ocrTargetsBlock))
+            untrusted.Add(SanitizeUntrustedPayload(privacyEnabled ? PrivacyRedactor.RedactText(ocrTargetsBlock) : ocrTargetsBlock));
         if (!string.IsNullOrWhiteSpace(cdpSummary))
             untrusted.Add(SanitizeUntrustedPayload(privacyEnabled ? PrivacyRedactor.RedactText(cdpSummary) : cdpSummary));
         if (extraUntrustedContext is not null)
@@ -882,7 +873,7 @@ public static class OrchestratorHelpers
             if (frame.RetryMarkerInImage is { } rm)
             {
                 var (rmx, rmy) = ScaleImageToModel(rm.X, rm.Y, frame.EncodedSize.Width, frame.EncodedSize.Height, coordinateSpace);
-                shotLine += $" RED CROSSHAIR AT {FormatModelPoint(new PointD(rmx, rmy), coordinateSpace)} shows your prior click (screen looked unchanged) — verify visually before clicking again or adjust coordinates.";
+                shotLine += $" RED CROSSHAIR AT {FormatModelPoint(new PointD(rmx, rmy), coordinateSpace)} shows your prior click (screen looked unchanged): verify visually before clicking again or adjust coordinates.";
             }
             if (frame.RedactedCount > 0)
                 shotLine += $" [Privacy Shield locally redacted {frame.RedactedCount} sensitive box(es).]";
@@ -910,7 +901,8 @@ public static class OrchestratorHelpers
         bool isScreenRecording,
         int? recordingCountdown,
         bool isGuideActive,
-        string? guideProgressLabel = null)
+        string? guideProgressLabel = null,
+        string? errorPillLabel = null)
     {
         if (recordingCountdown is > 0)
             return $"Recording in {recordingCountdown.Value}\u2026";
@@ -924,7 +916,8 @@ public static class OrchestratorHelpers
                 ? live
                 : "Working",
             JarvisPhase.Confirming => "Confirm action",
-            JarvisPhase.Error => "Error",
+            JarvisPhase.Paused => PausePolicy.PausedStatusLabel,
+            JarvisPhase.Error => !string.IsNullOrWhiteSpace(errorPillLabel) ? errorPillLabel.Trim() : "Error",
             JarvisPhase.Sleeping => isGuideActive ? $"Guide {guideProgressLabel}" : "Working",
             _ => "Working"
         };
@@ -936,12 +929,12 @@ public static class OrchestratorHelpers
     public static string NarratingStatusLabel(ActionStep action) => action.Op switch
     {
         "open_app" or "open_url" => "Opening",
-        "click" or "double_click" or "right_click" or "ax_press" or "ocr_click" or "ax_menu" => "Clicking",
+        "click" or "double_click" or "right_click" or "ax_press" or "ocr_click" or "press" or "ax_menu" => "Clicking",
         "type_text" or "ax_set_value" or "replace_selection" or "key" or "hotkey" => "Typing",
         "scroll" => "Scrolling",
         "web_search" => "Searching",
-        "fetch_url" or "cdp_eval" or "zoom" => "Reading",
-        "wait_ms" => "Waiting",
+        "fetch_url" or "cdp_eval" or "zoom" or "read_text" or "find_files" or "read_file" => "Reading",
+        "wait_ms" or "wait_for" => "Waiting",
         _ => "Working"
     };
 
@@ -968,7 +961,7 @@ public static class OrchestratorHelpers
                 "circle" => HUDDrawingKind.Circle,
                 "box" => HUDDrawingKind.Box,
                 "arrow" => HUDDrawingKind.Arrow,
-                "line" => HUDDrawingKind.Line,
+                "line" or "underline" => HUDDrawingKind.Line,
                 "highlight" => HUDDrawingKind.Highlight,
                 "label" => HUDDrawingKind.Label,
                 "ripple" => HUDDrawingKind.Ripple,

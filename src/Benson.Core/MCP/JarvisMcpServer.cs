@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -12,15 +13,33 @@ namespace Benson.Core.MCP;
 
 /// <summary>
 /// Zero-dependency native MCP (Model Context Protocol, 2024-11-05) stdio JSON-RPC 2.0 server.
-/// Launch via `Benson.exe --mcp` from Claude Code, Cursor, Codex, or Antigravity
-/// to give any coding agent safe, Privacy-Shield-protected native Windows eyes &amp; hands.
+/// Launch via <c>Benson.exe --mcp</c> from Claude Code, Cursor, Codex, or Antigravity
+/// to give any coding agent safe, Privacy-Shield-protected native Windows eyes and hands.
 /// </summary>
 public sealed class JarvisMcpServer
 {
     public const string ProtocolVersion = "2024-11-05";
     public const string ServerName = "benson-windows";
-    public const string ServerVersion = "0.5.0";
+    public const string FallbackServerVersion = "0.5.8";
     private const int MaxStdioLineBytes = 4 * 1024 * 1024;
+
+    public static readonly TimeSpan DefaultToolCallTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultObserveSettleDelay = TimeSpan.FromMilliseconds(350);
+
+    public static string ServerVersion { get; } = ResolveServerVersion(ReadAssemblyVersion());
+
+    /// <summary>
+    /// Tools that mutate the screen and support the optional <c>observe: true</c> post-action desktop context snapshot.
+    /// </summary>
+    public static readonly HashSet<string> ObservableToolNames = new(StringComparer.Ordinal)
+    {
+        "benson_click",
+        "benson_type",
+        "benson_hotkey",
+        "benson_scroll",
+        "benson_open_app",
+        "benson_open_url"
+    };
 
     private static readonly JsonSerializerOptions CompactJson = new()
     {
@@ -39,6 +58,8 @@ public sealed class JarvisMcpServer
     private readonly ISystemToolsEngine _tools;
     private readonly ISecretStore _secrets;
     private readonly Func<(bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground)> _privacyProvider;
+    private readonly TimeSpan _toolCallTimeout;
+    private readonly TimeSpan _observeSettleDelay;
 
     public JarvisMcpServer(
         IAccessibilityEngine accessibility,
@@ -46,7 +67,9 @@ public sealed class JarvisMcpServer
         IScreenVisionEngine vision,
         ISystemToolsEngine tools,
         ISecretStore secrets,
-        Func<(bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground)>? privacyProvider = null)
+        Func<(bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground)>? privacyProvider = null,
+        TimeSpan? toolCallTimeout = null,
+        TimeSpan? observeSettleDelay = null)
     {
         _accessibility = accessibility;
         _input = input;
@@ -54,6 +77,87 @@ public sealed class JarvisMcpServer
         _tools = tools;
         _secrets = secrets;
         _privacyProvider = privacyProvider ?? ReadPrivacySettings;
+        _toolCallTimeout = toolCallTimeout ?? DefaultToolCallTimeout;
+        _observeSettleDelay = observeSettleDelay ?? DefaultObserveSettleDelay;
+    }
+
+    public static string ResolveServerVersion(string? assemblyVersion)
+    {
+        string trimmed = (assemblyVersion ?? string.Empty).Trim();
+        int plusIdx = trimmed.IndexOf('+');
+        if (plusIdx >= 0)
+            trimmed = trimmed[..plusIdx].Trim();
+        if (trimmed.Length == 0 || trimmed is "0.0.0" or "0.0.0.0")
+            return FallbackServerVersion;
+        return trimmed;
+    }
+
+    private static string? ReadAssemblyVersion()
+    {
+        var asm = typeof(JarvisMcpServer).Assembly;
+        string? infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(infoVer))
+            return infoVer;
+        return asm.GetName().Version?.ToString(3);
+    }
+
+    public static string CanonicalToolName(string? name)
+    {
+        string trimmed = (name ?? string.Empty).Trim();
+        if (trimmed.Equals("observe", StringComparison.Ordinal))
+            return "benson_observe";
+        if (trimmed.StartsWith("jarvis_", StringComparison.Ordinal))
+            return "benson_" + trimmed["jarvis_".Length..];
+        return trimmed;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when the call requested <c>observe: true</c>, the tool is an acting tool,
+    /// and the action succeeded.
+    /// </summary>
+    public static bool ShouldObserveAfter(string toolName, JsonObject args, JsonObject result)
+    {
+        if (GetBool(args, "observe") != true)
+            return false;
+        if (!ObservableToolNames.Contains(CanonicalToolName(toolName)))
+            return false;
+        return GetBool(result, "isError") != true;
+    }
+
+    /// <summary>
+    /// Appends a post-action desktop context observation text block onto an MCP tool result.
+    /// </summary>
+    public static JsonObject AppendingObservation(JsonObject result, string observation)
+    {
+        var outObj = (JsonObject)result.DeepClone();
+        var content = outObj["content"] as JsonArray ?? new JsonArray();
+        content.Add(new JsonObject
+        {
+            ["type"] = "text",
+            ["text"] = "AFTER THE ACTION:\n" + observation
+        });
+        outObj["content"] = content;
+        return outObj;
+    }
+
+    /// <summary>
+    /// Safely converts an untrusted JSON numeric scroll delta into an <see cref="int"/> clamped to <c>[-10000, 10000]</c>.
+    /// </summary>
+    public static int ClampedScrollDelta(JsonNode? raw, int defaultValue)
+    {
+        if (raw is not JsonValue v)
+            return defaultValue;
+        if (v.TryGetValue<bool>(out _))
+            return defaultValue;
+        if (v.TryGetValue<double>(out double d))
+        {
+            if (!double.IsFinite(d))
+                return defaultValue;
+            if (d >= 10_000) return 10_000;
+            if (d <= -10_000) return -10_000;
+            return (int)Math.Truncate(d);
+        }
+        return defaultValue;
     }
 
     public static string McpConfigSnippet(string? executablePath = null)
@@ -192,7 +296,7 @@ public sealed class JarvisMcpServer
                 if (string.IsNullOrEmpty(toolName))
                     return EncodeError(reqId, -32602, "Missing tool name");
                 var toolArgs = argsObj["arguments"] as JsonObject ?? new JsonObject();
-                var result = await ExecuteToolAsync(toolName, toolArgs, ct).ConfigureAwait(false);
+                var result = await ExecuteToolWithTimeoutAsync(toolName, toolArgs, ct).ConfigureAwait(false);
                 return EncodeResult(reqId, result);
             }
 
@@ -200,6 +304,67 @@ public sealed class JarvisMcpServer
                 return EncodeError(reqId, -32601, $"Method not found: {method}");
         }
     }
+
+    private async Task<JsonObject> ExecuteToolWithTimeoutAsync(string toolName, JsonObject toolArgs, CancellationToken ct)
+    {
+        bool enforceTimeout = _toolCallTimeout > TimeSpan.Zero && _toolCallTimeout != Timeout.InfiniteTimeSpan;
+        using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (enforceTimeout)
+            callCts.CancelAfter(_toolCallTimeout);
+
+        try
+        {
+            var execTask = ExecuteToolWithObserveAsync(toolName, toolArgs, callCts.Token);
+            if (enforceTimeout)
+            {
+                using var timerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var timeoutTask = Task.Delay(_toolCallTimeout, timerCts.Token);
+                var winner = await Task.WhenAny(execTask, timeoutTask).ConfigureAwait(false);
+                if (winner != execTask)
+                {
+                    callCts.Cancel();
+                    _ = execTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    ct.ThrowIfCancellationRequested();
+                    return TextContent($"Tool '{toolName}' timed out after {FormatTimeout(_toolCallTimeout)}", isError: true);
+                }
+                timerCts.Cancel();
+            }
+
+            return await execTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && callCts.IsCancellationRequested)
+        {
+            return TextContent($"Tool '{toolName}' timed out after {FormatTimeout(_toolCallTimeout)}", isError: true);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var prefs = NormalizePrivacyPrefs(_privacyProvider());
+            string msg = prefs.Enabled ? PrivacyRedactor.RedactText(ex.Message) : ex.Message;
+            return TextContent($"Tool '{toolName}' failed: {msg}", isError: true);
+        }
+    }
+
+    private async Task<JsonObject> ExecuteToolWithObserveAsync(string toolName, JsonObject toolArgs, CancellationToken ct)
+    {
+        var result = await ExecuteToolAsync(toolName, toolArgs, ct).ConfigureAwait(false);
+        if (ShouldObserveAfter(toolName, toolArgs, result))
+        {
+            if (_observeSettleDelay > TimeSpan.Zero)
+                await Task.Delay(_observeSettleDelay, ct).ConfigureAwait(false);
+            var prefs = NormalizePrivacyPrefs(_privacyProvider());
+            result = AppendingObservation(result, BuildDesktopContextText(60, prefs));
+        }
+        return result;
+    }
+
+    private static string FormatTimeout(TimeSpan timeout) =>
+        timeout.TotalSeconds >= 1.0
+            ? $"{Math.Round(timeout.TotalSeconds, 1)}s"
+            : $"{(int)Math.Max(1, timeout.TotalMilliseconds)}ms";
 
     private static (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) ReadPrivacySettings()
     {
@@ -210,60 +375,140 @@ public sealed class JarvisMcpServer
         return (s.EnablePrivacyShield, excluded, s.BackgroundModeEnabled);
     }
 
+    private static (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) NormalizePrivacyPrefs(
+        (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) raw)
+    {
+        var excluded = raw.Enabled && raw.ExcludedApps is not null
+            ? raw.ExcludedApps
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return (raw.Enabled, excluded, raw.DefaultBackground);
+    }
+
+    private static bool IsProtectedOrPrivacyBlocked(
+        string? appName,
+        string? processOrBundle,
+        int pid,
+        (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) prefs)
+    {
+        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(processOrBundle, pid) ||
+            PrivacyAppPolicy.IsSystemSecurityOrSelf(appName, pid))
+        {
+            return true;
+        }
+        return prefs.Enabled && PrivacyAppPolicy.IsPrivacyBlocked(appName, processOrBundle, prefs.ExcludedApps);
+    }
+
+    private string BuildDesktopContextText(
+        int maxElements,
+        (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) prefs)
+    {
+        var cursor = _input.CurrentMouseLocation();
+        var front = _accessibility.GetFrontmostApp();
+        if (IsProtectedOrPrivacyBlocked(front.AppName, front.ProcessName, front.Pid, prefs))
+        {
+            return $"Cursor: ({(int)cursor.X}, {(int)cursor.Y})\nFrontmost window is protected by Privacy Shield.";
+        }
+
+        var snap = _accessibility.CaptureFrontmostSnapshot(maxElements, 9, prefs.ExcludedApps);
+        if (IsProtectedOrPrivacyBlocked(snap.AppName, snap.ProcessIdOrBundle, snap.Pid, prefs))
+        {
+            return $"Cursor: ({(int)cursor.X}, {(int)cursor.Y})\nFrontmost window is protected by Privacy Shield.";
+        }
+
+        return $"Cursor: ({(int)cursor.X}, {(int)cursor.Y})\n" + snap.CompactPromptSummary(prefs.Enabled);
+    }
+
+    private async Task<JsonObject> CaptureScreenshotResultAsync(
+        bool cropWindow,
+        (bool Enabled, HashSet<string> ExcludedApps, bool DefaultBackground) prefs,
+        string? extraText,
+        CancellationToken ct)
+    {
+        var front = _accessibility.GetFrontmostApp();
+        bool frontBlocked = IsProtectedOrPrivacyBlocked(front.AppName, front.ProcessName, front.Pid, prefs);
+        if (frontBlocked && cropWindow)
+            return TextContent("Blocked by Benson Privacy Shield: focused window is protected", isError: true);
+
+        int frontPid = front.Pid;
+        IReadOnlyList<RectD>? secureRects = null;
+        if (!frontBlocked)
+        {
+            var snap = _accessibility.CaptureFrontmostSnapshot(20, 9, prefs.ExcludedApps);
+            if (IsProtectedOrPrivacyBlocked(snap.AppName, snap.ProcessIdOrBundle, snap.Pid, prefs))
+            {
+                if (cropWindow)
+                    return TextContent("Blocked by Benson Privacy Shield: focused window is protected", isError: true);
+            }
+            else
+            {
+                frontPid = snap.Pid;
+                secureRects = snap.SecureFieldRects;
+            }
+        }
+
+        var cursor = _input.CurrentMouseLocation();
+        try
+        {
+            var frame = await _vision.CaptureActiveContextAsync(
+                preferActiveWindow: cropWindow,
+                frontmostPid: frontPid,
+                cursorGlobalPoint: cursor,
+                privacyShieldEnabled: prefs.Enabled,
+                excludedAppNames: prefs.ExcludedApps,
+                secureFieldGlobalRects: secureRects,
+                maxWidth: 1440,
+                jpegQuality: 78,
+                ct: ct).ConfigureAwait(false);
+            var meta = $"Captured {(int)frame.EncodedSize.Width}x{(int)frame.EncodedSize.Height} px " +
+                       $"(logical origin=({(int)frame.LogicalBounds.X},{(int)frame.LogicalBounds.Y}) " +
+                       $"size={(int)frame.LogicalBounds.Width}x{(int)frame.LogicalBounds.Height}, redacted={frame.RedactedCount})";
+            var content = new JsonArray();
+            if (!string.IsNullOrEmpty(extraText))
+                content.Add(new JsonObject { ["type"] = "text", ["text"] = extraText });
+            content.Add(new JsonObject { ["type"] = "text", ["text"] = meta });
+            content.Add(new JsonObject { ["type"] = "image", ["data"] = Convert.ToBase64String(frame.JpegData), ["mimeType"] = "image/jpeg" });
+            return new JsonObject { ["content"] = content };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            var msg = prefs.Enabled ? PrivacyRedactor.RedactText(ex.Message) : ex.Message;
+            return TextContent($"Screenshot failed: {msg}", isError: true);
+        }
+    }
+
     private async Task<JsonObject> ExecuteToolAsync(string name, JsonObject args, CancellationToken ct)
     {
-        var prefs = _privacyProvider();
-        switch (name)
+        var prefs = NormalizePrivacyPrefs(_privacyProvider());
+        switch (CanonicalToolName(name))
         {
             case "benson_desktop_context":
-            case "jarvis_desktop_context":
             {
                 int maxEl = Math.Clamp(GetInt(args, "max_elements") ?? 60, 5, 120);
-                var snap = _accessibility.CaptureFrontmostSnapshot(maxEl, 9, prefs.ExcludedApps);
-                var cursor = _input.CurrentMouseLocation();
-                var text = $"Cursor: ({(int)cursor.X}, {(int)cursor.Y})\n" + snap.CompactPromptSummary(prefs.Enabled);
-                return TextContent(text);
+                return TextContent(BuildDesktopContextText(maxEl, prefs));
+            }
+
+            case "benson_observe":
+            {
+                int maxEl = Math.Clamp(GetInt(args, "max_elements") ?? 60, 5, 120);
+                bool includeScreenshot = GetBool(args, "include_screenshot") ?? false;
+                string contextText = BuildDesktopContextText(maxEl, prefs);
+                if (!includeScreenshot)
+                    return TextContent(contextText);
+                bool cropWindow = GetBool(args, "active_window_only") ?? false;
+                return await CaptureScreenshotResultAsync(cropWindow, prefs, contextText, ct).ConfigureAwait(false);
             }
 
             case "benson_screenshot":
-            case "jarvis_screenshot":
             {
                 bool cropWindow = GetBool(args, "active_window_only") ?? false;
-                var snap = _accessibility.CaptureFrontmostSnapshot(20, 9, prefs.ExcludedApps);
-                var cursor = _input.CurrentMouseLocation();
-                try
-                {
-                    var frame = await _vision.CaptureActiveContextAsync(
-                        preferActiveWindow: cropWindow,
-                        frontmostPid: snap.Pid,
-                        cursorGlobalPoint: cursor,
-                        privacyShieldEnabled: prefs.Enabled,
-                        excludedAppNames: prefs.ExcludedApps,
-                        secureFieldGlobalRects: snap.SecureFieldRects,
-                        maxWidth: 1440,
-                        jpegQuality: 78,
-                        ct: ct).ConfigureAwait(false);
-                    var meta = $"Captured {(int)frame.EncodedSize.Width}x{(int)frame.EncodedSize.Height} px " +
-                               $"(logical origin=({(int)frame.LogicalBounds.X},{(int)frame.LogicalBounds.Y}) " +
-                               $"size={(int)frame.LogicalBounds.Width}x{(int)frame.LogicalBounds.Height}, redacted={frame.RedactedCount})";
-                    return new JsonObject
-                    {
-                        ["content"] = new JsonArray
-                        {
-                            new JsonObject { ["type"] = "text", ["text"] = meta },
-                            new JsonObject { ["type"] = "image", ["data"] = Convert.ToBase64String(frame.JpegData), ["mimeType"] = "image/jpeg" }
-                        }
-                    };
-                }
-                catch (Exception ex)
-                {
-                    var msg = prefs.Enabled ? PrivacyRedactor.RedactText(ex.Message) : ex.Message;
-                    return TextContent($"Screenshot failed: {msg}", isError: true);
-                }
+                return await CaptureScreenshotResultAsync(cropWindow, prefs, extraText: null, ct).ConfigureAwait(false);
             }
 
             case "benson_click":
-            case "jarvis_click":
             {
                 bool bg = GetBool(args, "background") ?? prefs.DefaultBackground;
                 bool rightClick = GetBool(args, "right_click") ?? false;
@@ -335,9 +580,13 @@ public sealed class JarvisMcpServer
                     }
                     else if (_secrets.Load(SecretAccount.Jev) is { Length: > 0 } jevKey)
                     {
+                        if (IsProtectedOrPrivacyBlocked(front.AppName, front.ProcessName, front.Pid, prefs))
+                            return TextContent("Blocked by Benson SafetyGate: target app is protected by Privacy Shield", isError: true);
                         try
                         {
                             var snap = _accessibility.CaptureFrontmostSnapshot(20, 9, prefs.ExcludedApps);
+                            if (IsProtectedOrPrivacyBlocked(snap.AppName, snap.ProcessIdOrBundle, snap.Pid, prefs))
+                                return TextContent("Blocked by Benson SafetyGate: target app is protected by Privacy Shield", isError: true);
                             var frame = await _vision.CaptureActiveContextAsync(
                                 preferActiveWindow: false,
                                 frontmostPid: snap.Pid,
@@ -349,6 +598,10 @@ public sealed class JarvisMcpServer
                             var box = await JevClient.Shared.LocateUIElementBoxAsync(target, frame.JpegData, jevKey, ct).ConfigureAwait(false);
                             if (box is not null)
                                 hitPt = frame.ToLogicalPoint(box.NormalizedCenter.X * frame.EncodedSize.Width, box.NormalizedCenter.Y * frame.EncodedSize.Height);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
                         }
                         catch { }
                     }
@@ -379,7 +632,6 @@ public sealed class JarvisMcpServer
             }
 
             case "benson_type":
-            case "jarvis_type":
             {
                 var text = GetString(args, "text");
                 if (string.IsNullOrEmpty(text)) return TextContent("Missing `text`", isError: true);
@@ -393,7 +645,6 @@ public sealed class JarvisMcpServer
             }
 
             case "benson_hotkey":
-            case "jarvis_hotkey":
             {
                 var keys = GetStringArray(args, "keys");
                 if (keys.Count == 0 && GetString(args, "key") is { Length: > 0 } k) keys.Add(k);
@@ -406,25 +657,20 @@ public sealed class JarvisMcpServer
             }
 
             case "benson_scroll":
-            case "jarvis_scroll":
             {
-                int dy = GetInt(args, "dy") ?? -6;
-                int dx = GetInt(args, "dx") ?? 0;
+                int dy = ClampedScrollDelta(args["dy"], defaultValue: -6);
+                int dx = ClampedScrollDelta(args["dx"], defaultValue: 0);
                 PointD? pt = GetDouble(args, "x") is { } sx && GetDouble(args, "y") is { } sy && double.IsFinite(sx) && double.IsFinite(sy)
                     ? new PointD(sx, sy) : null;
                 if (pt is { } p && _accessibility.HitTestElement(p) is { } hit)
                 {
-                    if (PrivacyAppPolicy.IsSystemSecurityOrSelf(hit.ProcessName, hit.Pid) ||
-                        PrivacyAppPolicy.IsSystemSecurityOrSelf(hit.AppName, hit.Pid) ||
-                        (prefs.Enabled && PrivacyAppPolicy.IsPrivacyBlocked(hit.AppName, hit.ProcessName, prefs.ExcludedApps)))
+                    if (IsProtectedOrPrivacyBlocked(hit.AppName, hit.ProcessName, hit.Pid, prefs))
                         return TextContent("Blocked scroll inside protected or Privacy Shield window", isError: true);
                 }
                 else
                 {
                     var front = _accessibility.GetFrontmostApp();
-                    if (PrivacyAppPolicy.IsSystemSecurityOrSelf(front.ProcessName, front.Pid) ||
-                        PrivacyAppPolicy.IsSystemSecurityOrSelf(front.AppName, front.Pid) ||
-                        (prefs.Enabled && PrivacyAppPolicy.IsPrivacyBlocked(front.AppName, front.ProcessName, prefs.ExcludedApps)))
+                    if (IsProtectedOrPrivacyBlocked(front.AppName, front.ProcessName, front.Pid, prefs))
                         return TextContent("Blocked scroll inside protected or Privacy Shield app", isError: true);
                 }
                 _input.Scroll(dx, dy, pt);
@@ -432,7 +678,6 @@ public sealed class JarvisMcpServer
             }
 
             case "benson_open_app":
-            case "jarvis_open_app":
             {
                 var app = GetString(args, "app");
                 if (string.IsNullOrEmpty(app)) return TextContent("Missing `app`", isError: true);
@@ -444,7 +689,6 @@ public sealed class JarvisMcpServer
             }
 
             case "benson_open_url":
-            case "jarvis_open_url":
             {
                 var url = GetString(args, "url");
                 if (string.IsNullOrEmpty(url)) return TextContent("Missing `url`", isError: true);
@@ -461,7 +705,6 @@ public sealed class JarvisMcpServer
             }
 
             case "benson_web_search":
-            case "jarvis_web_search":
             {
                 var q = GetString(args, "query");
                 if (string.IsNullOrEmpty(q)) return TextContent("Missing `query`", isError: true);
@@ -471,6 +714,10 @@ public sealed class JarvisMcpServer
                     var res = await WebSearchEngine.Shared.SearchAsync(q, 6, ct).ConfigureAwait(false);
                     return TextContent(prefs.Enabled ? PrivacyRedactor.RedactText(res) : res);
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     var msg = prefs.Enabled ? PrivacyRedactor.RedactText(ex.Message) : ex.Message;
@@ -479,7 +726,6 @@ public sealed class JarvisMcpServer
             }
 
             case "benson_fetch_url":
-            case "jarvis_fetch_url":
             {
                 var url = GetString(args, "url");
                 if (string.IsNullOrEmpty(url)) return TextContent("Missing `url`", isError: true);
@@ -488,6 +734,10 @@ public sealed class JarvisMcpServer
                 {
                     var res = await WebSearchEngine.Shared.FetchUrlAsync(url, ct).ConfigureAwait(false);
                     return TextContent(prefs.Enabled ? PrivacyRedactor.RedactText(res) : res);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -556,48 +806,76 @@ public sealed class JarvisMcpServer
         return TextContent($"Clicked ({(int)pt.X},{(int)pt.Y})");
     }
 
-    public static JsonArray BuildToolDefinitions() =>
-    [
-        Tool("benson_desktop_context", "Read the frontmost Windows window metadata, live cursor position, and Privacy-Shield-redacted UI Automation tree.",
-            new JsonObject { ["max_elements"] = Prop("integer", "Max UIA elements to return (default 60).") }),
-        Tool("benson_screenshot", "Capture the active display (or focused window) as a Privacy-Shield-redacted JPEG image.",
-            new JsonObject { ["active_window_only"] = Prop("boolean", "If true, crop strictly to the focused window.") }),
-        Tool("benson_click", "Safely click a Windows UI element by UIA `ax_id`, visible `text` (OCR + Jev icon grounding), or global screen `(x, y)` coordinates. Supports `background: true`.",
-            new JsonObject
+    public static JsonArray BuildToolDefinitions()
+    {
+        JsonArray baseDefs =
+        [
+            Tool("benson_observe", "Observe the current desktop state: frontmost window metadata, live cursor position, Privacy-Shield-redacted UI Automation tree, and an optional screenshot.",
+                new JsonObject
+                {
+                    ["max_elements"] = Prop("integer", "Max UIA elements to return (default 60)."),
+                    ["include_screenshot"] = Prop("boolean", "If true, also capture a Privacy-Shield-redacted JPEG screenshot."),
+                    ["active_window_only"] = Prop("boolean", "When include_screenshot is true, crop strictly to the focused window.")
+                }),
+            Tool("benson_desktop_context", "Read the frontmost Windows window metadata, live cursor position, and Privacy-Shield-redacted UI Automation tree.",
+                new JsonObject { ["max_elements"] = Prop("integer", "Max UIA elements to return (default 60).") }),
+            Tool("benson_screenshot", "Capture the active display (or focused window) as a Privacy-Shield-redacted JPEG image.",
+                new JsonObject { ["active_window_only"] = Prop("boolean", "If true, crop strictly to the focused window.") }),
+            Tool("benson_click", "Safely click a Windows UI element by UIA `ax_id`, visible `text` (OCR + Jev icon grounding), or global screen `(x, y)` coordinates. Supports `background: true`.",
+                new JsonObject
+                {
+                    ["ax_id"] = Prop("integer"),
+                    ["text"] = Prop("string"),
+                    ["x"] = Prop("number"),
+                    ["y"] = Prop("number"),
+                    ["double_click"] = Prop("boolean"),
+                    ["right_click"] = Prop("boolean"),
+                    ["background"] = Prop("boolean")
+                }),
+            Tool("benson_type", "Type text into the currently focused field (automatically blocked in password fields).",
+                new JsonObject { ["text"] = Prop("string") }, ["text"]),
+            Tool("benson_hotkey", "Press a keyboard shortcut or key (e.g. `keys: [\"ctrl\", \"c\"]` or `key: \"enter\"`).",
+                new JsonObject
+                {
+                    ["keys"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
+                    ["key"] = Prop("string")
+                }),
+            Tool("benson_scroll", "Scroll vertically or horizontally at an optional `(x, y)` point.",
+                new JsonObject
+                {
+                    ["dy"] = Prop("integer"),
+                    ["dx"] = Prop("integer"),
+                    ["x"] = Prop("number"),
+                    ["y"] = Prop("number")
+                }),
+            Tool("benson_open_app", "Launch an installed Windows app (blocks hidden privacy apps).",
+                new JsonObject { ["app"] = Prop("string") }, ["app"]),
+            Tool("benson_open_url", "Open a public HTTP(S) URL in the default browser, reusing an existing tab on the same domain.",
+                new JsonObject { ["url"] = Prop("string"), ["background"] = Prop("boolean") }, ["url"]),
+            Tool("benson_web_search", "Run a free DuckDuckGo web search without opening browser tabs.",
+                new JsonObject { ["query"] = Prop("string") }, ["query"]),
+            Tool("benson_fetch_url", "Fetch readable text from a public HTTP(S) webpage (SSRF & DNS hardened).",
+                new JsonObject { ["url"] = Prop("string") }, ["url"])
+        ];
+
+        // Acting tools advertise an optional `observe` flag to return the post-action desktop context in one round-trip.
+        foreach (var node in baseDefs)
+        {
+            if (node is JsonObject tool &&
+                GetString(tool, "name") is { } toolName &&
+                ObservableToolNames.Contains(toolName) &&
+                tool["inputSchema"] is JsonObject schema)
             {
-                ["ax_id"] = Prop("integer"),
-                ["text"] = Prop("string"),
-                ["x"] = Prop("number"),
-                ["y"] = Prop("number"),
-                ["double_click"] = Prop("boolean"),
-                ["right_click"] = Prop("boolean"),
-                ["background"] = Prop("boolean")
-            }),
-        Tool("benson_type", "Type text into the currently focused field (automatically blocked in password fields).",
-            new JsonObject { ["text"] = Prop("string") }, ["text"]),
-        Tool("benson_hotkey", "Press a keyboard shortcut or key (e.g. `keys: [\"ctrl\", \"c\"]` or `key: \"enter\"`).",
-            new JsonObject
-            {
-                ["keys"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
-                ["key"] = Prop("string")
-            }),
-        Tool("benson_scroll", "Scroll vertically or horizontally at an optional `(x, y)` point.",
-            new JsonObject
-            {
-                ["dy"] = Prop("integer"),
-                ["dx"] = Prop("integer"),
-                ["x"] = Prop("number"),
-                ["y"] = Prop("number")
-            }),
-        Tool("benson_open_app", "Launch an installed Windows app (blocks hidden privacy apps).",
-            new JsonObject { ["app"] = Prop("string") }, ["app"]),
-        Tool("benson_open_url", "Open a public HTTP(S) URL in the default browser, reusing an existing tab on the same domain.",
-            new JsonObject { ["url"] = Prop("string"), ["background"] = Prop("boolean") }, ["url"]),
-        Tool("benson_web_search", "Run a free DuckDuckGo web search without opening browser tabs.",
-            new JsonObject { ["query"] = Prop("string") }, ["query"]),
-        Tool("benson_fetch_url", "Fetch readable text from a public HTTP(S) webpage (SSRF & DNS hardened).",
-            new JsonObject { ["url"] = Prop("string") }, ["url"])
-    ];
+                var properties = schema["properties"] as JsonObject ?? new JsonObject();
+                properties["observe"] = Prop(
+                    "boolean",
+                    "If true, also return the desktop context (frontmost window and its controls) after the action, saving a second call.");
+                schema["properties"] = properties;
+            }
+        }
+
+        return baseDefs;
+    }
 
     private static JsonObject Tool(string name, string desc, JsonObject props, string[]? required = null)
     {
@@ -641,12 +919,24 @@ public sealed class JarvisMcpServer
 
     private static string? GetString(JsonObject o, string key) =>
         o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
     private static bool? GetBool(JsonObject o, string key) =>
         o[key] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
-    private static int? GetInt(JsonObject o, string key) =>
-        o[key] is JsonValue v && v.TryGetValue<double>(out var d) ? (int)d : null;
+
+    private static int? GetInt(JsonObject o, string key)
+    {
+        if (o[key] is not JsonValue v || v.TryGetValue<bool>(out _))
+            return null;
+        if (v.TryGetValue<int>(out int iv))
+            return iv;
+        if (v.TryGetValue<double>(out double d) && double.IsFinite(d) && d >= int.MinValue && d <= int.MaxValue)
+            return (int)d;
+        return null;
+    }
+
     private static double? GetDouble(JsonObject o, string key) =>
-        o[key] is JsonValue v && v.TryGetValue<double>(out var d) ? d : null;
+        o[key] is JsonValue v && !v.TryGetValue<bool>(out _) && v.TryGetValue<double>(out var d) ? d : null;
+
     private static List<string> GetStringArray(JsonObject o, string key)
     {
         var list = new List<string>();

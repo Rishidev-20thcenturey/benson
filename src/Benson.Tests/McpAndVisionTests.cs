@@ -133,7 +133,7 @@ public sealed class McpAndVisionTests
         Assert.That(notif, Is.Null);
 
         var list = JsonNode.Parse((await server.HandleJsonRpcRequestAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}"""))!)!;
-        Assert.That(list["result"]!["tools"]!.AsArray().Count, Is.EqualTo(10));
+        Assert.That(list["result"]!["tools"]!.AsArray().Count, Is.EqualTo(11));
 
         var blocked = JsonNode.Parse((await server.HandleJsonRpcRequestAsync("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"jarvis_open_app","arguments":{"app":"1Password"}}}"""))!)!;
         Assert.That(blocked["result"]!["isError"]!.GetValue<bool>(), Is.True);

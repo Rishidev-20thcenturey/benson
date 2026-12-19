@@ -8,7 +8,8 @@ public enum LLMProviderChoice
     Auto,
     Anthropic,
     OpenAI,
-    Custom
+    Custom,
+    OpenRouter
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -19,7 +20,8 @@ public enum JarvisPhase
     Thinking,
     Acting,
     Confirming,
-    Error
+    Error,
+    Paused
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -142,7 +144,8 @@ public enum SecretAccount
     Custom,
     Jev,
     GeminiDecision,
-    Groq
+    Groq,
+    OpenRouter
 }
 
 public enum ScrollDirection
@@ -168,9 +171,31 @@ public static class CoreEnumExtensions
         LLMProviderChoice.Auto => "Auto",
         LLMProviderChoice.Anthropic => "Anthropic",
         LLMProviderChoice.OpenAI => "OpenAI",
+        LLMProviderChoice.OpenRouter => "OpenRouter",
         LLMProviderChoice.Custom => "Custom",
         _ => choice.ToString()
     };
+
+    public static string ToWireValue(this LLMProviderChoice choice) => choice switch
+    {
+        LLMProviderChoice.Auto => "auto",
+        LLMProviderChoice.Anthropic => "anthropic",
+        LLMProviderChoice.OpenAI => "openai",
+        LLMProviderChoice.OpenRouter => "openrouter",
+        LLMProviderChoice.Custom => "custom",
+        _ => choice.ToString().ToLowerInvariant()
+    };
+
+    public static LLMProviderChoice? FromWireValue(string? value) =>
+        (value ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "auto" => LLMProviderChoice.Auto,
+            "anthropic" => LLMProviderChoice.Anthropic,
+            "openai" => LLMProviderChoice.OpenAI,
+            "openrouter" => LLMProviderChoice.OpenRouter,
+            "custom" => LLMProviderChoice.Custom,
+            _ => null
+        };
 
     public static string DisplayName(this PushToTalkTrigger trigger) => trigger switch
     {
@@ -399,6 +424,7 @@ public static class CoreEnumExtensions
         SecretAccount.OpenAI => "openai_api_key",
         SecretAccount.Anthropic => "anthropic_api_key",
         SecretAccount.Custom => "custom_api_key",
+        SecretAccount.OpenRouter => "openrouter_api_key",
         SecretAccount.Jev => "jev_api_key",
         SecretAccount.GeminiDecision => "gemini_decision_api_key",
         SecretAccount.Groq => "groq_api_key",

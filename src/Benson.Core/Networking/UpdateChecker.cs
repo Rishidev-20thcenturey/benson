@@ -1,19 +1,28 @@
 using System.Globalization;
 using System.Net;
-using System.Net.Http;
+using System.Text;
 using System.Text.Json;
+using Benson.Core.Models;
 
 namespace Benson.Core.Networking;
 
 /// <summary>
-/// Passive, read-only once-per-launch check for a newer stable GitHub release.
-/// Sends no app version, telemetry, or cookies, and never auto-downloads or auto-installs.
+/// Passive, read-only check for a newer stable GitHub release, run shortly after launch and then
+/// once a day while Benson stays running. Sends no app version, telemetry, or cookies, and never
+/// auto-downloads or auto-installs.
 /// </summary>
 public static class UpdateChecker
 {
     public const string ReleasesPageUrl = "https://github.com/kenveroworks/benson-windows/releases/latest";
     private const string LatestApiUrl = "https://api.github.com/repos/kenveroworks/benson-windows/releases/latest";
     private const int MaxResponseBytes = 262_144;
+
+    /// <summary>
+    /// Daily cadence for long-running tray sessions.
+    /// </summary>
+    public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(24);
+
+    private static readonly object StateSync = new();
 
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
@@ -23,6 +32,79 @@ public static class UpdateChecker
     {
         Timeout = TimeSpan.FromSeconds(6)
     };
+
+    private static string DefaultStateFilePath => Path.Combine(BensonPaths.DataDirectory, "last_update_check.txt");
+
+    /// <summary>
+    /// Pure schedule decision: check when never checked, when the interval has passed, or when the
+    /// clock moved backwards (so a bad timestamp can never suppress checks forever).
+    /// </summary>
+    public static bool ShouldCheck(DateTimeOffset now, DateTimeOffset? lastCheckedAt, TimeSpan? interval = null)
+    {
+        if (lastCheckedAt is null)
+            return true;
+        var elapsed = now - lastCheckedAt.Value;
+        var effectiveInterval = interval ?? CheckInterval;
+        return elapsed < TimeSpan.Zero || elapsed >= effectiveInterval;
+    }
+
+    public static DateTimeOffset? LastCheckedAt
+    {
+        get => GetLastCheckedAt();
+        set => SetLastCheckedAt(value);
+    }
+
+    public static DateTimeOffset? GetLastCheckedAt(string? statePath = null)
+    {
+        lock (StateSync)
+        {
+            try
+            {
+                string path = statePath ?? DefaultStateFilePath;
+                if (!File.Exists(path))
+                    return null;
+                string text = File.ReadAllText(path, Encoding.UTF8).Trim();
+                if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) &&
+                    double.IsFinite(seconds) && seconds > 0)
+                {
+                    return DateTimeOffset.FromUnixTimeMilliseconds((long)(seconds * 1000.0));
+                }
+                return null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    public static void SetLastCheckedAt(DateTimeOffset? value, string? statePath = null)
+    {
+        lock (StateSync)
+        {
+            try
+            {
+                string path = statePath ?? DefaultStateFilePath;
+                if (value is null)
+                {
+                    if (File.Exists(path))
+                        File.Delete(path);
+                    return;
+                }
+
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+
+                double seconds = value.Value.ToUnixTimeMilliseconds() / 1000.0;
+                File.WriteAllText(path, seconds.ToString("R", CultureInfo.InvariantCulture), Encoding.UTF8);
+            }
+            catch
+            {
+                // Best-effort timestamp persistence only.
+            }
+        }
+    }
 
     public static int[]? ParseVersion(string? raw, bool allowSuffix = false)
     {
@@ -92,7 +174,13 @@ public static class UpdateChecker
         }
     }
 
-    public static async Task<string?> CheckForUpdateAsync(string? currentVersion, CancellationToken ct = default)
+    public static Task<string?> CheckForUpdateAsync(string? currentVersion, CancellationToken ct = default) =>
+        CheckForUpdateAsync(currentVersion, httpClient: null, ct);
+
+    public static async Task<string?> CheckForUpdateAsync(
+        string? currentVersion,
+        HttpClient? httpClient,
+        CancellationToken ct = default)
     {
         if (ParseVersion(currentVersion, allowSuffix: true) is null) return null;
         try
@@ -102,7 +190,8 @@ public static class UpdateChecker
             req.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
             req.Headers.TryAddWithoutValidation("User-Agent", "Benson");
 
-            using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            var client = httpClient ?? Http;
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (resp.StatusCode != HttpStatusCode.OK) return null;
             if (resp.Content.Headers.ContentLength > MaxResponseBytes) return null;
 
@@ -121,5 +210,26 @@ public static class UpdateChecker
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Runs a passive update check only when the daily cadence interval has elapsed, updating the stored timestamp.
+    /// </summary>
+    public static async Task<(bool Checked, string? NewerTag)> CheckIfDueAsync(
+        string? currentVersion,
+        DateTimeOffset? now = null,
+        TimeSpan? interval = null,
+        string? statePath = null,
+        HttpClient? httpClient = null,
+        CancellationToken ct = default)
+    {
+        var currentNow = now ?? DateTimeOffset.UtcNow;
+        var last = GetLastCheckedAt(statePath);
+        if (!ShouldCheck(currentNow, last, interval))
+            return (false, null);
+
+        SetLastCheckedAt(currentNow, statePath);
+        string? tag = await CheckForUpdateAsync(currentVersion, httpClient, ct).ConfigureAwait(false);
+        return (true, tag);
     }
 }

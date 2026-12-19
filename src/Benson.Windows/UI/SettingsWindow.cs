@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Benson.Core.Abstractions;
+using Benson.Core.Audio;
 using Benson.Core.Brain;
 using Benson.Core.MCP;
 using Benson.Core.Models;
@@ -72,6 +73,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly Action _onQuit;
     private readonly Action? _onTryDemo;
     private readonly Action? _onRerunSetup;
+    private readonly IAudioInputDeviceProvider? _audioInputDevices;
+    private readonly Func<string?>? _getMicFailureDetail;
+    private readonly Action? _onRetryMicrophone;
 
     // Header
     private readonly WpfShapes.Ellipse _statusDot;
@@ -95,8 +99,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.TextBlock _modelBadgeText;
     private readonly KeyRowControls _anthropicKeyRow;
     private readonly KeyRowControls _openAIKeyRow;
+    private readonly WpfControls.StackPanel _openRouterPanel;
+    private readonly KeyRowControls _openRouterKeyRow;
+    private readonly OpenRouterModelPickerControl _openRouterPicker;
     private readonly WpfControls.StackPanel _customKeyCardPanel;
     private readonly KeyRowControls _customKeyCardRow;
+    private readonly WpfControls.Border _providerReadinessBanner;
+    private readonly WpfControls.TextBlock _providerReadinessText;
     private readonly WpfControls.TextBlock _providerCompatNote;
     private readonly WpfControls.TextBlock _keyStatusNote;
     private readonly Dictionary<ReasoningEffortLevel, WpfControls.Button> _effortButtons = [];
@@ -107,6 +116,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.ProgressBar _micBar;
     private readonly WpfControls.TextBlock _micIcon;
     private readonly WpfControls.TextBlock _lastHeardText;
+    private readonly WpfControls.ComboBox _micDeviceCombo;
+    private readonly WpfControls.CheckBox _preferBuiltInMicToggle;
+    private readonly WpfControls.Border _micFailureBanner;
+    private readonly WpfControls.TextBlock _micFailureText;
     private readonly WpfControls.ComboBox _sttModeCombo;
     private readonly WpfControls.ComboBoxItem _sttEarlybirdItem;
     private readonly WpfControls.ComboBoxItem _sttParakeetItem;
@@ -142,12 +155,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.TextBlock _hotkeyHintText;
 
     // Advanced Expander
+    private readonly WpfControls.CheckBox _showDeveloperControlsToggle;
+    private readonly WpfControls.StackPanel _developerControlsPanel;
     private readonly WpfControls.CheckBox _useCustomEndpointToggle;
     private readonly WpfControls.StackPanel _customEndpointPanel;
     private readonly WpfControls.Button _presetVercelBtn;
     private readonly WpfControls.Button _presetOllamaBtn;
     private readonly WpfControls.Button _presetLmStudioBtn;
-    private readonly WpfControls.Button _presetOpenRouterBtn;
     private readonly WpfControls.Button _presetVllmBtn;
     private readonly Dictionary<ModelCoordinateSpace, WpfControls.Button> _customCoordButtons = [];
     private readonly WpfControls.TextBlock _customCoordNoteText;
@@ -164,6 +178,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.CheckBox _autoEffortToggle;
     private readonly Wpf.UIElement _openAIFastModeRow;
     private readonly WpfControls.CheckBox _openAIFastModeToggle;
+    private readonly Wpf.UIElement _openAITerraVisionRow;
+    private readonly WpfControls.CheckBox _openAITerraVisionToggle;
+    private readonly WpfControls.CheckBox _anthropicWebSearchToggle;
     private readonly WpfControls.CheckBox _chimesToggle;
     private readonly WpfControls.Grid _bargeInRow;
     private readonly WpfControls.CheckBox _bargeInToggle;
@@ -173,6 +190,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.ComboBox _pttTriggerCombo;
     private readonly WpfControls.Grid _pttModeRow;
     private readonly WpfControls.ComboBox _pttModeCombo;
+    private readonly WpfControls.CheckBox _pauseWhenLockedToggle;
+    private readonly WpfControls.CheckBox _highResScreenshotsToggle;
     private readonly WpfControls.CheckBox _activeWindowCropToggle;
     private readonly WpfControls.TextBlock _historyTurnsLabel;
     private readonly WpfControls.CheckBox _shellScriptsToggle;
@@ -180,7 +199,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly Wpf.UIElement _cdpPortContainer;
     private readonly WpfControls.TextBox _cdpPortBox;
     private readonly WpfControls.CheckBox _confirmRiskyToggle;
+    private readonly WpfControls.CheckBox _confirmSendsToggle;
+    private readonly WpfControls.CheckBox _guardLinksToggle;
     private readonly WpfControls.CheckBox _stealthToggle;
+    private readonly WpfControls.ComboBox _pillPlacementCombo;
     private readonly WpfControls.CheckBox _launchAtLoginToggle;
     private readonly WpfControls.TextBlock _launchAtLoginSubtitle;
     private readonly WpfControls.ComboBox _cmdBarHotkeyCombo;
@@ -190,6 +212,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly Dictionary<int, WpfControls.Button> _bufferButtons = [];
     private readonly WpfControls.TextBlock _memorySubtitleText;
     private readonly WpfControls.Button _copyMcpBtn;
+    private readonly WpfControls.Button _copyDiagnosticsBtn;
     private readonly WpfControls.TextBlock _footerInfoText;
     private readonly WpfControls.Button _reset30dBtn;
     private readonly WpfControls.Button _clearLogBtn;
@@ -202,6 +225,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private bool _suppressDeactivateHide;
     private bool _hasBeenPositioned;
     private bool _isDetectingOllama;
+    private int _keyValidationGen;
+    private CancellationTokenSource? _keyValidationCts;
     private bool _disposed;
 
     public SettingsWindow(
@@ -223,7 +248,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         Action onRefreshPermissions,
         Action onQuit,
         Action? onTryDemo = null,
-        Action? onRerunSetup = null)
+        Action? onRerunSetup = null,
+        IAudioInputDeviceProvider? audioInputDevices = null,
+        Func<string?>? getMicFailureDetail = null,
+        Action? onRetryMicrophone = null)
     {
         _appState = appState;
         _secrets = secrets;
@@ -244,9 +272,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         _onQuit = onQuit;
         _onTryDemo = onTryDemo;
         _onRerunSetup = onRerunSetup;
+        _audioInputDevices = audioInputDevices;
+        _getMicFailureDetail = getMicFailureDetail;
+        _onRetryMicrophone = onRetryMicrophone;
 
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        _versionString = ver is not null ? $"v{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "v0.5.0";
+        _versionString = ver is not null ? $"v{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "v0.5.8";
         _defaultBrowser = SafeDefaultBrowser();
 
         Title = "Benson Settings";
@@ -288,13 +319,20 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         contentStack.Children.Add(sessionBar);
 
         // 3. API Keys card
-        var apiCard = BuildApiCard(out _modelBadge, out _modelBadgeText, out _anthropicKeyRow, out _openAIKeyRow, out _customKeyCardPanel, out _customKeyCardRow, out _providerCompatNote, out _keyStatusNote, out _effortNoteText);
+        var apiCard = BuildApiCard(
+            out _modelBadge, out _modelBadgeText,
+            out _anthropicKeyRow, out _openAIKeyRow,
+            out _openRouterPanel, out _openRouterKeyRow, out _openRouterPicker,
+            out _customKeyCardPanel, out _customKeyCardRow,
+            out _providerReadinessBanner, out _providerReadinessText,
+            out _providerCompatNote, out _keyStatusNote, out _effortNoteText);
         apiCard.Margin = new Wpf.Thickness(0, 0, 0, 10);
         contentStack.Children.Add(apiCard);
 
         // 4. Listening & Privacy card
         var listeningCard = BuildListeningAndPrivacyCard(
             out _wakeWordBox, out _micIcon, out _micBar, out _lastHeardText,
+            out _micDeviceCombo, out _preferBuiltInMicToggle, out _micFailureBanner, out _micFailureText,
             out _sttModeCombo, out _sttEarlybirdItem, out _sttParakeetItem, out _parakeetStatusPanel,
             out _localVoiceStatusText, out _addParakeetBtn, out _removeParakeetBtn, out _parakeetNoteText,
             out _openAISttNoteText, out _groqSttPanel, out _groqKeyRow, out _windowsSttNoteText,
@@ -313,20 +351,25 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
         // 6. Collapsible Advanced & Activity Log Expander
         var advanced = BuildAdvancedExpander(
+            out _showDeveloperControlsToggle, out _developerControlsPanel,
             out _useCustomEndpointToggle, out _customEndpointPanel,
-            out _presetVercelBtn, out _presetOllamaBtn, out _presetLmStudioBtn, out _presetOpenRouterBtn, out _presetVllmBtn,
+            out _presetVercelBtn, out _presetOllamaBtn, out _presetLmStudioBtn, out _presetVllmBtn,
             out _detectOllamaBtn, out _ollamaModelsWrap, out _ollamaStatusText,
             out _customBaseUrlBox, out _customModelIdBox, out _customCoordNoteText, out _customKeyAdvRow,
             out _geminiKeyRow, out _geminiNoteText, out _jevKeyRow, out _jevNoteText,
-            out _autoEffortToggle, out _openAIFastModeRow, out _openAIFastModeToggle, out _chimesToggle, out _bargeInRow, out _bargeInToggle,
+            out _autoEffortToggle, out _openAIFastModeRow, out _openAIFastModeToggle,
+            out _openAITerraVisionRow, out _openAITerraVisionToggle, out _anthropicWebSearchToggle,
+            out _chimesToggle, out _bargeInRow, out _bargeInToggle,
             out _sileroToggle, out _sileroSubtitleText, out _downloadSileroBtn,
-            out _pttTriggerCombo, out _pttModeRow, out _pttModeCombo,
-            out _activeWindowCropToggle, out _historyTurnsLabel, out _shellScriptsToggle,
-            out _browserCdpToggle, out _cdpPortContainer, out _cdpPortBox, out _confirmRiskyToggle, out _stealthToggle,
+            out _pttTriggerCombo, out _pttModeRow, out _pttModeCombo, out _pauseWhenLockedToggle,
+            out _highResScreenshotsToggle, out _activeWindowCropToggle, out _historyTurnsLabel, out _shellScriptsToggle,
+            out _browserCdpToggle, out _cdpPortContainer, out _cdpPortBox,
+            out _confirmRiskyToggle, out _confirmSendsToggle, out _guardLinksToggle,
+            out _stealthToggle, out _pillPlacementCombo,
             out _launchAtLoginToggle, out _launchAtLoginSubtitle,
             out _cmdBarHotkeyCombo, out _abortHotkeyCombo,
             out _systemAudioEarToggle, out _systemAudioBufferRow,
-            out _memorySubtitleText, out _copyMcpBtn,
+            out _memorySubtitleText, out _copyMcpBtn, out _copyDiagnosticsBtn,
             out _footerInfoText, out _reset30dBtn, out _clearLogBtn,
             out _logBoxBorder, out _logBoxText);
         contentStack.Children.Add(advanced);
@@ -398,9 +441,20 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         _appState.PopoverMetrics.PropertyChanged += OnPopoverMetricsChanged;
 
         WpfHelpers.EnsureWindowHandle(this);
+        RefreshMicDeviceDropdown();
         SyncAllFromState();
         SyncMetricsFromState();
         SyncLogFromState();
+    }
+
+    public void RefreshMicStatus()
+    {
+        RunOnUi(() =>
+        {
+            if (_disposed) return;
+            RefreshMicDeviceDropdown();
+            SyncMicFailureBanner();
+        });
     }
 
     public void ToggleWindow()
@@ -421,9 +475,12 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _appState.RefreshSecretStatus();
             _appState.IsEarlybirdAvailable = _isEarlybirdAvailable();
             _onRefreshPermissions();
+            RefreshMicDeviceDropdown();
             SyncAllFromState();
             SyncMetricsFromState();
             SyncLogFromState();
+            if (_appState.ProviderChoice == LLMProviderChoice.OpenRouter)
+                _openRouterPicker.EnsureLoaded();
 
             if (!_hasBeenPositioned || !IsPositionOnAnyScreen())
             {
@@ -472,6 +529,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     {
         _anthropicKeyRow.Box.Clear();
         _openAIKeyRow.Box.Clear();
+        _openRouterKeyRow.Box.Clear();
         _customKeyCardRow.Box.Clear();
         _customKeyAdvRow.Box.Clear();
         _geminiKeyRow.Box.Clear();
@@ -562,14 +620,21 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _clearDrawingsBtn.Visibility = _appState.Drawings.Count > 0 ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _newSessionBtn.Background = hasHistory ? WpfHelpers.AccentBlueBrush : WpfHelpers.HexBrush("#1CFFFFFF");
 
-            // Provider selector
+            // Provider selector (3 main options: Anthropic | OpenAI | OpenRouter; Custom lives in Advanced)
             var provider = _appState.ProviderChoice == LLMProviderChoice.Auto ? LLMProviderChoice.Anthropic : _appState.ProviderChoice;
             foreach (var (choice, btn) in _providerButtons)
                 ApplySegmentStyle(btn, choice == provider);
 
             _anthropicKeyRow.Row.Visibility = provider == LLMProviderChoice.Anthropic ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _openAIKeyRow.Row.Visibility = provider == LLMProviderChoice.OpenAI ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _openRouterPanel.Visibility = provider == LLMProviderChoice.OpenRouter ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _customKeyCardPanel.Visibility = provider == LLMProviderChoice.Custom ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+
+            if (provider == LLMProviderChoice.OpenRouter)
+            {
+                _openRouterPicker.SelectedModelId = _appState.OpenRouterModelId;
+                _openRouterPicker.EnsureLoaded();
+            }
 
             if (provider == LLMProviderChoice.Anthropic)
             {
@@ -584,6 +649,26 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 _providerCompatNote.Foreground = WpfHelpers.TextMutedBrush;
                 _providerCompatNote.Text = "Benson is tuned best for Claude Haiku 5.5.";
                 _providerCompatNote.Visibility = Wpf.Visibility.Visible;
+            }
+            else if (provider == LLMProviderChoice.OpenRouter)
+            {
+                string orModel = _appState.OpenRouterModelId;
+                _modelBadgeText.Text = orModel;
+                _modelBadge.Background = OpenRouterCatalog.UsesAnthropicMessagesApi(orModel)
+                    ? WpfHelpers.HexBrush("#243A9BFF")
+                    : WpfHelpers.HexBrush("#18FFFFFF");
+                if (OpenRouterCatalog.UsesAnthropicMessagesApi(orModel))
+                {
+                    _providerCompatNote.Foreground = WpfHelpers.TextMutedBrush;
+                    _providerCompatNote.Text = "Uses OpenRouter Anthropic Messages API for prompt caching & adaptive thinking.";
+                    _providerCompatNote.Visibility = Wpf.Visibility.Visible;
+                }
+                else
+                {
+                    _providerCompatNote.Foreground = WpfHelpers.TextMutedBrush;
+                    _providerCompatNote.Text = "Tuned best for Claude Haiku 5.5; any vision + tool-calling model on OpenRouter works.";
+                    _providerCompatNote.Visibility = Wpf.Visibility.Visible;
+                }
             }
             else
             {
@@ -602,7 +687,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 }
                 else if (!customModel.Contains("haiku-5-5", StringComparison.OrdinalIgnoreCase))
                 {
-                    _providerCompatNote.Text = "Experimental \u00B7 Tuned for Claude Haiku 5.5 (on OpenRouter, pick anthropic/claude-haiku-5-5).";
+                    _providerCompatNote.Text = "Experimental \u00B7 Tuned best for Claude Haiku 5.5.";
                     _providerCompatNote.Visibility = Wpf.Visibility.Visible;
                 }
                 else
@@ -611,8 +696,30 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 }
             }
 
+            var providerDiag = DiagnosticsReport.DiagnoseProvider(
+                provider,
+                _appState.HasAnthropicKey,
+                _appState.HasOpenAIKey,
+                _appState.HasOpenRouterKey,
+                _appState.HasCustomKey,
+                _appState.OpenRouterModelId,
+                _appState.CustomBaseUrl,
+                _appState.CustomModelId,
+                _appState.AnthropicFastModel,
+                _appState.OpenAIFastModel);
+            if (!providerDiag.IsReady && !string.IsNullOrWhiteSpace(providerDiag.ProblemMessage))
+            {
+                _providerReadinessText.Text = providerDiag.ProblemMessage;
+                _providerReadinessBanner.Visibility = Wpf.Visibility.Visible;
+            }
+            else
+            {
+                _providerReadinessBanner.Visibility = Wpf.Visibility.Collapsed;
+            }
+
             UpdateKeyRow(_anthropicKeyRow, _appState.HasAnthropicKey, "sk-ant-...");
             UpdateKeyRow(_openAIKeyRow, _appState.HasOpenAIKey, "sk-...");
+            UpdateKeyRow(_openRouterKeyRow, _appState.HasOpenRouterKey, "sk-or-v1-...");
             UpdateKeyRow(_customKeyCardRow, _appState.HasCustomKey, "Optional for localhost Ollama");
             UpdateKeyRow(_customKeyAdvRow, _appState.HasCustomKey, "Optional for localhost Ollama");
             UpdateKeyRow(_geminiKeyRow, _appState.HasGeminiDecisionKey, "Optional Google AI Studio key");
@@ -624,6 +731,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _effortNoteText.Text = provider switch
             {
                 LLMProviderChoice.OpenAI => "On GPT-6 Luna, Lowest skips thinking (fastest), Low adds a little, and Max equals High.",
+                LLMProviderChoice.OpenRouter => OpenRouterCatalog.UsesAnthropicMessagesApi(_appState.OpenRouterModelId)
+                    ? "Routes via OpenRouter Anthropic Messages API. Lowest and Low both use low; Medium is the first step up."
+                    : "On OpenRouter, Lowest omits extra reasoning. Low to High send it; Max sends High.",
                 LLMProviderChoice.Custom => "Lowest omits the reasoning setting. Low to High send it; Max sends High.",
                 _ => "On Anthropic, Lowest and Low are the same (both use low). Medium is the first step up."
             };
@@ -631,6 +741,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             // Listening & Privacy
             if (!_wakeWordBox.IsKeyboardFocusWithin && _wakeWordBox.Text != _appState.WakeWord)
                 _wakeWordBox.Text = _appState.WakeWord;
+            SelectComboByTag(_micDeviceCombo, _appState.SelectedAudioInputDeviceId ?? string.Empty);
+            _preferBuiltInMicToggle.IsChecked = _appState.PreferBuiltInMicOverBluetooth;
+            SyncMicFailureBanner();
 
             var sttMode = _appState.SttMode;
             var pkChoice = _appState.ParakeetModelChoice;
@@ -739,11 +852,14 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
             _manualCmdPlaceholder.Text = $"Command (or press {_appState.CommandBarHotkey.DisplayName()} anywhere)";
             _hotkeyHintText.Text = $"{_appState.CommandBarHotkey.DisplayName()}: Command bar \u00B7 {_appState.AbortHotkey.DisplayName()}: halt";
-            _stopCmdBtn.Visibility = _appState.Phase is JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming
+            _stopCmdBtn.Visibility = _appState.Phase is JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming or JarvisPhase.Paused
                 ? Wpf.Visibility.Visible
                 : Wpf.Visibility.Collapsed;
 
             // Advanced
+            _showDeveloperControlsToggle.IsChecked = _appState.ShowDeveloperControls;
+            _developerControlsPanel.Visibility = _appState.ShowDeveloperControls ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+
             bool isCustom = provider == LLMProviderChoice.Custom;
             _useCustomEndpointToggle.IsChecked = isCustom;
             _customEndpointPanel.Visibility = isCustom ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
@@ -752,7 +868,6 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             ApplyPresetStyle(_presetVercelBtn, curUrl == VercelBaseUrl && string.Equals(curModel, VercelModelId, StringComparison.OrdinalIgnoreCase));
             ApplyPresetStyle(_presetOllamaBtn, curUrl == OllamaBaseUrl);
             ApplyPresetStyle(_presetLmStudioBtn, curUrl == "http://localhost:1234/v1");
-            ApplyPresetStyle(_presetOpenRouterBtn, curUrl == "https://openrouter.ai/api/v1");
             ApplyPresetStyle(_presetVllmBtn, curUrl == "http://localhost:8000/v1");
             if (!_customBaseUrlBox.IsKeyboardFocusWithin && _customBaseUrlBox.Text != _appState.CustomBaseUrl)
                 _customBaseUrlBox.Text = _appState.CustomBaseUrl;
@@ -781,6 +896,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             _autoEffortToggle.IsChecked = _appState.AutoEffortBump;
             _openAIFastModeRow.Visibility = provider == LLMProviderChoice.OpenAI ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _openAIFastModeToggle.IsChecked = _appState.UseOpenAIFastMode;
+            _openAITerraVisionRow.Visibility = provider == LLMProviderChoice.OpenAI ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+            _openAITerraVisionToggle.IsChecked = _appState.UseOpenAITerraForVision;
+            _anthropicWebSearchToggle.IsChecked = _appState.EnableAnthropicWebSearch;
             _chimesToggle.IsChecked = _appState.EnableChimes;
             _bargeInRow.Visibility = voice != DarianVoiceChoice.Off ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _bargeInToggle.IsChecked = _appState.EnableTtsBargeIn;
@@ -799,17 +917,22 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             SelectComboByTag(_pttTriggerCombo, _appState.PushToTalkTrigger);
             _pttModeRow.Visibility = _appState.PushToTalkTrigger != PushToTalkTrigger.Off ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             SelectComboByTag(_pttModeCombo, _appState.PushToTalkMode);
+            _pauseWhenLockedToggle.IsChecked = _appState.PauseListeningWhenLocked;
 
+            _highResScreenshotsToggle.IsChecked = _appState.HighResScreenshots;
             _activeWindowCropToggle.IsChecked = _appState.PreferActiveWindowCrop;
             int n = _appState.ScreenshotHistoryTurns;
             _historyTurnsLabel.Text = $"Keep last {n} screenshot{(n == 1 ? "" : "s")} in context";
-            _shellScriptsToggle.IsChecked = _appState.EnableShellAndScripts;
+            _shellScriptsToggle.IsChecked = _appState.AllowShellCommands;
             _browserCdpToggle.IsChecked = _appState.EnableBrowserCdp;
             _cdpPortContainer.Visibility = _appState.EnableBrowserCdp ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             if (!_cdpPortBox.IsKeyboardFocusWithin)
                 _cdpPortBox.Text = _appState.CdpPort.ToString(CultureInfo.InvariantCulture);
             _confirmRiskyToggle.IsChecked = _appState.RequireVoiceConfirmation;
+            _confirmSendsToggle.IsChecked = _appState.ConfirmSends;
+            _guardLinksToggle.IsChecked = _appState.GuardUnrequestedLinks;
             _stealthToggle.IsChecked = _appState.StealthOnScreenShare;
+            SelectComboByTag(_pillPlacementCombo, StatusPillPolicy.ParsePlacement(_appState.StatusPillPlacement));
             _launchAtLoginToggle.IsChecked = ReadLaunchAtLogin();
             SelectComboByTag(_cmdBarHotkeyCombo, _appState.CommandBarHotkey);
             SelectComboByTag(_abortHotkeyCombo, _appState.AbortHotkey);
@@ -874,7 +997,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             JarvisPhase.Listening => WpfMedia.Color.FromRgb(58, 199, 255),
             JarvisPhase.Thinking => WpfMedia.Color.FromRgb(189, 143, 255),
             JarvisPhase.Acting => WpfMedia.Color.FromRgb(58, 155, 255),
-            JarvisPhase.Confirming => WpfMedia.Color.FromRgb(255, 179, 64),
+            JarvisPhase.Confirming or JarvisPhase.Paused => WpfMedia.Color.FromRgb(255, 179, 64),
             JarvisPhase.Error => WpfMedia.Color.FromRgb(255, 90, 95),
             _ => WpfMedia.Color.FromRgb(48, 209, 88)
         };
@@ -961,7 +1084,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             on =>
             {
                 if (_isSyncing) return;
-                _appState.IsWakeListeningEnabled = on;
+                _appState.IsListeningPausedForLock = false;
+                _appState.ListeningEnabled = on;
                 _onToggleWakeListening(on);
             },
             toolTip: "Toggle wake word listening");
@@ -1055,28 +1179,37 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.TextBlock modelBadgeText,
         out KeyRowControls anthropicRow,
         out KeyRowControls openAIRow,
+        out WpfControls.StackPanel openRouterPanel,
+        out KeyRowControls openRouterRow,
+        out OpenRouterModelPickerControl openRouterPicker,
         out WpfControls.StackPanel customPanel,
         out KeyRowControls customRow,
+        out WpfControls.Border providerReadinessBanner,
+        out WpfControls.TextBlock providerReadinessText,
         out WpfControls.TextBlock providerCompatNote,
         out WpfControls.TextBlock keyNote,
         out WpfControls.TextBlock effortNote)
     {
         var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
 
-        // Provider segmented selector
+        // Provider segmented selector (3 main options: Anthropic | OpenAI | OpenRouter; Custom lives in Advanced)
         var segWrap = MakeSegmentedContainer();
         var segGrid = (WpfControls.Grid)segWrap.Child;
         var providers = new[]
         {
             (LLMProviderChoice.Anthropic, "Anthropic"),
             (LLMProviderChoice.OpenAI, "OpenAI"),
-            (LLMProviderChoice.Custom, "Custom (Beta)")
+            (LLMProviderChoice.OpenRouter, "OpenRouter")
         };
         for (int i = 0; i < providers.Length; i++)
         {
             segGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
             var (choice, label) = providers[i];
-            var btn = MakeSegmentButton(label, () => _appState.ProviderChoice = choice);
+            var btn = MakeSegmentButton(label, () =>
+            {
+                CancelKeyValidation(clearStatus: true);
+                _appState.ProviderChoice = choice;
+            });
             WpfControls.Grid.SetColumn(btn, i);
             segGrid.Children.Add(btn);
             _providerButtons[choice] = btn;
@@ -1137,21 +1270,78 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
         anthropicRow = BuildKeyRow("Anthropic", SecretAccount.Anthropic, "Anthropic");
         openAIRow = BuildKeyRow("OpenAI", SecretAccount.OpenAI, "OpenAI");
+        openRouterRow = BuildKeyRow("OpenRouter", SecretAccount.OpenRouter, "OpenRouter");
         customRow = BuildKeyRow("Custom", SecretAccount.Custom, "Custom");
+
+        openRouterPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        openRouterPanel.Children.Add(openRouterRow.Row);
+
+        var openRouterLinkRow = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Horizontal,
+            Margin = new Wpf.Thickness(78, 3, 0, 7)
+        };
+        var openRouterLinkBtn = WpfHelpers.MakeModernButton(
+            content: "Get an OpenRouter key \u2197",
+            onClick: () => OpenExternalUrl("https://openrouter.ai/settings/keys"),
+            cornerRadius: 5,
+            padding: new Wpf.Thickness(4, 1, 4, 1),
+            background: WpfHelpers.TransparentBrush,
+            hoverBackground: WpfHelpers.HexBrush("#16FFFFFF"),
+            pressedBackground: WpfHelpers.HexBrush("#24FFFFFF"),
+            foreground: WpfHelpers.AccentBlueBrush,
+            borderBrush: WpfHelpers.TransparentBrush,
+            borderThickness: 0,
+            fontSize: 10.5,
+            fontWeight: Wpf.FontWeights.Medium,
+            toolTip: "Open OpenRouter API keys page in your browser");
+        openRouterLinkRow.Children.Add(openRouterLinkBtn);
+        openRouterPanel.Children.Add(openRouterLinkRow);
+
+        openRouterPicker = new OpenRouterModelPickerControl
+        {
+            SelectedModelId = _appState.OpenRouterModelId,
+            Margin = new Wpf.Thickness(0, 0, 0, 2)
+        };
+        openRouterPicker.SelectionChanged += modelId =>
+        {
+            if (!_isSyncing && !string.IsNullOrWhiteSpace(modelId))
+                _appState.OpenRouterModelId = modelId;
+        };
+        openRouterPanel.Children.Add(openRouterPicker);
 
         customPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
         customPanel.Children.Add(customRow.Row);
         customPanel.Children.Add(new WpfControls.TextBlock
         {
-            Text = "Configure Base URL, Model ID & presets (Vercel, Ollama, LM Studio, OpenRouter) in Advanced below.",
+            Text = "Configure Base URL, Model ID & local presets (Vercel, Ollama, LM Studio, vLLM) in Advanced > Developer Controls below.",
             FontSize = 10,
             Foreground = WpfHelpers.TextMutedBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
             Margin = new Wpf.Thickness(0, 4, 0, 0)
         });
 
         stack.Children.Add(anthropicRow.Row);
         stack.Children.Add(openAIRow.Row);
+        stack.Children.Add(openRouterPanel);
         stack.Children.Add(customPanel);
+
+        providerReadinessText = new WpfControls.TextBlock
+        {
+            FontSize = 10.5,
+            Foreground = WpfHelpers.AccentAmberBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap
+        };
+        providerReadinessBanner = WpfHelpers.MakeRoundedBorder(
+            child: providerReadinessText,
+            cornerRadius: 7,
+            background: WpfHelpers.HexBrush("#24FFB340"),
+            borderBrush: WpfHelpers.HexBrush("#59FFB340"),
+            borderThickness: 0.75,
+            padding: new Wpf.Thickness(8, 5, 8, 5));
+        providerReadinessBanner.Margin = new Wpf.Thickness(0, 6, 0, 0);
+        providerReadinessBanner.Visibility = Wpf.Visibility.Collapsed;
+        stack.Children.Add(providerReadinessBanner);
 
         providerCompatNote = new WpfControls.TextBlock
         {
@@ -1220,6 +1410,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.TextBlock micIcon,
         out WpfControls.ProgressBar micBar,
         out WpfControls.TextBlock lastHeard,
+        out WpfControls.ComboBox micDeviceCombo,
+        out WpfControls.CheckBox preferBuiltInMicToggle,
+        out WpfControls.Border micFailureBanner,
+        out WpfControls.TextBlock micFailureText,
         out WpfControls.ComboBox sttModeCombo,
         out WpfControls.ComboBoxItem sttEarlybirdItem,
         out WpfControls.ComboBoxItem sttParakeetItem,
@@ -1302,6 +1496,65 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         micRow.Children.Add(micBar);
         micRow.Children.Add(lastHeard);
         stack.Children.Add(micRow);
+
+        // Microphone input device picker + Bluetooth preference + mic failure recovery banner
+        var (micDevRow, micDevCb) = MakeLabeledCombo(
+            "Microphone",
+            new (object Value, string Display)[] { (string.Empty, "System Default") },
+            v =>
+            {
+                if (_isSyncing) return;
+                var id = v as string;
+                _appState.SelectedAudioInputDeviceId = string.IsNullOrWhiteSpace(id) ? null : id;
+            });
+        micDevRow.Margin = new Wpf.Thickness(0, 0, 0, 5);
+        micDeviceCombo = micDevCb;
+        stack.Children.Add(micDevRow);
+
+        var (btRow, btCb, _) = MakeToggleRow(
+            "Prefer built-in mic over Bluetooth",
+            "Keeps Bluetooth audio high quality by using your built-in mic when available",
+            _appState.PreferBuiltInMicOverBluetooth,
+            on => { if (!_isSyncing) _appState.PreferBuiltInMicOverBluetooth = on; });
+        preferBuiltInMicToggle = btCb;
+        btRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        stack.Children.Add(btRow);
+
+        var micFailGrid = new WpfControls.Grid();
+        micFailGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        micFailGrid.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        micFailureText = new WpfControls.TextBlock
+        {
+            FontSize = 10.2,
+            Foreground = WpfHelpers.AccentAmberBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+        var retryMicBtn = WpfHelpers.MakeModernButton(
+            content: "Retry Mic",
+            onClick: () =>
+            {
+                _onRetryMicrophone?.Invoke();
+                RefreshMicStatus();
+            },
+            cornerRadius: 6,
+            padding: new Wpf.Thickness(8, 2.5, 8, 2.5),
+            fontSize: 10.2);
+        retryMicBtn.Margin = new Wpf.Thickness(8, 0, 0, 0);
+        WpfControls.Grid.SetColumn(micFailureText, 0);
+        WpfControls.Grid.SetColumn(retryMicBtn, 1);
+        micFailGrid.Children.Add(micFailureText);
+        micFailGrid.Children.Add(retryMicBtn);
+        micFailureBanner = WpfHelpers.MakeRoundedBorder(
+            child: micFailGrid,
+            cornerRadius: 7,
+            background: WpfHelpers.HexBrush("#24FFB340"),
+            borderBrush: WpfHelpers.HexBrush("#59FFB340"),
+            borderThickness: 0.75,
+            padding: new Wpf.Thickness(8, 5, 8, 5));
+        micFailureBanner.Margin = new Wpf.Thickness(0, 0, 0, 7);
+        micFailureBanner.Visibility = Wpf.Visibility.Collapsed;
+        stack.Children.Add(micFailureBanner);
 
         // Voice engine picker (persisted across launches)
         var (engineRow, sttCombo) = MakeLabeledCombo(
@@ -1478,7 +1731,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         // Background mode toggle
         var (bgRow, bgCb, _) = MakeToggleRow(
             "Background Mode",
-            "Prefer background UIA/scripts & restore your mouse cursor after clicks",
+            "Keeps your cursor in place and prefers background UIA clicks; typing and shortcuts still use the front window",
             _appState.BackgroundModeEnabled,
             on => { if (!_isSyncing) _appState.BackgroundModeEnabled = on; });
         bgToggle = bgCb;
@@ -1593,12 +1846,13 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     }
 
     private WpfControls.Border BuildAdvancedExpander(
+        out WpfControls.CheckBox showDeveloperControlsToggle,
+        out WpfControls.StackPanel developerControlsPanel,
         out WpfControls.CheckBox useCustomToggle,
         out WpfControls.StackPanel customPanel,
         out WpfControls.Button presetVercel,
         out WpfControls.Button presetOllama,
         out WpfControls.Button presetLmStudio,
-        out WpfControls.Button presetOpenRouter,
         out WpfControls.Button presetVllm,
         out WpfControls.Button detectOllamaBtn,
         out WpfControls.WrapPanel ollamaWrap,
@@ -1614,6 +1868,9 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.CheckBox autoEffortToggle,
         out Wpf.UIElement openAIFastModeRow,
         out WpfControls.CheckBox openAIFastModeToggle,
+        out Wpf.UIElement openAITerraVisionRow,
+        out WpfControls.CheckBox openAITerraVisionToggle,
+        out WpfControls.CheckBox anthropicWebSearchToggle,
         out WpfControls.CheckBox chimesToggle,
         out WpfControls.Grid bargeInRow,
         out WpfControls.CheckBox bargeInToggle,
@@ -1623,6 +1880,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.ComboBox pttTriggerCombo,
         out WpfControls.Grid pttModeRow,
         out WpfControls.ComboBox pttModeCombo,
+        out WpfControls.CheckBox pauseWhenLockedToggle,
+        out WpfControls.CheckBox highResScreenshotsToggle,
         out WpfControls.CheckBox cropToggle,
         out WpfControls.TextBlock historyTurnsLabel,
         out WpfControls.CheckBox shellToggle,
@@ -1630,7 +1889,10 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out Wpf.UIElement cdpPortContainer,
         out WpfControls.TextBox cdpPortBox,
         out WpfControls.CheckBox confirmToggle,
+        out WpfControls.CheckBox confirmSendsToggle,
+        out WpfControls.CheckBox guardLinksToggle,
         out WpfControls.CheckBox stealthToggle,
+        out WpfControls.ComboBox pillPlacementCombo,
         out WpfControls.CheckBox launchAtLoginToggle,
         out WpfControls.TextBlock launchAtLoginSubtitle,
         out WpfControls.ComboBox cmdBarHkCombo,
@@ -1639,6 +1901,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.Grid sysAudioBufRow,
         out WpfControls.TextBlock memorySubtitle,
         out WpfControls.Button copyMcpBtn,
+        out WpfControls.Button copyDiagnosticsBtn,
         out WpfControls.TextBlock footerInfo,
         out WpfControls.Button reset30dBtn,
         out WpfControls.Button clearLogBtn,
@@ -1647,13 +1910,30 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     {
         var body = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical, Margin = new Wpf.Thickness(0, 8, 0, 0) };
 
-        // 1. Model & Speed
+        // Developer Controls master toggle
+        var (devRow, devCb, _) = MakeToggleRow(
+            "Developer Controls",
+            "Show local endpoints, helper models, vision tuning, shell/CDP & MCP",
+            _appState.ShowDeveloperControls,
+            on => { if (!_isSyncing) _appState.ShowDeveloperControls = on; });
+        showDeveloperControlsToggle = devCb;
+        devRow.Margin = new Wpf.Thickness(2, 0, 2, 8);
+        body.Children.Add(devRow);
+
+        developerControlsPanel = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+
+        // 1. Model & Speed (inside Developer Controls)
         var modelBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
         var (ucRow, ucCb, _) = MakeToggleRow(
             "Use Local / Custom Endpoint (Experimental)",
             null,
             _appState.ProviderChoice == LLMProviderChoice.Custom,
-            on => { if (!_isSyncing) _appState.ProviderChoice = on ? LLMProviderChoice.Custom : LLMProviderChoice.Anthropic; });
+            on =>
+            {
+                if (_isSyncing) return;
+                CancelKeyValidation(clearStatus: true);
+                _appState.ProviderChoice = on ? LLMProviderChoice.Custom : LLMProviderChoice.Anthropic;
+            });
         useCustomToggle = ucCb;
         modelBody.Children.Add(ucRow);
 
@@ -1662,7 +1942,6 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         presetVercel = MakePresetChip("Vercel DeepSeek 1k/s", VercelBaseUrl, VercelModelId);
         presetOllama = MakePresetChip("Ollama", OllamaBaseUrl, "qwen3.5:9b");
         presetLmStudio = MakePresetChip("LM Studio", "http://localhost:1234/v1", "local-model");
-        presetOpenRouter = MakePresetChip("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-haiku-5-5");
         presetVllm = MakePresetChip("vLLM", "http://localhost:8000/v1", "Qwen/Qwen3.8-27B");
         presetVllm.ToolTip = "Local or SSH-tunneled vLLM / SGLang server (e.g. Qwen/Qwen3.8-27B or Hcompany/Holo3.1-35B-A3B)";
         detectOllamaBtn = WpfHelpers.MakeModernButton("Detect Ollama", DetectOllamaModels, cornerRadius: 6, padding: new Wpf.Thickness(8, 2.5, 8, 2.5), fontSize: 10.5);
@@ -1670,7 +1949,6 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         presetsWrap.Children.Add(presetVercel);
         presetsWrap.Children.Add(presetOllama);
         presetsWrap.Children.Add(presetLmStudio);
-        presetsWrap.Children.Add(presetOpenRouter);
         presetsWrap.Children.Add(presetVllm);
         presetsWrap.Children.Add(detectOllamaBtn);
         customPanel.Children.Add(presetsWrap);
@@ -1759,7 +2037,104 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         openAIFastModeToggle = fmCb;
         fmRow.Margin = new Wpf.Thickness(0, 6, 0, 0);
         modelBody.Children.Add(fmRow);
-        body.Children.Add(MakeAdvSubGroup("Model & Speed", modelBody));
+
+        var (terraRow, terraCb, _) = MakeToggleRow("OpenAI Terra for Vision Turns", "Use GPT-6 Terra on screenshot turns for stronger visual grounding", _appState.UseOpenAITerraForVision, on => { if (!_isSyncing) _appState.UseOpenAITerraForVision = on; });
+        openAITerraVisionRow = terraRow;
+        openAITerraVisionToggle = terraCb;
+        terraRow.Margin = new Wpf.Thickness(0, 6, 0, 0);
+        modelBody.Children.Add(terraRow);
+
+        var (wsRow, wsCb, _) = MakeToggleRow("Anthropic Web Search (Opt-in)", "Allow Claude to use built-in web search for live answers", _appState.EnableAnthropicWebSearch, on => { if (!_isSyncing) _appState.EnableAnthropicWebSearch = on; });
+        anthropicWebSearchToggle = wsCb;
+        wsRow.Margin = new Wpf.Thickness(0, 6, 0, 0);
+        modelBody.Children.Add(wsRow);
+
+        developerControlsPanel.Children.Add(MakeAdvSubGroup("Model & Speed", modelBody));
+
+        // 2. Developer Vision, Shell & MCP (inside Developer Controls)
+        var devAutoBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        var (hrRow, hrCb, _) = MakeToggleRow("High-Res Screenshots", "Capture up to 2576px for sharper small text on supported high-res models", _appState.HighResScreenshots, on => { if (!_isSyncing) _appState.HighResScreenshots = on; });
+        highResScreenshotsToggle = hrCb;
+        hrRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        devAutoBody.Children.Add(hrRow);
+
+        var (crRow, crCb, _) = MakeToggleRow("Prefer Active Window Crop", "Faster & ~40% cheaper vision tokens (off = full display)", _appState.PreferActiveWindowCrop, on => { if (!_isSyncing) _appState.PreferActiveWindowCrop = on; });
+        cropToggle = crCb;
+        crRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        devAutoBody.Children.Add(crRow);
+
+        // Screenshot history turns stepper
+        var histRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        histRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        histRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        historyTurnsLabel = new WpfControls.TextBlock { FontSize = 11.5, VerticalAlignment = Wpf.VerticalAlignment.Center };
+        var stepBtns = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
+        var minusBtn = WpfHelpers.MakeModernButton("\u2212", () => _appState.ScreenshotHistoryTurns = Math.Max(1, _appState.ScreenshotHistoryTurns - 1), cornerRadius: 6, padding: new Wpf.Thickness(8, 1.5, 8, 1.5), fontSize: 12);
+        var plusBtn = WpfHelpers.MakeModernButton("+", () => _appState.ScreenshotHistoryTurns = Math.Min(10, _appState.ScreenshotHistoryTurns + 1), cornerRadius: 6, padding: new Wpf.Thickness(8, 1.5, 8, 1.5), fontSize: 12);
+        plusBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
+        stepBtns.Children.Add(minusBtn);
+        stepBtns.Children.Add(plusBtn);
+        WpfControls.Grid.SetColumn(historyTurnsLabel, 0);
+        WpfControls.Grid.SetColumn(stepBtns, 1);
+        histRow.Children.Add(historyTurnsLabel);
+        histRow.Children.Add(stepBtns);
+        devAutoBody.Children.Add(histRow);
+
+        var (shRow, shCb, _) = MakeToggleRow("Instant App & Tab Shortcuts (Shell/Scripts)", "Allow sandboxed PowerShell & browser tab reuse helpers", _appState.AllowShellCommands, on => { if (!_isSyncing) _appState.AllowShellCommands = on; });
+        shellToggle = shCb;
+        shRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        devAutoBody.Children.Add(shRow);
+
+        // Browser CDP + port
+        var cdpOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
+        cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var (cdpRow, cdpCb, _) = MakeToggleRow("Background Browser Control (CDP)", "Optional Chrome / Edge / Brave DevTools bridge", _appState.EnableBrowserCdp, on => { if (!_isSyncing) _appState.EnableBrowserCdp = on; });
+        cdpToggle = cdpCb;
+        var (portCont, portTb, _) = WpfHelpers.MakeDarkTextBox("9222", _appState.CdpPort.ToString(CultureInfo.InvariantCulture), width: 62, fontSize: 11.5, height: 25);
+        cdpPortContainer = portCont;
+        cdpPortBox = portTb;
+        portTb.LostKeyboardFocus += (_, _) => CommitCdpPort();
+        portTb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { CommitCdpPort(); e.Handled = true; } };
+        portCont.Margin = new Wpf.Thickness(8, 0, 0, 0);
+        portCont.Visibility = _appState.EnableBrowserCdp ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        WpfControls.Grid.SetColumn(cdpRow, 0);
+        WpfControls.Grid.SetColumn(portCont, 1);
+        cdpOuter.Children.Add(cdpRow);
+        cdpOuter.Children.Add(portCont);
+        devAutoBody.Children.Add(cdpOuter);
+
+        devAutoBody.Children.Add(WpfHelpers.MakeDivider(6));
+
+        // MCP Server
+        var mcpRow = new WpfControls.Grid();
+        mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var mcpTextStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        mcpTextStack.Children.Add(new WpfControls.TextBlock { Text = "MCP Server (Benson.exe --mcp)", FontSize = 12 });
+        mcpTextStack.Children.Add(new WpfControls.TextBlock { Text = "Drive Benson safely from Claude Code, Cursor, or Codex", FontSize = 10, Foreground = WpfHelpers.TextMutedBrush });
+        WpfControls.Button? localCopyBtn = null;
+        copyMcpBtn = WpfHelpers.MakeModernButton("Copy Config", () =>
+        {
+            var snippet = JarvisMcpServer.McpConfigSnippet();
+            try { Wpf.Clipboard.SetText(snippet); }
+            catch { _tools.SetClipboard(snippet); }
+            if (localCopyBtn is not null)
+            {
+                localCopyBtn.Content = "Copied!";
+                FlashLater(1800, () => localCopyBtn.Content = "Copy Config");
+            }
+        }, cornerRadius: 6, padding: new Wpf.Thickness(8, 3, 8, 3), fontSize: 11);
+        localCopyBtn = copyMcpBtn;
+        copyMcpBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
+        WpfControls.Grid.SetColumn(mcpTextStack, 0);
+        WpfControls.Grid.SetColumn(copyMcpBtn, 1);
+        mcpRow.Children.Add(mcpTextStack);
+        mcpRow.Children.Add(copyMcpBtn);
+        devAutoBody.Children.Add(mcpRow);
+
+        developerControlsPanel.Children.Add(MakeAdvSubGroup("Vision, Shell & MCP", devAutoBody));
+        body.Children.Add(developerControlsPanel);
 
         // 2. Voice & Audio
         var voiceBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
@@ -1801,6 +2176,11 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         ptmRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
         voiceBody.Children.Add(ptmRow);
 
+        var (plRow, plCb, _) = MakeToggleRow("Pause Listening When Locked", "Stop listening automatically while Windows is locked or asleep", _appState.PauseListeningWhenLocked, on => { if (!_isSyncing) _appState.PauseListeningWhenLocked = on; });
+        pauseWhenLockedToggle = plCb;
+        plRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        voiceBody.Children.Add(plRow);
+
         // System Audio Ear
         var (saRow, saCb, _) = MakeToggleRow("System Audio Ear (RAM-only)", "Rolling loopback buffer (purged on sleep; transcribed only when asked)", _appState.EnableSystemAudioEar, on => { if (!_isSyncing) _appState.EnableSystemAudioEar = on; });
         sysAudioToggle = saCb;
@@ -1827,63 +2207,35 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         voiceBody.Children.Add(sysAudioBufRow);
         body.Children.Add(MakeAdvSubGroup("Voice & Audio", voiceBody));
 
-        // 3. Automation & Privacy
+        // 3. Safety & Privacy
         var autoBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
-        var (crRow, crCb, _) = MakeToggleRow("Prefer Active Window Crop", "Faster & ~40% cheaper vision tokens (off = full display)", _appState.PreferActiveWindowCrop, on => { if (!_isSyncing) _appState.PreferActiveWindowCrop = on; });
-        cropToggle = crCb;
-        crRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        autoBody.Children.Add(crRow);
-
-        // Screenshot history turns stepper
-        var histRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
-        histRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-        histRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
-        historyTurnsLabel = new WpfControls.TextBlock { FontSize = 11.5, VerticalAlignment = Wpf.VerticalAlignment.Center };
-        var stepBtns = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Horizontal };
-        var minusBtn = WpfHelpers.MakeModernButton("\u2212", () => _appState.ScreenshotHistoryTurns = Math.Max(1, _appState.ScreenshotHistoryTurns - 1), cornerRadius: 6, padding: new Wpf.Thickness(8, 1.5, 8, 1.5), fontSize: 12);
-        var plusBtn = WpfHelpers.MakeModernButton("+", () => _appState.ScreenshotHistoryTurns = Math.Min(10, _appState.ScreenshotHistoryTurns + 1), cornerRadius: 6, padding: new Wpf.Thickness(8, 1.5, 8, 1.5), fontSize: 12);
-        plusBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
-        stepBtns.Children.Add(minusBtn);
-        stepBtns.Children.Add(plusBtn);
-        WpfControls.Grid.SetColumn(historyTurnsLabel, 0);
-        WpfControls.Grid.SetColumn(stepBtns, 1);
-        histRow.Children.Add(historyTurnsLabel);
-        histRow.Children.Add(stepBtns);
-        autoBody.Children.Add(histRow);
-
-        var (shRow, shCb, _) = MakeToggleRow("Instant App & Tab Shortcuts (Shell/Scripts)", "Allow sandboxed PowerShell & browser tab reuse helpers", _appState.EnableShellAndScripts, on => { if (!_isSyncing) _appState.EnableShellAndScripts = on; });
-        shellToggle = shCb;
-        shRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
-        autoBody.Children.Add(shRow);
-
-        // Browser CDP + port
-        var cdpOuter = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 6) };
-        cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-        cdpOuter.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
-        var (cdpRow, cdpCb, _) = MakeToggleRow("Background Browser Control (CDP)", "Optional Chrome / Edge / Brave DevTools bridge", _appState.EnableBrowserCdp, on => { if (!_isSyncing) _appState.EnableBrowserCdp = on; });
-        cdpToggle = cdpCb;
-        var (portCont, portTb, _) = WpfHelpers.MakeDarkTextBox("9222", _appState.CdpPort.ToString(CultureInfo.InvariantCulture), width: 62, fontSize: 11.5, height: 25);
-        cdpPortContainer = portCont;
-        cdpPortBox = portTb;
-        portTb.LostKeyboardFocus += (_, _) => CommitCdpPort();
-        portTb.KeyDown += (_, e) => { if (e.Key == WpfInput.Key.Enter) { CommitCdpPort(); e.Handled = true; } };
-        portCont.Margin = new Wpf.Thickness(8, 0, 0, 0);
-        portCont.Visibility = _appState.EnableBrowserCdp ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
-        WpfControls.Grid.SetColumn(cdpRow, 0);
-        WpfControls.Grid.SetColumn(portCont, 1);
-        cdpOuter.Children.Add(cdpRow);
-        cdpOuter.Children.Add(portCont);
-        autoBody.Children.Add(cdpOuter);
-
         var (cfRow, cfCb, _) = MakeToggleRow("Confirm Before Risky Actions", "Require explicit approval for destructive or outbound actions", _appState.RequireVoiceConfirmation, on => { if (!_isSyncing) _appState.RequireVoiceConfirmation = on; });
         confirmToggle = cfCb;
         cfRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
         autoBody.Children.Add(cfRow);
 
+        var (csRow, csCb, _) = MakeToggleRow("Confirm Before Sending", "Ask before sending emails, chat messages, or posts", _appState.ConfirmSends, on => { if (!_isSyncing) _appState.ConfirmSends = on; });
+        confirmSendsToggle = csCb;
+        csRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        autoBody.Children.Add(csRow);
+
+        var (glRow, glCb, _) = MakeToggleRow("Guard Unrequested Links", "Block unexpected URLs from untrusted pages or prompts", _appState.GuardUnrequestedLinks, on => { if (!_isSyncing) _appState.GuardUnrequestedLinks = on; });
+        guardLinksToggle = glCb;
+        glRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        autoBody.Children.Add(glRow);
+
         var (stRow, stCb, _) = MakeToggleRow("Stealth on Screen Share", "Hide orb, status pill & HUD overlays during screen shares", _appState.StealthOnScreenShare, on => { if (!_isSyncing) _appState.StealthOnScreenShare = on; });
         stealthToggle = stCb;
+        stRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
         autoBody.Children.Add(stRow);
-        body.Children.Add(MakeAdvSubGroup("Automation & Privacy", autoBody));
+
+        var (pillRow, pillCb) = MakeLabeledCombo(
+            "Status Pill",
+            Enum.GetValues<StatusPillPlacement>().Select(p => ((object)p, StatusPillPolicy.DisplayName(p))),
+            v => { if (!_isSyncing) _appState.StatusPillPlacement = StatusPillPolicy.ToWireValue((StatusPillPlacement)v); });
+        pillPlacementCombo = pillCb;
+        autoBody.Children.Add(pillRow);
+        body.Children.Add(MakeAdvSubGroup("Safety & Display", autoBody));
 
         // 4. System & Data
         var sysBody = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
@@ -1934,32 +2286,30 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         memRow.Children.Add(clearMemBtn);
         sysBody.Children.Add(memRow);
 
-        // MCP Server
-        var mcpRow = new WpfControls.Grid();
-        mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-        mcpRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
-        var mcpTextStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
-        mcpTextStack.Children.Add(new WpfControls.TextBlock { Text = "MCP Server (Benson.exe --mcp)", FontSize = 12 });
-        mcpTextStack.Children.Add(new WpfControls.TextBlock { Text = "Drive Benson safely from Claude Code, Cursor, or Codex", FontSize = 10, Foreground = WpfHelpers.TextMutedBrush });
-        WpfControls.Button? localCopyBtn = null;
-        copyMcpBtn = WpfHelpers.MakeModernButton("Copy Config", () =>
+        // Share-safe Diagnostics report
+        var diagRow = new WpfControls.Grid();
+        diagRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        diagRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        var diagTextStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
+        diagTextStack.Children.Add(new WpfControls.TextBlock { Text = "Diagnostics Report", FontSize = 12 });
+        diagTextStack.Children.Add(new WpfControls.TextBlock { Text = "Share-safe snapshot with timings (no keys or speech text)", FontSize = 10, Foreground = WpfHelpers.TextMutedBrush });
+        WpfControls.Button? localDiagBtn = null;
+        copyDiagnosticsBtn = WpfHelpers.MakeModernButton("Copy Diagnostics", () =>
         {
-            var snippet = JarvisMcpServer.McpConfigSnippet();
-            try { Wpf.Clipboard.SetText(snippet); }
-            catch { _tools.SetClipboard(snippet); }
-            if (localCopyBtn is not null)
+            CopyDiagnosticsReport();
+            if (localDiagBtn is not null)
             {
-                localCopyBtn.Content = "Copied!";
-                FlashLater(1800, () => localCopyBtn.Content = "Copy Config");
+                localDiagBtn.Content = "Copied!";
+                FlashLater(1800, () => localDiagBtn.Content = "Copy Diagnostics");
             }
         }, cornerRadius: 6, padding: new Wpf.Thickness(8, 3, 8, 3), fontSize: 11);
-        localCopyBtn = copyMcpBtn;
-        copyMcpBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
-        WpfControls.Grid.SetColumn(mcpTextStack, 0);
-        WpfControls.Grid.SetColumn(copyMcpBtn, 1);
-        mcpRow.Children.Add(mcpTextStack);
-        mcpRow.Children.Add(copyMcpBtn);
-        sysBody.Children.Add(mcpRow);
+        localDiagBtn = copyDiagnosticsBtn;
+        copyDiagnosticsBtn.Margin = new Wpf.Thickness(6, 0, 0, 0);
+        WpfControls.Grid.SetColumn(diagTextStack, 0);
+        WpfControls.Grid.SetColumn(copyDiagnosticsBtn, 1);
+        diagRow.Children.Add(diagTextStack);
+        diagRow.Children.Add(copyDiagnosticsBtn);
+        sysBody.Children.Add(diagRow);
         body.Children.Add(MakeAdvSubGroup("System & Data", sysBody));
 
         // Footer
@@ -1986,7 +2336,11 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             setupBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
             WpfControls.Grid.SetColumn(setupBtn, 3);
         }
-        var refreshBtn = WpfHelpers.MakeModernButton("Refresh", _onRefreshPermissions, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10);
+        var refreshBtn = WpfHelpers.MakeModernButton("Refresh", () =>
+        {
+            _onRefreshPermissions();
+            RefreshMicStatus();
+        }, cornerRadius: 6, padding: new Wpf.Thickness(7, 2.5, 7, 2.5), fontSize: 10);
         refreshBtn.Margin = new Wpf.Thickness(4, 0, 0, 0);
 
         WpfControls.Grid.SetColumn(footerInfo, 0);
@@ -2315,11 +2669,258 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         _ollamaStatusText.Visibility = string.IsNullOrEmpty(text) ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
     }
 
-    private void ShowKeyStatus(string message, bool isError = false)
+    private void ShowKeyStatus(string message, bool isError = false, WpfMedia.Brush? foreground = null)
     {
         _keyStatusNote.Text = message;
-        _keyStatusNote.Foreground = isError ? WpfHelpers.AccentRedBrush : WpfHelpers.AccentGreenBrush;
+        _keyStatusNote.Foreground = foreground ?? (isError ? WpfHelpers.AccentRedBrush : WpfHelpers.AccentGreenBrush);
         _keyStatusNote.Visibility = Wpf.Visibility.Visible;
+    }
+
+    private void CancelKeyValidation(bool clearStatus = false)
+    {
+        _keyValidationGen++;
+        try { _keyValidationCts?.Cancel(); } catch { }
+        try { _keyValidationCts?.Dispose(); } catch { }
+        _keyValidationCts = null;
+        if (clearStatus)
+        {
+            _keyStatusNote.Text = string.Empty;
+            _keyStatusNote.Visibility = Wpf.Visibility.Collapsed;
+        }
+    }
+
+    private void ValidateSavedKeyAsync(SecretAccount account, string rawKey, string friendlyName)
+    {
+        ApiKeyValidationTarget? target = account switch
+        {
+            SecretAccount.Anthropic => ApiKeyValidationTarget.Anthropic,
+            SecretAccount.OpenAI => ApiKeyValidationTarget.OpenAI,
+            SecretAccount.OpenRouter => ApiKeyValidationTarget.OpenRouter,
+            SecretAccount.Custom => ApiKeyValidationTarget.Custom(_appState.CustomBaseUrl),
+            _ => null
+        };
+
+        if (target is null)
+        {
+            ShowKeyStatus($"{friendlyName} key saved.");
+            return;
+        }
+
+        CancelKeyValidation(clearStatus: false);
+        int gen = _keyValidationGen;
+        var cts = new CancellationTokenSource();
+        _keyValidationCts = cts;
+        var ct = cts.Token;
+
+        ShowKeyStatus($"{friendlyName} key saved. Checking...", foreground: WpfHelpers.TextSecondaryBrush);
+
+        _ = Task.Run(async () =>
+        {
+            ApiKeyCheckResult result;
+            try
+            {
+                result = await ApiKeyValidator.ValidateAsync(target, rawKey, ct: ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                result = ApiKeyCheckResult.Inconclusive("network error");
+            }
+
+            RunOnUi(() =>
+            {
+                if (_disposed || gen != _keyValidationGen) return;
+                var brush = result.IsProblem
+                    ? WpfHelpers.AccentAmberBrush
+                    : result.Status == ApiKeyCheckStatus.Valid
+                        ? WpfHelpers.AccentGreenBrush
+                        : WpfHelpers.TextSecondaryBrush;
+                ShowKeyStatus(result.Note, isError: result.IsProblem, foreground: brush);
+            });
+        });
+    }
+
+    private void RefreshMicDeviceDropdown()
+    {
+        if (_disposed) return;
+        bool prevSync = _isSyncing;
+        _isSyncing = true;
+        try
+        {
+            string selectedId = _appState.SelectedAudioInputDeviceId ?? string.Empty;
+            _micDeviceCombo.Items.Clear();
+            _micDeviceCombo.Items.Add(new WpfControls.ComboBoxItem
+            {
+                Content = "System Default",
+                Tag = string.Empty
+            });
+
+            IReadOnlyList<AudioInputDeviceInfo> devices = [];
+            try
+            {
+                if (_audioInputDevices is not null)
+                    devices = _audioInputDevices.GetInputDevices();
+            }
+            catch
+            {
+                devices = [];
+            }
+
+            bool foundSelected = string.IsNullOrEmpty(selectedId);
+            foreach (var dev in devices)
+            {
+                string suffix = dev.IsBluetooth
+                    ? " [Bluetooth]"
+                    : dev.IsBuiltIn
+                        ? " [Built-in]"
+                        : string.Empty;
+                if (dev.IsDefault)
+                    suffix += " (Default)";
+                _micDeviceCombo.Items.Add(new WpfControls.ComboBoxItem
+                {
+                    Content = $"{dev.Name}{suffix}",
+                    Tag = dev.Id
+                });
+                if (!foundSelected && string.Equals(dev.Id, selectedId, StringComparison.OrdinalIgnoreCase))
+                    foundSelected = true;
+            }
+
+            if (!foundSelected)
+            {
+                _micDeviceCombo.Items.Add(new WpfControls.ComboBoxItem
+                {
+                    Content = "Saved device (disconnected)",
+                    Tag = selectedId
+                });
+            }
+
+            SelectComboByTag(_micDeviceCombo, selectedId);
+        }
+        finally
+        {
+            _isSyncing = prevSync;
+        }
+    }
+
+    private void SyncMicFailureBanner()
+    {
+        string? detail = null;
+        try { detail = _getMicFailureDetail?.Invoke(); } catch { }
+        if (!string.IsNullOrWhiteSpace(detail))
+        {
+            _micFailureText.Text = detail.Trim();
+            _micFailureBanner.Visibility = Wpf.Visibility.Visible;
+        }
+        else
+        {
+            _micFailureBanner.Visibility = Wpf.Visibility.Collapsed;
+        }
+    }
+
+    private void CopyDiagnosticsReport()
+    {
+        var provider = _appState.ProviderChoice == LLMProviderChoice.Auto
+            ? LLMProviderChoice.Anthropic
+            : _appState.ProviderChoice;
+        string readiness = DiagnosticsReport.ProviderReadinessSummary(
+            provider,
+            _appState.HasAnthropicKey,
+            _appState.HasOpenAIKey,
+            _appState.HasOpenRouterKey,
+            _appState.HasCustomKey,
+            _appState.OpenRouterModelId,
+            _appState.CustomBaseUrl,
+            _appState.CustomModelId,
+            _appState.AnthropicFastModel,
+            _appState.OpenAIFastModel);
+
+        var perms = _appState.Permissions;
+        var build = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.5.8";
+        var activeModel = provider switch
+        {
+            LLMProviderChoice.OpenAI => _appState.OpenAIFastModel,
+            LLMProviderChoice.OpenRouter => _appState.OpenRouterModelId,
+            LLMProviderChoice.Custom => string.IsNullOrWhiteSpace(_appState.CustomModelId) ? "(unset)" : _appState.CustomModelId,
+            _ => _appState.AnthropicFastModel
+        };
+
+        var settingsRows = new List<(string Key, string Value)>
+        {
+            ("provider", $"{provider} ({readiness})"),
+            ("effort", _appState.ReasoningEffort.ToString()),
+            ("stt_mode", _appState.SttMode.ToString()),
+            ("parakeet_choice", _appState.ParakeetModelChoice.ToString()),
+            ("voice_reply", _appState.VoiceReplyChoice.ToString()),
+            ("listening_enabled", _appState.ListeningEnabled ? "on" : "off"),
+            ("paused_for_lock", _appState.IsListeningPausedForLock ? "yes" : "no"),
+            ("pause_when_locked", _appState.PauseListeningWhenLocked ? "on" : "off"),
+            ("mic_selection", string.IsNullOrWhiteSpace(_appState.SelectedAudioInputDeviceId) ? "system_default" : "custom_device"),
+            ("prefer_builtin_mic", _appState.PreferBuiltInMicOverBluetooth ? "on" : "off"),
+            ("background_mode", _appState.BackgroundModeEnabled ? "on" : "off"),
+            ("privacy_shield", _appState.EnablePrivacyShield ? "on" : "off"),
+            ("high_res_screenshots", _appState.HighResScreenshots ? "on" : "off"),
+            ("openai_terra_vision", _appState.UseOpenAITerraForVision ? "on" : "off"),
+            ("anthropic_web_search", _appState.EnableAnthropicWebSearch ? "on" : "off"),
+            ("allow_shell_commands", _appState.AllowShellCommands ? "on" : "off"),
+            ("confirm_sends", _appState.ConfirmSends ? "on" : "off"),
+            ("guard_unrequested_links", _appState.GuardUnrequestedLinks ? "on" : "off"),
+            ("status_pill_placement", _appState.StatusPillPlacement),
+            ("developer_controls", _appState.ShowDeveloperControls ? "on" : "off")
+        };
+
+        var modelRows = new List<(string Key, string Value)>
+        {
+            ("active_model", activeModel),
+            ("openrouter_messages_api", provider == LLMProviderChoice.OpenRouter
+                ? (OpenRouterCatalog.UsesAnthropicMessagesApi(_appState.OpenRouterModelId) ? "yes" : "no")
+                : "n/a"),
+            ("earlybird", _appState.IsEarlybirdAvailable ? (_appState.IsEarlybirdLoadedInRam ? "loaded" : "available") : "missing"),
+            ("parakeet", _appState.IsParakeetInstalled ? (_appState.IsParakeetLoadedInRam ? "loaded" : "installed") : "not_installed"),
+            ("silero_vad", _appState.IsSileroVadInstalled ? (_appState.IsSileroVadLoaded ? "loaded" : "installed") : "not_installed")
+        };
+
+        var permRows = new List<(string Key, string Value)>
+        {
+            ("microphone", perms.Microphone ? "granted" : "missing"),
+            ("speech", perms.SpeechRecognition ? "ready" : "missing"),
+            ("accessibility", perms.Accessibility ? "ready" : "missing"),
+            ("screen_capture", perms.ScreenRecording ? "ready" : "missing")
+        };
+
+        string? lastError = _appState.LastErrorMessage;
+        string? micFail = null;
+        try { micFail = _getMicFailureDetail?.Invoke(); } catch { }
+        if (string.IsNullOrWhiteSpace(lastError) && !string.IsNullOrWhiteSpace(micFail))
+            lastError = micFail;
+
+        var snapshot = new DiagnosticsSnapshot(
+            AppVersion: _versionString,
+            Build: build,
+            OsVersion: Environment.OSVersion.VersionString,
+            Settings: settingsRows,
+            Models: modelRows,
+            Permissions: permRows,
+            Timings: StageTimingRecorder.Shared.Recent(),
+            LastError: lastError,
+            RecentLog: _appState.GetRecentLog());
+
+        string rendered = DiagnosticsReport.Render(snapshot);
+        try { Wpf.Clipboard.SetText(rendered); }
+        catch { _tools.SetClipboard(rendered); }
+    }
+
+    private static void OpenExternalUrl(string url)
+    {
+        try
+        {
+            using var _ = Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch
+        {
+        }
     }
 
     // MARK: - Small Widget Builders
@@ -2355,7 +2956,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             {
                 pb.Clear();
                 _appState.RefreshSecretStatus();
-                ShowKeyStatus($"{friendlyName} key saved.");
+                ValidateSavedKeyAsync(account, raw, friendlyName);
             }
             else
             {
@@ -2370,6 +2971,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
         void DoClear()
         {
+            CancelKeyValidation(clearStatus: false);
             bool ok = _secrets.Delete(account);
             pb.Clear();
             _appState.RefreshSecretStatus();
@@ -2744,6 +3346,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        CancelKeyValidation();
+        try { _openRouterPicker.Dispose(); } catch { }
         _appState.PropertyChanged -= OnAppStatePropertyChanged;
         _appState.DrawingsChanged -= OnDrawingsChanged;
         _appState.LogChanged -= OnLogChanged;

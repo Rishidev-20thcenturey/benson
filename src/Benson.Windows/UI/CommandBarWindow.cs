@@ -24,6 +24,16 @@ public sealed class CommandBarWindow : Wpf.Window, IDisposable
     private const double BarHeight = 58.0;
     private const int MaxHistoryCount = 30;
 
+    private static readonly string[] ExamplePlaceholders =
+    [
+        "Try: \"Open YouTube and search lo-fi beats\"",
+        "Try: \"Summarize what is on my screen\"",
+        "Try: \"Tile this window to the left half\"",
+        "Try: \"Remind me in 10 minutes to check the build\"",
+        "Try: \"Find the download button and circle it\"",
+        "Try: \"Read this page and list the key points\""
+    ];
+
     private readonly Func<bool> _hasRunningTask;
     private readonly Action<string> _onSubmit;
     private readonly Action<string> _onSteer;
@@ -38,6 +48,7 @@ public sealed class CommandBarWindow : Wpf.Window, IDisposable
 
     private readonly List<string> _history = [];
     private int? _historyIndex;
+    private int _placeholderIndex;
     private string _draftBeforeHistory = string.Empty;
     private IntPtr _previousHwnd;
     private bool _isSteeringMode;
@@ -153,13 +164,14 @@ public sealed class CommandBarWindow : Wpf.Window, IDisposable
         };
         _placeholder = new WpfControls.TextBlock
         {
-            Text = "Ask Benson anything\u2026",
+            Text = ExamplePlaceholders[0],
             FontFamily = WpfHelpers.UiFont,
             FontSize = 14,
             FontWeight = Wpf.FontWeights.Medium,
             Foreground = WpfHelpers.HexBrush("#6EFFFFFF"),
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             Margin = new Wpf.Thickness(2, 0, 0, 0),
+            TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
             IsHitTestVisible = false
         };
         _inputBox.TextChanged += (_, _) => UpdateInputAffordances();
@@ -274,7 +286,15 @@ public sealed class CommandBarWindow : Wpf.Window, IDisposable
             _isSteeringMode = _hasRunningTask();
             _normalIcon.Visibility = _isSteeringMode ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
             _steerIcon.Visibility = _isSteeringMode ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
-            _placeholder.Text = _isSteeringMode ? "Steer Benson\u2026" : "Ask Benson anything\u2026";
+            if (_isSteeringMode)
+            {
+                _placeholder.Text = "Steer Benson...";
+            }
+            else
+            {
+                _placeholder.Text = ExamplePlaceholders[_placeholderIndex % ExamplePlaceholders.Length];
+                _placeholderIndex = (_placeholderIndex + 1) % ExamplePlaceholders.Length;
+            }
 
             _inputBox.Text = string.Empty;
             _historyIndex = null;

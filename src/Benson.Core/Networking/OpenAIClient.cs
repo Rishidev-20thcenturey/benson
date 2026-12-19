@@ -9,12 +9,15 @@ namespace Benson.Core.Networking;
 
 /// <summary>
 /// OpenAI Responses API client (<c>POST https://api.openai.com/v1/responses</c>) with SSE streaming
-/// tool-call execution, prompt caching (<c>prompt_cache_key: "jarvis-desktop-v4"</c>), model-aware
-/// <c>reasoning.effort</c>, and automatic HTTP 400 <c>xhigh</c> -&gt; <c>high</c> / <c>none</c> -&gt; <c>low</c> retry.
+/// tool-call execution, <c>store: false</c>, <c>detail: "original"</c> vision screenshots (with automatic
+/// <c>"high"</c> fallback for <c>gpt-6.1-terra</c> and other models), effort-scaled <c>max_output_tokens</c>,
+/// <c>ServerStreamError</c> / <c>Refusal</c> mapping, <see cref="LlmRetryContext"/> header recording,
+/// and early <c>onIgnoreKnown</c> streaming detection.
 /// </summary>
 public sealed class OpenAIClient : IJarvisLLMClient
 {
     private const string PromptCacheKey = "jarvis-desktop-v4";
+    private const string DefaultImageDetail = "original";
     private const int MaxResponseBytes = 2 * 1024 * 1024;
     private static readonly Uri EndpointUri = new("https://api.openai.com/v1/responses");
 
@@ -53,6 +56,25 @@ public sealed class OpenAIClient : IJarvisLLMClient
         }
     }
 
+    /// <summary>
+    /// Pricing multiplier applied when OpenAI Fast Mode (<c>service_tier: "fast"</c>) is active.
+    /// </summary>
+    public static double FastModeMultiplier(bool enabled) => enabled ? 2.0 : 1.0;
+
+    /// <summary>
+    /// Scales <c>max_output_tokens</c> by reasoning effort (<c>none</c>/<c>low</c>: 4096, <c>medium</c>: 8192,
+    /// <c>high</c>: 16384, <c>xhigh</c>/<c>max</c>: 32000).
+    /// </summary>
+    public static int MaxOutputTokens(string? effort) =>
+        (effort ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "none" or "low" => 4096,
+            "medium" => 8192,
+            "high" => 16384,
+            "xhigh" or "max" => 32000,
+            _ => 4096
+        };
+
     /// <inheritdoc />
     public void PrewarmConnection(string? customBaseUrl = null)
     {
@@ -66,29 +88,45 @@ public sealed class OpenAIClient : IJarvisLLMClient
             throw LLMClientException.MissingApiKey();
 
         long start = Stopwatch.GetTimestamp();
-        string effort = payload.ReasoningEffort.OpenAIValue(payload.ModelId, payload.Tier);
-
-        var (body, status) = await SendResponsesRequestAsync(payload, effort, ct).ConfigureAwait(false);
+        bool fastMode = UseFastMode;
+        bool hasImage = payload.Messages.Any(static m => m.HasImage);
+        string currentEffort = payload.ReasoningEffort.OpenAIValue(payload.ModelId, payload.Tier);
+        string currentDetail = DefaultImageDetail;
+        bool retriedDetail = false;
+        bool retriedEffort = false;
         string finalBody;
 
-        if (status == 400 && effort is "xhigh" or "none")
+        while (true)
         {
-            string fallback = effort == "xhigh" ? "high" : "low";
-            var retry = await SendResponsesRequestAsync(payload, fallback, ct).ConfigureAwait(false);
-            if (retry.Status is < 200 or >= 300)
-                throw LLMClientException.HttpError(retry.Status, LlmNetworking.ScrubErrorBody(retry.Body, payload.ApiKey));
-            finalBody = retry.Body;
-        }
-        else if (status is >= 200 and < 300)
-        {
-            finalBody = body;
-        }
-        else
-        {
-            throw LLMClientException.HttpError(status, LlmNetworking.ScrubErrorBody(body, payload.ApiKey));
+            var (body, status) = await SendResponsesRequestAsync(
+                payload, currentEffort, currentDetail, fastMode, ct).ConfigureAwait(false);
+            if (status is >= 200 and < 300)
+            {
+                finalBody = body;
+                break;
+            }
+
+            string scrubbed = LlmNetworking.ScrubErrorBody(body, payload.ApiKey);
+            if (status == 400)
+            {
+                if (!retriedDetail && hasImage && currentDetail == DefaultImageDetail && IsImageDetailError(scrubbed))
+                {
+                    retriedDetail = true;
+                    currentDetail = "high";
+                    continue;
+                }
+                if (!retriedEffort && currentEffort is "xhigh" or "none")
+                {
+                    retriedEffort = true;
+                    currentEffort = currentEffort == "xhigh" ? "high" : "low";
+                    continue;
+                }
+            }
+
+            throw LLMClientException.HttpError(status, scrubbed);
         }
 
-        var (plan, usage) = ParseResponsesApiResponse(finalBody, payload.ModelId);
+        var (plan, usage) = ParseResponsesApiResponse(finalBody, payload.ModelId, fastMode);
         return new LLMResponseResult(plan, LlmNetworking.ElapsedMs(start), payload.ModelId, usage);
     }
 
@@ -97,37 +135,82 @@ public sealed class OpenAIClient : IJarvisLLMClient
         LLMRequestPayload payload,
         Action<ActionStep> onActionReady,
         CancellationToken ct = default) =>
-        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta: null, ct);
+        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta: null, onIgnoreKnown: null, ct);
+
+    /// <inheritdoc />
+    public Task<LLMResponseResult> ExecutePlanStreamingAsync(
+        LLMRequestPayload payload,
+        Action<ActionStep> onActionReady,
+        Action<string>? onSayDelta,
+        CancellationToken ct = default) =>
+        ExecutePlanStreamingAsync(payload, onActionReady, onSayDelta, onIgnoreKnown: null, ct);
 
     /// <inheritdoc />
     public async Task<LLMResponseResult> ExecutePlanStreamingAsync(
         LLMRequestPayload payload,
         Action<ActionStep> onActionReady,
         Action<string>? onSayDelta,
+        Action<bool>? onIgnoreKnown,
         CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(payload.ApiKey))
             throw LLMClientException.MissingApiKey();
 
         long start = Stopwatch.GetTimestamp();
-        string effort = payload.ReasoningEffort.OpenAIValue(payload.ModelId, payload.Tier);
+        bool fastMode = UseFastMode;
+        bool hasImage = payload.Messages.Any(static m => m.HasImage);
+        string currentEffort = payload.ReasoningEffort.OpenAIValue(payload.ModelId, payload.Tier);
+        string currentDetail = DefaultImageDetail;
+        bool retriedDetail = false;
+        bool retriedEffort = false;
+        Action<bool>? effectiveIgnore = CombineIgnoreCallbacks(onIgnoreKnown, payload.OnIgnoreKnown);
 
-        try
+        while (true)
         {
-            return await StreamResponsesRequestAsync(payload, effort, start, onActionReady, onSayDelta, ct).ConfigureAwait(false);
-        }
-        catch (LLMClientException ex) when (ex.Kind == LLMClientErrorKind.HttpError && ex.StatusCode == 400 && effort is "xhigh" or "none")
-        {
-            string fallback = effort == "xhigh" ? "high" : "low";
-            return await StreamResponsesRequestAsync(payload, fallback, start, onActionReady, onSayDelta, ct).ConfigureAwait(false);
+            try
+            {
+                return await StreamResponsesRequestAsync(
+                    payload,
+                    currentEffort,
+                    currentDetail,
+                    fastMode,
+                    start,
+                    onActionReady,
+                    onSayDelta,
+                    effectiveIgnore,
+                    ct).ConfigureAwait(false);
+            }
+            catch (LLMClientException ex) when (ex.Kind == LLMClientErrorKind.HttpError && ex.StatusCode == 400)
+            {
+                string errText = ex.Detail ?? ex.Message;
+                if (!retriedDetail && hasImage && currentDetail == DefaultImageDetail && IsImageDetailError(errText))
+                {
+                    retriedDetail = true;
+                    currentDetail = "high";
+                    continue;
+                }
+                if (!retriedEffort && currentEffort is "xhigh" or "none")
+                {
+                    retriedEffort = true;
+                    currentEffort = currentEffort == "xhigh" ? "high" : "low";
+                    continue;
+                }
+                throw;
+            }
         }
     }
 
     /// <summary>
     /// Builds the serialized OpenAI Responses API request JSON payload.
     /// </summary>
-    public static string BuildRequestJson(LLMRequestPayload payload, string? effortOverride = null, bool stream = false, bool fastMode = false)
+    public static string BuildRequestJson(
+        LLMRequestPayload payload,
+        string? effortOverride = null,
+        bool stream = false,
+        bool fastMode = false,
+        string? imageDetailOverride = null)
     {
+        string imageDetail = string.IsNullOrWhiteSpace(imageDetailOverride) ? DefaultImageDetail : imageDetailOverride;
         var inputItems = new JsonArray();
         foreach (var msg in payload.Messages)
         {
@@ -162,7 +245,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
                     {
                         ["type"] = "input_image",
                         ["image_url"] = $"data:image/jpeg;base64,{b64}",
-                        ["detail"] = "auto"
+                        ["detail"] = imageDetail
                     });
                 }
                 inputItems.Add(new JsonObject
@@ -174,7 +257,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         }
 
         string effort = effortOverride ?? payload.ReasoningEffort.OpenAIValue(payload.ModelId, payload.Tier);
-        int maxOut = effort is "high" or "xhigh" ? 4096 : 2048;
+        int maxOut = MaxOutputTokens(effort);
 
         var root = new JsonObject
         {
@@ -199,6 +282,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
             ["parallel_tool_calls"] = false,
             ["max_output_tokens"] = maxOut,
             ["prompt_cache_key"] = PromptCacheKey,
+            ["store"] = false,
             ["reasoning"] = new JsonObject { ["effort"] = effort }
         };
 
@@ -211,9 +295,13 @@ public sealed class OpenAIClient : IJarvisLLMClient
     }
 
     /// <summary>
-    /// Parses a non-streaming OpenAI Responses API JSON response into a plan and token usage.
+    /// Parses a non-streaming OpenAI Responses API JSON response into a plan and token usage,
+    /// mapping <c>refusal</c> output items to <see cref="LLMClientException.Refusal"/>.
     /// </summary>
-    public static (ModelPlanResponse Plan, LLMTokenUsage Usage) ParseResponsesApiResponse(string json, string modelId)
+    public static (ModelPlanResponse Plan, LLMTokenUsage Usage) ParseResponsesApiResponse(
+        string json,
+        string modelId,
+        bool fastMode = false)
     {
         JsonDocument doc;
         try
@@ -231,7 +319,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
             if (root.ValueKind != JsonValueKind.Object)
                 throw LLMClientException.InvalidResponse("Root is not JSON object");
 
-            var usage = ParseUsage(root, modelId) ?? new LLMTokenUsage();
+            var usage = ParseUsage(root, modelId, fastMode) ?? new LLMTokenUsage();
 
             if (root.TryGetProperty("output", out var output) && output.ValueKind == JsonValueKind.Array)
             {
@@ -243,6 +331,37 @@ public sealed class OpenAIClient : IJarvisLLMClient
                     {
                         return (JarvisPrompts.ParsePlanJson(args), usage);
                     }
+                }
+
+                var refusalTexts = new List<string>();
+                foreach (var item in output.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                        continue;
+
+                    if (TryGetString(item, "type") == "refusal")
+                    {
+                        refusalTexts.Add(TryGetString(item, "refusal") ?? TryGetString(item, "text") ?? string.Empty);
+                    }
+
+                    if (item.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var part in content.EnumerateArray())
+                        {
+                            if (part.ValueKind == JsonValueKind.Object && TryGetString(part, "type") == "refusal")
+                            {
+                                refusalTexts.Add(TryGetString(part, "refusal") ?? TryGetString(part, "text") ?? string.Empty);
+                            }
+                        }
+                    }
+                }
+
+                if (refusalTexts.Count > 0)
+                {
+                    string combined = string.Join(
+                        " ",
+                        refusalTexts.Select(static s => s.Trim()).Where(static s => s.Length > 0));
+                    throw LLMClientException.Refusal(combined);
                 }
 
                 foreach (var item in output.EnumerateArray())
@@ -272,14 +391,83 @@ public sealed class OpenAIClient : IJarvisLLMClient
         }
     }
 
+    public static (string ErrorType, string Message) ExtractStreamError(JsonElement ev, string secretKey)
+    {
+        JsonElement? errObj = null;
+        if (ev.TryGetProperty("response", out var rObj) &&
+            rObj.ValueKind == JsonValueKind.Object &&
+            rObj.TryGetProperty("error", out var rErr) &&
+            rErr.ValueKind == JsonValueKind.Object)
+        {
+            errObj = rErr;
+        }
+        else if (ev.TryGetProperty("error", out var dErr) && dErr.ValueKind == JsonValueKind.Object)
+        {
+            errObj = dErr;
+        }
+
+        string? rawCode = (errObj is { } e1 ? TryGetString(e1, "code") : null) ?? TryGetString(ev, "code");
+        string? evType = TryGetString(ev, "type");
+        string? rawType = (errObj is { } e2 ? TryGetString(e2, "type") : null)
+            ?? (evType is "error" or "response.failed" ? null : evType);
+        string rawMsg = (errObj is { } e3 ? TryGetString(e3, "message") : null)
+            ?? TryGetString(ev, "message")
+            ?? "OpenAI stream error";
+
+        string cleanedMsg = LlmNetworking.ScrubErrorBody(rawMsg, secretKey);
+        string resolvedType = NormalizeStreamErrorType(rawCode, rawType, cleanedMsg);
+        return (resolvedType, cleanedMsg);
+    }
+
+    private static string NormalizeStreamErrorType(string? rawCode, string? rawType, string message)
+    {
+        string code = (rawCode ?? string.Empty).Trim().ToLowerInvariant();
+        string type = (rawType ?? string.Empty).Trim().ToLowerInvariant();
+        string lowMsg = message.ToLowerInvariant();
+
+        if (code == "insufficient_quota" || code.Contains("billing", StringComparison.Ordinal) ||
+            type == "billing_error" || LlmRetryPolicy.BodySaysDoNotRetry(message))
+        {
+            return "billing_error";
+        }
+        if (code == "invalid_api_key" || type == "authentication_error")
+            return "authentication_error";
+        if (code.Contains("rate_limit", StringComparison.Ordinal) || type == "rate_limit_error")
+            return "rate_limit_error";
+        if (code.Contains("overload", StringComparison.Ordinal) || type == "overloaded_error" ||
+            lowMsg.Contains("overloaded", StringComparison.Ordinal))
+        {
+            return "overloaded_error";
+        }
+        if (code.Contains("timeout", StringComparison.Ordinal) || type == "timeout_error")
+            return "timeout_error";
+        if (code == "server_error" || type is "server_error" or "api_error")
+            return "api_error";
+        if (type.Length > 0)
+            return type;
+        if (code.Length > 0)
+            return code;
+        return "api_error";
+    }
+
+    private static bool IsImageDetailError(string errorBody)
+    {
+        string low = (errorBody ?? string.Empty).ToLowerInvariant();
+        return low.Contains("detail", StringComparison.Ordinal) ||
+               low.Contains("original", StringComparison.Ordinal);
+    }
+
     private async Task<(string Body, int Status)> SendResponsesRequestAsync(
         LLMRequestPayload payload,
         string effortOverride,
+        string imageDetailOverride,
+        bool fastMode,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, effortOverride, stream: false, fastMode: UseFastMode);
+        string json = BuildRequestJson(payload, effortOverride, stream: false, fastMode: fastMode, imageDetailOverride: imageDetailOverride);
         using var req = CreateRequest(payload.ApiKey, json, acceptSse: false);
         using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        LlmRetryContext.Record(resp);
         int status = (int)resp.StatusCode;
         string body = status is >= 200 and < 300
             ? await LlmNetworking.ReadLimitedStringAsync(resp.Content, MaxResponseBytes, ct).ConfigureAwait(false)
@@ -290,14 +478,18 @@ public sealed class OpenAIClient : IJarvisLLMClient
     private async Task<LLMResponseResult> StreamResponsesRequestAsync(
         LLMRequestPayload payload,
         string effortOverride,
+        string imageDetailOverride,
+        bool fastMode,
         long startTimestamp,
         Action<ActionStep> onActionReady,
         Action<string>? onSayDelta,
+        Action<bool>? onIgnoreKnown,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, effortOverride, stream: true, fastMode: UseFastMode);
+        string json = BuildRequestJson(payload, effortOverride, stream: true, fastMode: fastMode, imageDetailOverride: imageDetailOverride);
         using var req = CreateRequest(payload.ApiKey, json, acceptSse: true);
         using var resp = await _streamClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        LlmRetryContext.Record(resp);
         int status = (int)resp.StatusCode;
         if (status is < 200 or >= 300)
         {
@@ -308,8 +500,11 @@ public sealed class OpenAIClient : IJarvisLLMClient
         var sseDecoder = new SseLineDecoder();
         var scanner = new StreamingActionScanner();
         var sayScanner = onSayDelta is not null ? new StreamingSayScanner() : null;
+        var ignoreScanner = onIgnoreKnown is not null ? new StreamingIgnoreFlagScanner() : null;
         var argBuffer = new StringBuilder(512);
         var textBuffer = new StringBuilder(256);
+        var refusalBuffer = new StringBuilder(128);
+        bool sawRefusal = false;
         string? activeItemId = null;
         string? completedJson = null;
         LLMTokenUsage? usage = null;
@@ -346,6 +541,8 @@ public sealed class OpenAIClient : IJarvisLLMClient
                             if (delta.Length > MaxResponseBytes - argBuffer.Length)
                                 throw LLMClientException.InvalidResponse("OpenAI streaming response exceeded 2 MB limit.");
                             argBuffer.Append(delta);
+                            if (ignoreScanner is not null && ignoreScanner.Feed(delta) is { } ignoreFlag)
+                                onIgnoreKnown!(ignoreFlag);
                             scanner.Feed(delta, onActionReady);
                             if (sayScanner is not null)
                             {
@@ -380,6 +577,37 @@ public sealed class OpenAIClient : IJarvisLLMClient
                         }
                         break;
 
+                    case "response.refusal.delta":
+                        sawRefusal = true;
+                        if (TryGetString(ev, "delta") is { } refDelta && refusalBuffer.Length + refDelta.Length <= MaxResponseBytes)
+                            refusalBuffer.Append(refDelta);
+                        break;
+
+                    case "response.refusal.done":
+                        sawRefusal = true;
+                        if (TryGetString(ev, "refusal") is { Length: > 0 } fullRefusal)
+                        {
+                            refusalBuffer.Clear();
+                            refusalBuffer.Append(fullRefusal);
+                        }
+                        break;
+
+                    case "response.content_part.added":
+                    case "response.content_part.done":
+                        if (ev.TryGetProperty("part", out var partObj) &&
+                            partObj.ValueKind == JsonValueKind.Object &&
+                            TryGetString(partObj, "type") == "refusal")
+                        {
+                            sawRefusal = true;
+                            string? refTxt = TryGetString(partObj, "refusal") ?? TryGetString(partObj, "text");
+                            if (!string.IsNullOrEmpty(refTxt))
+                            {
+                                refusalBuffer.Clear();
+                                refusalBuffer.Append(refTxt);
+                            }
+                        }
+                        break;
+
                     case "response.completed":
                         if (ev.TryGetProperty("response", out var respObj) && respObj.ValueKind == JsonValueKind.Object)
                         {
@@ -387,22 +615,14 @@ public sealed class OpenAIClient : IJarvisLLMClient
                             if (rawCompleted.Length > MaxResponseBytes)
                                 throw LLMClientException.InvalidResponse("OpenAI completed response exceeded 2 MB limit.");
                             completedJson = rawCompleted;
-                            usage = ParseUsage(respObj, payload.ModelId) ?? usage;
+                            usage = ParseUsage(respObj, payload.ModelId, fastMode) ?? usage;
                         }
                         break;
 
                     case "response.failed":
                     {
-                        string errMsg = "OpenAI response failed";
-                        if (ev.TryGetProperty("response", out var rObj) &&
-                            rObj.ValueKind == JsonValueKind.Object &&
-                            rObj.TryGetProperty("error", out var eObj) &&
-                            eObj.ValueKind == JsonValueKind.Object &&
-                            TryGetString(eObj, "message") is { Length: > 0 } nested)
-                        {
-                            errMsg = nested;
-                        }
-                        throw LLMClientException.InvalidResponse(LlmNetworking.ScrubErrorBody(errMsg, payload.ApiKey));
+                        var (errType, errMsg) = ExtractStreamError(ev, payload.ApiKey);
+                        throw LLMClientException.ServerStreamError(errType, errMsg);
                     }
 
                     case "response.incomplete":
@@ -421,11 +641,8 @@ public sealed class OpenAIClient : IJarvisLLMClient
 
                     case "error":
                     {
-                        string? nested = ev.TryGetProperty("error", out var eObj) && eObj.ValueKind == JsonValueKind.Object
-                            ? TryGetString(eObj, "message")
-                            : null;
-                        string errMsg = nested ?? TryGetString(ev, "message") ?? "OpenAI stream error";
-                        throw LLMClientException.InvalidResponse(LlmNetworking.ScrubErrorBody(errMsg, payload.ApiKey));
+                        var (errType, errMsg) = ExtractStreamError(ev, payload.ApiKey);
+                        throw LLMClientException.ServerStreamError(errType, errMsg);
                     }
                 }
             }
@@ -461,10 +678,29 @@ public sealed class OpenAIClient : IJarvisLLMClient
         {
             plan = JarvisPrompts.ParsePlanJson(argBuffer.ToString());
         }
-        else if (completedJson is not null && TryParseCompleted(completedJson, payload.ModelId) is { } parsedCompleted)
+        else if (sawRefusal)
         {
-            plan = parsedCompleted.Plan;
-            usage ??= parsedCompleted.Usage;
+            throw LLMClientException.Refusal(refusalBuffer.ToString().Trim());
+        }
+        else if (completedJson is not null)
+        {
+            try
+            {
+                var parsedCompleted = ParseResponsesApiResponse(completedJson, payload.ModelId, fastMode);
+                plan = parsedCompleted.Plan;
+                usage ??= parsedCompleted.Usage;
+            }
+            catch (LLMClientException ex) when (ex.Kind == LLMClientErrorKind.Refusal)
+            {
+                throw;
+            }
+            catch (LLMClientException)
+            {
+                if (textBuffer.Length > 0)
+                    plan = JarvisPrompts.ParsePlanFromTextFallback(textBuffer.ToString());
+                else
+                    throw;
+            }
         }
         else if (textBuffer.Length > 0)
         {
@@ -478,18 +714,15 @@ public sealed class OpenAIClient : IJarvisLLMClient
         return new LLMResponseResult(plan, LlmNetworking.ElapsedMs(startTimestamp), payload.ModelId, usage ?? new LLMTokenUsage());
     }
 
-    private static (ModelPlanResponse Plan, LLMTokenUsage Usage)? TryParseCompleted(
-        string completedJson,
-        string modelId)
+    private static Action<bool>? CombineIgnoreCallbacks(Action<bool>? primary, Action<bool>? secondary)
     {
-        try
+        if (primary is null) return secondary;
+        if (secondary is null || ReferenceEquals(primary, secondary)) return primary;
+        return flag =>
         {
-            return ParseResponsesApiResponse(completedJson, modelId);
-        }
-        catch (LLMClientException)
-        {
-            return null;
-        }
+            primary(flag);
+            secondary(flag);
+        };
     }
 
     private static HttpRequestMessage CreateRequest(string apiKey, string json, bool acceptSse)
@@ -506,7 +739,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         return req;
     }
 
-    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId)
+    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, bool fastMode = false)
     {
         if (!root.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
             return null;
@@ -518,7 +751,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
 
         int uncachedIn = Math.Max(0, totalIn - cachedRead);
         int output = TryGetInt(u, "output_tokens") ?? 0;
-        double usd = JarvisPrompts.EstimateCostUsd(modelId, uncachedIn, cachedRead, 0, output);
+        double usd = JarvisPrompts.EstimateCostUsd(modelId, uncachedIn, cachedRead, 0, output) * FastModeMultiplier(fastMode);
         return new LLMTokenUsage(uncachedIn, cachedRead, 0, output, usd);
     }
 

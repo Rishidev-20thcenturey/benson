@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore
+        run: dotnet restore Benson.sln
+
+      - name: Build solution
+        run: dotnet build Benson.sln --configuration Release --no-restore
+
+      - name: Run unit tests
+        run: dotnet test src/Benson.Tests/Benson.Tests.csproj --configuration Release --no-build --verbosity normal

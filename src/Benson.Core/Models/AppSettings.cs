@@ -41,9 +41,31 @@ public sealed class AppSettings
     public string OpenAIDeepModel { get; set; } = "gpt-6-luna";
     public string AnthropicFastModel { get; set; } = "claude-haiku-5-5";
     public string AnthropicDeepModel { get; set; } = "claude-haiku-5-5";
+    public string OpenRouterModelId { get; set; } = "anthropic/claude-haiku-5.5";
     public string CustomBaseUrl { get; set; } = "https://openrouter.ai/api/v1";
     public string CustomModelId { get; set; } = "anthropic/claude-haiku-5-5";
     public ModelCoordinateSpace CustomCoordinateSpace { get; set; } = ModelCoordinateSpace.Auto;
+
+    public bool AllowShellCommands { get; set; } = true;
+    public bool ConfirmSends { get; set; } = true;
+    public bool GuardUnrequestedLinks { get; set; } = true;
+    public bool HighResScreenshots { get; set; } = false;
+    public bool UseOpenAITerraForVision { get; set; } = false;
+    public bool EnableAnthropicWebSearch { get; set; } = false;
+    public string? SelectedAudioInputDeviceId { get; set; } = null;
+    public bool PreferBuiltInMicOverBluetooth { get; set; } = true;
+    public bool ShowDeveloperControls { get; set; } = false;
+    public string CompletionCheckMode { get; set; } = "local";
+    public bool ListeningEnabled { get; set; } = true;
+
+    public bool ScreenshotEveryTurn { get; set; } = true;
+    public bool SnapNearMissClicks { get; set; } = true;
+    public bool NumberedMarksForCustomModels { get; set; } = false;
+    public bool UseDeepEscalation { get; set; } = false;
+    public bool UseLocalAddresseeFilter { get; set; } = true;
+    public bool RequireWakeWordDuringMedia { get; set; } = false;
+    public bool PauseListeningWhenLocked { get; set; } = true;
+    public string StatusPillPlacement { get; set; } = "topCenter";
 
     public List<DailyUsageBucket> MonthlyUsageBuckets { get; set; } = [];
 }
@@ -67,6 +89,7 @@ public static class BensonPaths
 
     public static string SettingsFilePath => Path.Combine(DataDirectory, "settings.json");
     public static string MemoryFilePath => Path.Combine(DataDirectory, "memory.md");
+    public static string ShortcutsFilePath => Path.Combine(DataDirectory, "shortcuts.md");
     public static string LogsDirectory => Path.Combine(DataDirectory, "Logs");
     public static string EventsLogPath => Path.Combine(LogsDirectory, "events.log");
     public static string ModelsDirectory => Path.Combine(DataDirectory, "Models");
@@ -195,7 +218,7 @@ public static class SettingsStore
 
     private static void Normalize(AppSettings s)
     {
-        if (s.ProviderChoice == LLMProviderChoice.Auto) s.ProviderChoice = LLMProviderChoice.Anthropic;
+        if (s.ProviderChoice == LLMProviderChoice.Auto || !Enum.IsDefined(s.ProviderChoice)) s.ProviderChoice = LLMProviderChoice.Anthropic;
         if (!Enum.IsDefined(s.SttMode)) s.SttMode = STTProviderMode.Earlybird;
         if (!Enum.IsDefined(s.CustomCoordinateSpace)) s.CustomCoordinateSpace = ModelCoordinateSpace.Auto;
         if (s.ParakeetModelChoice is { } pk && !Enum.IsDefined(pk)) s.ParakeetModelChoice = null;
@@ -203,6 +226,7 @@ public static class SettingsStore
         if (s.CdpPort is < 1024 or > 65535) s.CdpPort = 9222;
         if (s.SystemAudioBufferSeconds is not (30 or 60 or 90 or 120 or 180)) s.SystemAudioBufferSeconds = 90;
         if (string.IsNullOrWhiteSpace(s.WakeWord)) s.WakeWord = "benson";
+        if (string.IsNullOrWhiteSpace(s.OpenRouterModelId)) s.OpenRouterModelId = "anthropic/claude-haiku-5.5";
         if (string.IsNullOrWhiteSpace(s.CustomBaseUrl)) s.CustomBaseUrl = "https://openrouter.ai/api/v1";
         if (string.IsNullOrWhiteSpace(s.CustomModelId)) s.CustomModelId = "anthropic/claude-haiku-5-5";
         if (string.IsNullOrWhiteSpace(s.OpenAIFastModel) || s.OpenAIFastModel.Equals("gpt-6.1-luna", StringComparison.OrdinalIgnoreCase)) s.OpenAIFastModel = "gpt-6-luna";
@@ -210,6 +234,9 @@ public static class SettingsStore
         if (string.IsNullOrWhiteSpace(s.OpenAIDeepModel) || s.OpenAIDeepModel.Equals("gpt-6.1-luna", StringComparison.OrdinalIgnoreCase)) s.OpenAIDeepModel = "gpt-6-luna";
         if (string.IsNullOrWhiteSpace(s.AnthropicFastModel)) s.AnthropicFastModel = "claude-haiku-5-5";
         if (string.IsNullOrWhiteSpace(s.AnthropicDeepModel)) s.AnthropicDeepModel = "claude-haiku-5-5";
+        if (string.IsNullOrWhiteSpace(s.SelectedAudioInputDeviceId)) s.SelectedAudioInputDeviceId = null;
+        if (string.IsNullOrWhiteSpace(s.CompletionCheckMode)) s.CompletionCheckMode = "local";
+        if (string.IsNullOrWhiteSpace(s.StatusPillPlacement)) s.StatusPillPlacement = "topCenter";
         s.MonthlyUsageBuckets = RollingUsageLedger.Pruned(s.MonthlyUsageBuckets ?? []);
     }
 }

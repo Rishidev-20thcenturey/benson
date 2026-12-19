@@ -35,8 +35,10 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
     private readonly Action _onUndoLastTask;
     private readonly Action<string?> _onFocusPipTab;
     private readonly Action<bool, bool> _onResolveConfirmation;
+    private readonly Action? _onResumeFromPause;
 
     private readonly WpfThreading.DispatcherTimer _hideDebounceTimer;
+    private readonly WpfThreading.DispatcherTimer _openMicTimer;
 
     // Visual containers
     private readonly WpfControls.StackPanel _rootStack;
@@ -53,7 +55,13 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
     private readonly WpfControls.Border _statusPill;
     private readonly WpfShapes.Ellipse _recDot;
     private readonly WpfControls.TextBlock _statusText;
+    private readonly WpfControls.Button _resumeButton;
     private readonly WpfControls.Button _stopButton;
+    private readonly WpfControls.Button _dismissErrorButton;
+
+    private readonly WpfControls.Border _openMicPill;
+    private readonly WpfControls.Border _openMicProgressFill;
+    private const double OpenMicBarMaxWidth = 148.0;
 
     private readonly WpfControls.Border _guidePill;
     private readonly WpfControls.TextBlock _guideStepText;
@@ -94,7 +102,8 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         Action onStopRecording,
         Action onUndoLastTask,
         Action<string?> onFocusPipTab,
-        Action<bool, bool> onResolveConfirmation)
+        Action<bool, bool> onResolveConfirmation,
+        Action? onResumeFromPause = null)
     {
         _appState = appState;
         _guide = guide;
@@ -104,6 +113,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         _onUndoLastTask = onUndoLastTask;
         _onFocusPipTab = onFocusPipTab;
         _onResolveConfirmation = onResolveConfirmation;
+        _onResumeFromPause = onResumeFromPause;
 
         Title = "Benson Status";
         Width = PillWindowWidth;
@@ -123,8 +133,11 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         // 1. Orb
         (_orbHost, _orbGlow, _orbLobesHost, _orbCore, _orbitRotate, _breatheScale, _waveformEmblem, _pointerEmblem) = BuildOrb();
 
-        // 2. Narrating status pill
-        (_statusPill, _recDot, _statusText, _stopButton) = BuildStatusPill();
+        // 2. Narrating status pill (active, paused with Resume/Stop, or error with dismiss X)
+        (_statusPill, _recDot, _statusText, _resumeButton, _stopButton, _dismissErrorButton) = BuildStatusPill();
+
+        // 2b. Dimmed open-mic indicator pill with draining countdown bar
+        (_openMicPill, _openMicProgressFill) = BuildOpenMicPill();
 
         // 3. Guide mode pill
         (_guidePill, _guideStepText) = BuildGuidePill();
@@ -146,6 +159,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         };
         _rootStack.Children.Add(_orbHost);
         _rootStack.Children.Add(_statusPill);
+        _rootStack.Children.Add(_openMicPill);
         _rootStack.Children.Add(_guidePill);
         _rootStack.Children.Add(_undoChipButton);
         _rootStack.Children.Add(_confirmCard);
@@ -163,10 +177,17 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             if (_disposed) return;
             if (!IsActiveState())
             {
+                _openMicTimer.Stop();
                 SetOrbAnimating(false);
                 if (IsVisible) Hide();
             }
         };
+
+        _openMicTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Normal, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(100)
+        };
+        _openMicTimer.Tick += (_, _) => UpdateOpenMicCountdownBar();
 
         _appState.PropertyChanged += OnAppStatePropertyChanged;
         _guide.StateChanged += OnGuideStateChanged;
@@ -192,6 +213,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         void DoHide()
         {
             _hideDebounceTimer.Stop();
+            _openMicTimer.Stop();
             _dodgeDepth = 0;
             _lastConfirmation = null;
             WpfHelpers.ApplyOverlayWindowStyles(this, clickThrough: false, noActivate: true);
@@ -304,6 +326,15 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             case nameof(AppState.IsScreenRecording):
             case nameof(AppState.ScreenRecordingCountdown):
             case nameof(AppState.LiveStatusText):
+            case nameof(AppState.ErrorPillLabel):
+            case nameof(AppState.PausedByUserTakeover):
+            case nameof(AppState.IsSessionAwake):
+            case nameof(AppState.IsWakeListeningEnabled):
+            case nameof(AppState.ListeningEnabled):
+            case nameof(AppState.IsListeningPausedForLock):
+            case nameof(AppState.OpenSessionDeadline):
+            case nameof(AppState.OpenSessionDuration):
+            case nameof(AppState.StatusPillPlacement):
             case nameof(AppState.StealthOnScreenShare):
             case nameof(AppState.RequireVoiceConfirmation):
                 SyncNow();
@@ -315,12 +346,24 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
 
     private bool IsActiveState()
     {
-        return _appState.Phase is JarvisPhase.Listening or JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming
-               || _appState.PendingConfirmation is not null
-               || _appState.IsScreenRecording
-               || (_appState.ScreenRecordingCountdown ?? 0) > 0
-               || _appState.CanUndoLastTask
-               || _guide.IsActive;
+        bool hasBlocking = StatusPillPolicy.HasBlockingPillContent(
+            _appState.Phase,
+            _appState.PendingConfirmation is not null,
+            _appState.IsScreenRecording,
+            _appState.ScreenRecordingCountdown,
+            _appState.CanUndoLastTask,
+            _appState.ErrorPillLabel,
+            _appState.PausedByUserTakeover,
+            _guide.IsActive);
+
+        if (hasBlocking) return true;
+
+        return StatusPillPolicy.ShowsOpenMicIndicator(
+            _appState.Phase,
+            _appState.IsSessionAwake,
+            _appState.IsWakeListeningEnabled,
+            _appState.IsListeningPausedForLock,
+            hasOtherPillContent: false);
     }
 
     private void SyncOnUiThread()
@@ -332,6 +375,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         if (!IsActiveState())
         {
             _lastConfirmation = null;
+            _openMicTimer.Stop();
             if (IsVisible && !_hideDebounceTimer.IsEnabled)
                 _hideDebounceTimer.Start();
             else if (!IsVisible)
@@ -349,21 +393,71 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         var isRecActive = isRec || (countdown ?? 0) > 0;
         var guideActive = _guide.IsActive;
         var canUndo = _appState.CanUndoLastTask;
+        var errorLabel = _appState.ErrorPillLabel;
+        var pausedByUser = _appState.PausedByUserTakeover;
 
-        bool isUndoChipOnly = canUndo
-                              && phase == JarvisPhase.Sleeping
-                              && pending is null
-                              && !isRecActive
-                              && !guideActive;
+        bool hasBlocking = StatusPillPolicy.HasBlockingPillContent(
+            phase,
+            pending is not null,
+            isRec,
+            countdown,
+            canUndo,
+            errorLabel,
+            pausedByUser,
+            guideActive);
+
+        bool isUndoChipOnly = StatusPillPolicy.ShowsUndoChipOnly(
+            phase,
+            canUndo,
+            pending is not null,
+            isRec,
+            countdown,
+            guideActive,
+            errorLabel,
+            pausedByUser);
+
+        bool isOpenMicOnly = StatusPillPolicy.ShowsOpenMicIndicator(
+            phase,
+            _appState.IsSessionAwake,
+            _appState.IsWakeListeningEnabled,
+            _appState.IsListeningPausedForLock,
+            hasBlocking);
+
+        bool isPausedState = !isRecActive &&
+                             pending is null &&
+                             (phase == JarvisPhase.Paused || (pausedByUser && phase is JarvisPhase.Sleeping or JarvisPhase.Acting));
+
+        bool isErrorState = !isRecActive &&
+                            pending is null &&
+                            !isPausedState &&
+                            (phase == JarvisPhase.Error || (!string.IsNullOrWhiteSpace(errorLabel) && phase == JarvisPhase.Sleeping));
+
+        bool showOrb = !isUndoChipOnly && !isOpenMicOnly;
 
         // Orb
-        _orbHost.Visibility = isUndoChipOnly ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
-        if (!isUndoChipOnly)
+        _orbHost.Visibility = showOrb ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        if (showOrb)
         {
-            UpdateOrbAppearance(phase, isRecActive);
-            bool showWave = phase == JarvisPhase.Listening && !isRecActive;
+            var effectiveOrbPhase = isPausedState
+                ? JarvisPhase.Paused
+                : (isErrorState ? JarvisPhase.Error : phase);
+            UpdateOrbAppearance(effectiveOrbPhase, isRecActive);
+            bool showWave = effectiveOrbPhase == JarvisPhase.Listening && !isRecActive;
             _waveformEmblem.Visibility = showWave ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _pointerEmblem.Visibility = showWave ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
+        }
+
+        // Open-mic dimmed indicator
+        if (isOpenMicOnly)
+        {
+            _openMicPill.Visibility = Wpf.Visibility.Visible;
+            UpdateOpenMicCountdownBar();
+            if (!_openMicTimer.IsEnabled) _openMicTimer.Start();
+        }
+        else
+        {
+            _openMicPill.Visibility = Wpf.Visibility.Collapsed;
+            _openMicTimer.Stop();
         }
 
         // Undo chip
@@ -382,7 +476,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         }
 
         // Confirm / Guide / Status pill
-        if (isUndoChipOnly)
+        if (isUndoChipOnly || isOpenMicOnly)
         {
             _confirmCard.Visibility = Wpf.Visibility.Collapsed;
             _guidePill.Visibility = Wpf.Visibility.Collapsed;
@@ -406,7 +500,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             _confirmSessionBtn.Visibility = pending.AllowSessionRemember ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
             _confirmVoiceHint.Visibility = _appState.RequireVoiceConfirmation ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
         }
-        else if (guideActive && phase == JarvisPhase.Sleeping && !isRecActive)
+        else if (guideActive && phase == JarvisPhase.Sleeping && !isRecActive && !isPausedState && !isErrorState)
         {
             _confirmCard.Visibility = Wpf.Visibility.Collapsed;
             _guidePill.Visibility = Wpf.Visibility.Visible;
@@ -419,13 +513,39 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             _guidePill.Visibility = Wpf.Visibility.Collapsed;
             _statusPill.Visibility = Wpf.Visibility.Visible;
             _recDot.Visibility = isRecActive ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
-            _statusText.Text = ResolveStatusTitle(phase, isRec, countdown, guideActive);
-            _stopButton.ToolTip = isRecActive ? "Stop screen recording" : "Stop Benson immediately";
+            _statusText.Text = ResolveStatusTitle(phase, isRec, countdown, guideActive, errorLabel, pausedByUser);
+
+            if (isErrorState)
+            {
+                _statusPill.BorderBrush = WpfHelpers.HexBrush("#66FF5A5F");
+                _statusText.Foreground = WpfHelpers.HexBrush("#FFFFB4B7");
+                _resumeButton.Visibility = Wpf.Visibility.Collapsed;
+                _stopButton.Visibility = Wpf.Visibility.Collapsed;
+                _dismissErrorButton.Visibility = Wpf.Visibility.Visible;
+            }
+            else if (isPausedState)
+            {
+                _statusPill.BorderBrush = WpfHelpers.HexBrush("#66FFB340");
+                _statusText.Foreground = WpfHelpers.WhiteBrush;
+                _resumeButton.Visibility = _onResumeFromPause is not null ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+                _stopButton.Visibility = Wpf.Visibility.Visible;
+                _stopButton.ToolTip = "Cancel paused task";
+                _dismissErrorButton.Visibility = Wpf.Visibility.Collapsed;
+            }
+            else
+            {
+                _statusPill.BorderBrush = WpfHelpers.HexBrush("#33FFFFFF");
+                _statusText.Foreground = WpfHelpers.WhiteBrush;
+                _resumeButton.Visibility = Wpf.Visibility.Collapsed;
+                _stopButton.Visibility = Wpf.Visibility.Visible;
+                _stopButton.ToolTip = isRecActive ? "Stop screen recording" : "Stop Benson immediately";
+                _dismissErrorButton.Visibility = Wpf.Visibility.Collapsed;
+            }
         }
 
         // Background Mini-PiP card
         var pipBytes = _appState.BackgroundPipThumbnail;
-        if (!isUndoChipOnly && pending is null && pipBytes is { Length: > 0 })
+        if (!isUndoChipOnly && !isOpenMicOnly && !isErrorState && pending is null && pipBytes is { Length: > 0 })
         {
             if (!ReferenceEquals(pipBytes, _lastPipBytes))
             {
@@ -465,25 +585,52 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             _lastConfirmation = null;
         }
 
-        SetOrbAnimating(IsVisible && _dodgeDepth == 0 && !isUndoChipOnly);
+        SetOrbAnimating(IsVisible && _dodgeDepth == 0 && showOrb && !isErrorState && !isPausedState);
     }
 
-    private string ResolveStatusTitle(JarvisPhase phase, bool isRec, int? countdown, bool guideActive) =>
-        OrchestratorHelpers.ResolveStatusTitle(
+    private string ResolveStatusTitle(
+        JarvisPhase phase,
+        bool isRec,
+        int? countdown,
+        bool guideActive,
+        string? errorLabel,
+        bool pausedByUser) =>
+        StatusPillPolicy.ResolvedStatusTitle(
             phase,
             _appState.LiveStatusText,
             isRec,
             countdown,
             guideActive,
-            _guide.StepProgressLabel);
+            _guide.StepProgressLabel,
+            liveStatusTarget: string.Empty,
+            errorLabel: errorLabel,
+            pausedByUserTakeover: pausedByUser);
 
     private void PositionOnPrimaryTopCenter()
     {
         var primary = WpfHelpers.GetPrimaryScreenDipBounds();
-        double targetLeft = primary.X + (primary.Width - PillWindowWidth) * 0.5;
+        var placement = StatusPillPolicy.ParsePlacement(_appState.StatusPillPlacement);
+        double targetLeft = StatusPillPolicy.PanelOriginX(placement, primary, PillWindowWidth, margin: 8.0);
         double targetTop = primary.Y + 6.0;
         if (Math.Abs(Left - targetLeft) > 0.5) Left = targetLeft;
         if (Math.Abs(Top - targetTop) > 0.5) Top = targetTop;
+    }
+
+    private void UpdateOpenMicCountdownBar()
+    {
+        if (_disposed || _openMicPill.Visibility != Wpf.Visibility.Visible)
+        {
+            _openMicTimer.Stop();
+            return;
+        }
+
+        double fraction = 1.0;
+        if (_appState.OpenSessionDeadline is { } deadline && _appState.OpenSessionDuration > 0.1)
+        {
+            double remaining = (deadline - DateTimeOffset.UtcNow).TotalSeconds;
+            fraction = Math.Clamp(remaining / _appState.OpenSessionDuration, 0.0, 1.0);
+        }
+        _openMicProgressFill.Width = Math.Max(0.0, OpenMicBarMaxWidth * fraction);
     }
 
     private void UpdateOrbAppearance(JarvisPhase phase, bool isRecActive)
@@ -499,7 +646,8 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
                 JarvisPhase.Listening => (WpfHelpers.RgbF(0.36, 0.78, 1.0), WpfHelpers.RgbF(0.16, 0.56, 0.98), WpfHelpers.RgbF(0.78, 0.94, 1.0)),
                 JarvisPhase.Thinking => (WpfHelpers.RgbF(0.48, 0.70, 1.0), WpfHelpers.RgbF(0.34, 0.52, 0.98), WpfHelpers.RgbF(0.84, 0.90, 1.0)),
                 JarvisPhase.Acting => (WpfHelpers.RgbF(0.34, 0.76, 1.0), WpfHelpers.RgbF(0.14, 0.54, 0.98), WpfHelpers.RgbF(0.80, 0.95, 1.0)),
-                JarvisPhase.Confirming => (WpfHelpers.RgbF(1.0, 0.72, 0.32), WpfHelpers.RgbF(0.95, 0.52, 0.14), WpfHelpers.RgbF(1.0, 0.92, 0.76)),
+                JarvisPhase.Confirming or JarvisPhase.Paused => (WpfHelpers.RgbF(1.0, 0.72, 0.32), WpfHelpers.RgbF(0.95, 0.52, 0.14), WpfHelpers.RgbF(1.0, 0.92, 0.76)),
+                JarvisPhase.Error => (WpfHelpers.RgbF(1.0, 0.36, 0.38), WpfHelpers.RgbF(0.88, 0.18, 0.22), WpfHelpers.RgbF(1.0, 0.80, 0.82)),
                 _ => (WpfHelpers.RgbF(0.40, 0.76, 1.0), WpfHelpers.RgbF(0.20, 0.55, 0.96), WpfHelpers.RgbF(0.82, 0.94, 1.0))
             };
 
@@ -687,7 +835,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         return (host, glow, lobesHost, core, orbitRotate, breatheScale, waveform, pointer);
     }
 
-    private (WpfControls.Border, WpfShapes.Ellipse, WpfControls.TextBlock, WpfControls.Button) BuildStatusPill()
+    private (WpfControls.Border, WpfShapes.Ellipse, WpfControls.TextBlock, WpfControls.Button, WpfControls.Button, WpfControls.Button) BuildStatusPill()
     {
         var row = new WpfControls.StackPanel
         {
@@ -713,10 +861,28 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             FontWeight = Wpf.FontWeights.SemiBold,
             Foreground = WpfHelpers.WhiteBrush,
             TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
-            MaxWidth = 204,
+            MaxWidth = 220,
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             Margin = new Wpf.Thickness(0, 0, 8, 0)
         };
+
+        var resumeBtn = WpfHelpers.MakeModernButton(
+            content: "Resume",
+            onClick: () => _onResumeFromPause?.Invoke(),
+            cornerRadius: 10,
+            padding: new Wpf.Thickness(9, 2.5, 9, 2.5),
+            background: WpfHelpers.WhiteBrush,
+            hoverBackground: WpfHelpers.HexBrush("#E8FFFFFF"),
+            pressedBackground: WpfHelpers.HexBrush("#D0FFFFFF"),
+            foreground: WpfHelpers.BlackBrush,
+            borderBrush: WpfHelpers.TransparentBrush,
+            borderThickness: 0,
+            fontSize: 11,
+            fontWeight: Wpf.FontWeights.SemiBold,
+            toolTip: "Resume Benson where it left off",
+            focusable: false);
+        resumeBtn.Margin = new Wpf.Thickness(0, 0, 6, 0);
+        resumeBtn.Visibility = Wpf.Visibility.Collapsed;
 
         var stopSquare = new WpfControls.Border
         {
@@ -750,9 +916,30 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         stopBtn.Width = 19;
         stopBtn.Height = 19;
 
+        var dismissBtn = WpfHelpers.MakeModernButton(
+            content: "\u00D7",
+            onClick: () => _appState.DismissErrorPill(),
+            cornerRadius: 9.5,
+            padding: new Wpf.Thickness(0, 0, 0, 1),
+            background: WpfHelpers.HexBrush("#28FFFFFF"),
+            hoverBackground: WpfHelpers.HexBrush("#42FFFFFF"),
+            pressedBackground: WpfHelpers.HexBrush("#58FFFFFF"),
+            foreground: WpfHelpers.WhiteBrush,
+            borderBrush: WpfHelpers.TransparentBrush,
+            borderThickness: 0,
+            fontSize: 12.5,
+            fontWeight: Wpf.FontWeights.Bold,
+            toolTip: "Dismiss error",
+            focusable: false);
+        dismissBtn.Width = 19;
+        dismissBtn.Height = 19;
+        dismissBtn.Visibility = Wpf.Visibility.Collapsed;
+
         row.Children.Add(recDot);
         row.Children.Add(label);
+        row.Children.Add(resumeBtn);
         row.Children.Add(stopBtn);
+        row.Children.Add(dismissBtn);
 
         var pill = WpfHelpers.MakeRoundedBorder(
             child: row,
@@ -763,8 +950,81 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             padding: new Wpf.Thickness(12, 4.5, 5.5, 4.5),
             effect: WpfHelpers.MakeShadow(blurRadius: 14, shadowDepth: 4, opacity: 0.32));
         pill.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
-        pill.MaxWidth = 264;
-        return (pill, recDot, label, stopBtn);
+        pill.MaxWidth = 340;
+        return (pill, recDot, label, resumeBtn, stopBtn, dismissBtn);
+    }
+
+    private (WpfControls.Border, WpfControls.Border) BuildOpenMicPill()
+    {
+        var stack = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Vertical,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center
+        };
+
+        var header = new WpfControls.StackPanel
+        {
+            Orientation = WpfControls.Orientation.Horizontal,
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center
+        };
+
+        var dot = new WpfShapes.Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = WpfHelpers.HexBrush("#9963B3FF"),
+            VerticalAlignment = Wpf.VerticalAlignment.Center,
+            Margin = new Wpf.Thickness(0, 0, 6, 0)
+        };
+
+        var text = new WpfControls.TextBlock
+        {
+            Text = "Listening for follow-ups",
+            FontFamily = WpfHelpers.UiFont,
+            FontSize = 11,
+            FontWeight = Wpf.FontWeights.Medium,
+            Foreground = WpfHelpers.HexBrush("#9EFFFFFF"),
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        };
+
+        header.Children.Add(dot);
+        header.Children.Add(text);
+
+        var progressFill = new WpfControls.Border
+        {
+            Height = 2.5,
+            Width = OpenMicBarMaxWidth,
+            CornerRadius = new Wpf.CornerRadius(1.25),
+            Background = WpfHelpers.HexBrush("#9963B3FF"),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Left
+        };
+
+        var progressTrack = new WpfControls.Border
+        {
+            Width = OpenMicBarMaxWidth,
+            Height = 2.5,
+            CornerRadius = new Wpf.CornerRadius(1.25),
+            Background = WpfHelpers.HexBrush("#24FFFFFF"),
+            Margin = new Wpf.Thickness(0, 4, 0, 0),
+            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
+            Child = progressFill
+        };
+
+        stack.Children.Add(header);
+        stack.Children.Add(progressTrack);
+
+        var pill = WpfHelpers.MakeRoundedBorder(
+            child: stack,
+            cornerRadius: 14,
+            background: WpfHelpers.HexBrush("#CC111318"),
+            borderBrush: WpfHelpers.HexBrush("#22FFFFFF"),
+            borderThickness: 0.8,
+            padding: new Wpf.Thickness(12, 5.5, 12, 6),
+            effect: WpfHelpers.MakeShadow(blurRadius: 10, shadowDepth: 3, opacity: 0.26));
+        pill.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
+        pill.Opacity = 0.82;
+        pill.Visibility = Wpf.Visibility.Collapsed;
+        return (pill, progressFill);
     }
 
     private (WpfControls.Border, WpfControls.TextBlock) BuildGuidePill()
@@ -1204,6 +1464,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             void Cleanup()
             {
                 _hideDebounceTimer.Stop();
+                _openMicTimer.Stop();
                 SetOrbAnimating(false);
                 try { Close(); } catch { }
             }

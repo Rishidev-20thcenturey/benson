@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using Benson.Core.Abstractions;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -228,22 +229,37 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
     private readonly object _lock = new();
     private readonly LinearPcm16kResampler _resampler = new();
     private readonly Action<string>? _log;
+    private readonly WindowsAudioInputDevices _devices;
 
     private IWaveIn? _capture;
+    private MMDevice? _activeDevice;
     private CancellationTokenSource? _reconnectCts;
+    private string? _selectedDeviceId;
+    private bool _preferBuiltInMicOverBluetooth = true;
+    private string? _activeDeviceName;
     private bool _shouldBeRunning;
     private bool _isRunning;
     private bool _voiceProcessingRequested;
     private int _reconnectAttempt;
+    private int _consecutiveStartFailures;
+    private bool _hasNotifiedCaptureFailure;
     private long _startedAtTick;
     private string? _lastLoggedFormat;
     private bool _disposed;
 
     public event Action<float[], short[]>? AudioFrameCaptured16k;
+    public event Action<string>? CaptureFailed;
+    public event Action? CaptureRecovered;
 
     public WasapiAudioCaptureService(Action<string>? log = null)
+        : this(log, null)
+    {
+    }
+
+    public WasapiAudioCaptureService(Action<string>? log, WindowsAudioInputDevices? deviceProvider)
     {
         _log = log;
+        _devices = deviceProvider ?? new WindowsAudioInputDevices();
     }
 
     public bool IsRunning
@@ -264,6 +280,48 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
         }
     }
 
+    public string? SelectedDeviceId
+    {
+        get
+        {
+            lock (_lock) return _selectedDeviceId;
+        }
+    }
+
+    public bool PreferBuiltInMicOverBluetooth
+    {
+        get
+        {
+            lock (_lock) return _preferBuiltInMicOverBluetooth;
+        }
+    }
+
+    public string? ActiveDeviceName
+    {
+        get
+        {
+            lock (_lock) return _activeDeviceName;
+        }
+    }
+
+    public void ConfigureInputDevice(string? selectedDeviceId, bool preferBuiltInMicOverBluetooth)
+    {
+        string? normalized = string.IsNullOrWhiteSpace(selectedDeviceId) ? null : selectedDeviceId.Trim();
+        bool changed;
+        bool shouldReopen;
+        lock (_lock)
+        {
+            changed = !string.Equals(_selectedDeviceId, normalized, StringComparison.OrdinalIgnoreCase)
+                      || _preferBuiltInMicOverBluetooth != preferBuiltInMicOverBluetooth;
+            _selectedDeviceId = normalized;
+            _preferBuiltInMicOverBluetooth = preferBuiltInMicOverBluetooth;
+            shouldReopen = changed && _shouldBeRunning && !_disposed;
+        }
+
+        if (!shouldReopen) return;
+        ReopenCaptureForDeviceSwitch();
+    }
+
     public void Start()
     {
         lock (_lock)
@@ -271,6 +329,7 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
             if (_disposed || _shouldBeRunning) return;
             _shouldBeRunning = true;
             _reconnectAttempt = 0;
+            _consecutiveStartFailures = 0;
             CancelReconnectLocked();
         }
         StartCaptureInternal();
@@ -279,16 +338,20 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
     public void Stop()
     {
         IWaveIn? active;
+        MMDevice? device;
         lock (_lock)
         {
             _shouldBeRunning = false;
             _isRunning = false;
             CancelReconnectLocked();
             active = _capture;
+            device = _activeDevice;
             _capture = null;
+            _activeDevice = null;
+            _activeDeviceName = null;
             _resampler.Reset();
         }
-        DetachAndDispose(active);
+        DetachAndDispose(active, device);
     }
 
     public bool SetVoiceProcessingEnabled(bool enabled)
@@ -300,6 +363,29 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
         return false;
     }
 
+    private void ReopenCaptureForDeviceSwitch()
+    {
+        IWaveIn? oldCapture;
+        MMDevice? oldDevice;
+        lock (_lock)
+        {
+            if (_disposed || !_shouldBeRunning) return;
+            CancelReconnectLocked();
+            oldCapture = _capture;
+            oldDevice = _activeDevice;
+            _capture = null;
+            _activeDevice = null;
+            _activeDeviceName = null;
+            _isRunning = false;
+            _lastLoggedFormat = null;
+            _reconnectAttempt = 0;
+            _resampler.Reset();
+        }
+
+        DetachAndDispose(oldCapture, oldDevice);
+        StartCaptureInternal();
+    }
+
     private void StartCaptureInternal()
     {
         lock (_lock)
@@ -307,11 +393,37 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
             if (_disposed || !_shouldBeRunning || _capture is not null) return;
         }
 
-        IWaveIn? created = TryCreateWasapi() ?? TryCreateWaveInFallback();
+        if (!TryStartCaptureInstance(allowPinnedDevice: true))
+        {
+            // If a pinned microphone could not open (e.g. unplugged or held exclusively), try system default once.
+            bool hadPin;
+            lock (_lock)
+            {
+                hadPin = _selectedDeviceId is not null || _preferBuiltInMicOverBluetooth;
+            }
+            if (!hadPin || !TryStartCaptureInstance(allowPinnedDevice: false))
+            {
+                RecordStartFailure();
+                ScheduleReconnect();
+            }
+        }
+    }
+
+    private bool TryStartCaptureInstance(bool allowPinnedDevice)
+    {
+        MMDevice? ownedDevice = null;
+        string? deviceLabel = null;
+        IWaveIn? created = TryCreateWasapi(allowPinnedDevice, out ownedDevice, out deviceLabel);
         if (created is null)
         {
-            ScheduleReconnect();
-            return;
+            ownedDevice?.Dispose();
+            ownedDevice = null;
+            deviceLabel = null;
+            created = TryCreateWaveInFallback();
+        }
+        if (created is null)
+        {
+            return false;
         }
 
         created.DataAvailable += OnDataAvailable;
@@ -319,24 +431,38 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
 
         try
         {
+            bool recovered = false;
             lock (_lock)
             {
                 if (_disposed || !_shouldBeRunning)
                 {
-                    DetachAndDispose(created);
-                    return;
+                    DetachAndDispose(created, ownedDevice);
+                    return true;
                 }
                 _resampler.Reset();
                 _capture = created;
+                _activeDevice = ownedDevice;
+                _activeDeviceName = deviceLabel;
                 _startedAtTick = Environment.TickCount64;
                 _isRunning = true;
+                _consecutiveStartFailures = 0;
+                if (_hasNotifiedCaptureFailure)
+                {
+                    _hasNotifiedCaptureFailure = false;
+                    recovered = true;
+                }
             }
             created.StartRecording();
+            if (recovered)
+            {
+                try { CaptureRecovered?.Invoke(); } catch { }
+            }
             if (_log is not null)
             {
                 string backend = created is WasapiCapture ? "WASAPI" : "WaveIn";
                 var fmt = created.WaveFormat;
-                string fmtKey = $"{backend} {fmt.SampleRate}Hz {fmt.Channels}ch {fmt.BitsPerSample}-bit";
+                string suffix = string.IsNullOrWhiteSpace(deviceLabel) ? string.Empty : $" [{deviceLabel}]";
+                string fmtKey = $"{backend} {fmt.SampleRate}Hz {fmt.Channels}ch {fmt.BitsPerSample}-bit{suffix}";
                 bool emit;
                 lock (_lock)
                 {
@@ -345,21 +471,100 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
                 }
                 if (emit) _log($"Mic capture: {fmtKey}");
             }
+            return true;
         }
-        catch
+        catch (COMException ex)
         {
-            lock (_lock)
-            {
-                if (ReferenceEquals(_capture, created)) _capture = null;
-                _isRunning = false;
-            }
-            DetachAndDispose(created);
-            ScheduleReconnect();
+            _log?.Invoke($"Mic capture COM error: {ex.Message}");
+            CleanupFailedStart(created, ownedDevice);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"Mic capture start error: {ex.Message}");
+            CleanupFailedStart(created, ownedDevice);
+            return false;
         }
     }
 
-    private static IWaveIn? TryCreateWasapi()
+    private void CleanupFailedStart(IWaveIn created, MMDevice? ownedDevice)
     {
+        lock (_lock)
+        {
+            if (ReferenceEquals(_capture, created)) _capture = null;
+            if (ReferenceEquals(_activeDevice, ownedDevice)) _activeDevice = null;
+            _activeDeviceName = null;
+            _isRunning = false;
+        }
+        DetachAndDispose(created, ownedDevice);
+    }
+
+    private void RecordStartFailure()
+    {
+        bool notify = false;
+        lock (_lock)
+        {
+            _consecutiveStartFailures++;
+            if (_consecutiveStartFailures >= 3 && !_hasNotifiedCaptureFailure)
+            {
+                _hasNotifiedCaptureFailure = true;
+                notify = true;
+            }
+        }
+        if (notify)
+        {
+            try
+            {
+                CaptureFailed?.Invoke("The microphone could not start. Another app may be holding it, or no input device is connected.");
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private IWaveIn? TryCreateWasapi(bool allowPinnedDevice, out MMDevice? ownedDevice, out string? deviceLabel)
+    {
+        ownedDevice = null;
+        deviceLabel = null;
+
+        if (allowPinnedDevice)
+        {
+            string? selectedId;
+            bool preferBuiltIn;
+            lock (_lock)
+            {
+                selectedId = _selectedDeviceId;
+                preferBuiltIn = _preferBuiltInMicOverBluetooth;
+            }
+
+            if (selectedId is not null || preferBuiltIn)
+            {
+                MMDevice? resolvedDevice = null;
+                try
+                {
+                    resolvedDevice = _devices.ResolveCaptureDevice(selectedId, preferBuiltIn, out var info);
+                    if (resolvedDevice is not null)
+                    {
+                        var capture = new WasapiCapture(resolvedDevice);
+                        ownedDevice = resolvedDevice;
+                        deviceLabel = info?.Name;
+                        return capture;
+                    }
+                }
+                catch (COMException ex)
+                {
+                    try { resolvedDevice?.Dispose(); } catch { }
+                    _log?.Invoke($"Could not open selected microphone (COM error {ex.HResult:X8}); falling back to system default");
+                }
+                catch (Exception ex)
+                {
+                    try { resolvedDevice?.Dispose(); } catch { }
+                    _log?.Invoke($"Could not open selected microphone ({ex.Message}); falling back to system default");
+                }
+            }
+        }
+
         try
         {
             return new WasapiCapture();
@@ -418,12 +623,16 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
     {
         bool shouldReconnect = false;
         IWaveIn? ended = sender as IWaveIn;
+        MMDevice? endedDevice = null;
 
         lock (_lock)
         {
             if (ended is not null && ReferenceEquals(_capture, ended))
             {
                 _capture = null;
+                endedDevice = _activeDevice;
+                _activeDevice = null;
+                _activeDeviceName = null;
                 _isRunning = false;
                 shouldReconnect = _shouldBeRunning && !_disposed;
             }
@@ -434,7 +643,7 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
             _log?.Invoke($"Mic capture stopped: {e.Exception.Message}");
         }
 
-        DetachAndDispose(ended);
+        DetachAndDispose(ended, endedDevice);
         if (shouldReconnect)
         {
             ScheduleReconnect();
@@ -480,13 +689,19 @@ public sealed class WasapiAudioCaptureService : IAudioCaptureService
         _reconnectCts = null;
     }
 
-    private void DetachAndDispose(IWaveIn? capture)
+    private void DetachAndDispose(IWaveIn? capture, MMDevice? device = null)
     {
-        if (capture is null) return;
-        try { capture.DataAvailable -= OnDataAvailable; } catch { }
-        try { capture.RecordingStopped -= OnRecordingStopped; } catch { }
-        try { capture.StopRecording(); } catch { }
-        try { capture.Dispose(); } catch { }
+        if (capture is not null)
+        {
+            try { capture.DataAvailable -= OnDataAvailable; } catch { }
+            try { capture.RecordingStopped -= OnRecordingStopped; } catch { }
+            try { capture.StopRecording(); } catch { }
+            try { capture.Dispose(); } catch { }
+        }
+        if (device is not null)
+        {
+            try { device.Dispose(); } catch { }
+        }
     }
 
     public void Dispose()

@@ -1,21 +1,40 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Networking;
 
 namespace Benson.Core.Security;
 
 /// <summary>
-/// Comprehensive OS-layer security gate (enforced in code — cannot be bypassed by LLM prompt injection):
-/// - Hard-blocks credential theft (Credential Manager, DPAPI, SSH/AWS keys, browser Login Data, Benson settings tampering),
+/// Additional context the security gate needs when evaluating outbound sends and links.
+/// </summary>
+public sealed record SafetyOutboundContext(
+    string RecentTypedText = "",
+    string WindowTitle = "",
+    bool ConfirmSends = true,
+    bool GuardUnrequestedLinks = true,
+    IReadOnlySet<string>? SearchResultUrls = null,
+    string BrowserUrl = "")
+{
+    public static readonly SafetyOutboundContext Default = new();
+}
+
+/// <summary>
+/// Comprehensive OS-layer security gate (enforced in code, cannot be bypassed by LLM prompt injection):
+/// - Hard-blocks credential theft (Credential Manager, DPAPI, SSH/AWS keys, browser profiles, Benson/Jarvis settings),
 ///   self-interaction, Windows security/UAC dialogs, Privacy Shield excluded apps, unsafe URL schemes, and secret-bearing URLs/queries
 /// - Strict read-only allowlist for silent shell commands when untainted; confirms everything else
 /// - Normalizes quote/backslash/caret/backtick continuation obfuscation before matching
-/// - Enforces persistent session web-taint gating across shell, scripts, CDP, terminal typing, clipboard, Start/Run, and novel fetch_url hosts
+/// - Enforces persistent session web-taint gating across shell, scripts, CDP, terminal typing, clipboard,
+///   Start/Run, file reads, schedules, messaging sends, local/private URLs, and unrequested outbound hosts
 /// </summary>
 public sealed class SafetyGate
 {
+    public const double ConfirmationTimeoutSeconds = 15.0;
+    public const double AutoProceedCountdownSeconds = 3.0;
+
     private readonly object _lock = new();
     private TaskCompletionSource<bool>? _confirmationTcs;
     private CancellationTokenSource? _timeoutCts;
@@ -60,9 +79,25 @@ public sealed class SafetyGate
         "hkey_local_machine\\system",
         "hkey_local_machine\\security",
         "microsoft\\credentials",
+        "microsoft/credentials",
         "microsoft\\vault",
+        "microsoft/vault",
         "microsoft\\protect",
-        // Cross-platform / macOS parity patterns
+        "microsoft/protect",
+        "appdata/local/benson",
+        "appdata/roaming/benson",
+        "appdata/local/jarvis",
+        "appdata/roaming/jarvis",
+        "appdata/local/google/chrome",
+        "appdata/local/microsoft/edge",
+        "appdata/local/bravesoftware",
+        "appdata/roaming/mozilla/firefox",
+        "appdata/local/mozilla/firefox",
+        "appdata/local/arc",
+        "appdata/roaming/gnupg",
+        "appdata/roaming/powershell/psreadline",
+        "consolehost_history.txt",
+        // Cross-platform / macOS / Unix synced with FileTools
         "security find-generic-password",
         "security find-internet-password",
         "security dump-keychain",
@@ -76,9 +111,31 @@ public sealed class SafetyGate
         ".kube/config",
         ".docker/config.json",
         ".git-credentials",
+        ".netrc",
+        ".npmrc",
         "_netrc",
         ".azure",
         ".config/gcloud",
+        ".config/gh/",
+        ".zsh_history",
+        ".bash_history",
+        ".pypirc",
+        ".cargo/credentials",
+        "/.password-store/",
+        "/library/keychains/",
+        "/library/cookies/",
+        "/library/application support/google/chrome/",
+        "/library/application support/bravesoftware/",
+        "/library/application support/firefox/",
+        "/library/application support/arc/",
+        "/library/application support/microsoft edge/",
+        "/library/application support/benson/",
+        "/library/application support/jarvis/",
+        "/library/group containers/",
+        "/library/mail/",
+        "/library/messages/",
+        "/library/safari/",
+        "/library/containers/com.apple.mail/",
         "login data",
         "logins.json",
         "key4.db",
@@ -242,10 +299,39 @@ public sealed class SafetyGate
 
     private static readonly HashSet<string> UiOps = new(StringComparer.Ordinal)
     {
-        "click", "ocr_click", "hover", "double_click", "right_click", "drag", "scroll",
+        "click", "ocr_click", "press", "hover", "double_click", "right_click", "drag", "scroll",
         "ax_press", "ax_set_value", "ax_menu",
         "type_text", "replace_selection", "hotkey", "key"
     };
+
+    private static readonly HashSet<string> MessagingApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "messages", "whatsapp", "slack", "discord", "telegram", "signal", "messenger", "wechat", "line",
+        "microsoft teams", "teams", "ms-teams", "mail", "hxmail", "microsoft outlook", "outlook", "olk",
+        "spark", "superhuman", "mimestream", "airmail", "thunderbird", "beeper", "element",
+        "google chat", "proton mail", "protonmail"
+    };
+
+    private static readonly string[] MessagingWindowCues =
+    [
+        "gmail", "inbox", "outlook", "whatsapp", "messenger", "slack", "discord", "telegram",
+        "direct message", "linkedin", "microsoft teams", "proton mail", "yahoo mail", "icloud mail",
+        "google chat", "new message", "signal"
+    ];
+
+    private static readonly string[] MessagingUrlHosts =
+    [
+        "web.whatsapp.com", "whatsapp.com", "app.slack.com", "slack.com", "discord.com",
+        "mail.google.com", "chat.google.com", "outlook.live.com", "outlook.office.com",
+        "outlook.office365.com", "messenger.com", "web.telegram.org", "teams.microsoft.com",
+        "teams.live.com", "mail.proton.me", "mail.yahoo.com", "app.element.io"
+    ];
+
+    private static readonly string[] MessagingUrlHostPaths =
+    [
+        "linkedin.com/messaging", "icloud.com/mail", "x.com/messages", "twitter.com/messages",
+        "instagram.com/direct"
+    ];
 
     public static string SessionAllowKey(SafetyRisk risk)
     {
@@ -295,10 +381,12 @@ public sealed class SafetyGate
         IReadOnlySet<string>? allowedWebHosts = null,
         int frontmostPid = 0,
         int targetPid = 0,
-        bool privacyShieldEnabled = true)
+        bool privacyShieldEnabled = true,
+        SafetyOutboundContext? outbound = null)
     {
         excludedAppNames ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         allowedWebHosts ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var effectiveOutbound = outbound ?? SafetyOutboundContext.Default;
 
         var effectiveApp = string.IsNullOrEmpty(targetAppName) ? frontmostApp : targetAppName;
         var effectiveProc = string.IsNullOrEmpty(targetProcessOrBundle) ? frontmostProcessOrBundle : targetProcessOrBundle;
@@ -307,7 +395,7 @@ public sealed class SafetyGate
         int effectivePid = targetPid > 0 ? targetPid : frontmostPid;
         var effectiveDisplayApp = string.IsNullOrEmpty(effectiveApp) ? effectiveProc : effectiveApp;
         bool isTerminal = TerminalAndScriptingApps.Contains(effectiveAppNorm) || TerminalAndScriptingApps.Contains(effectiveProcNorm);
-        bool isBrowser = BrowserApps.Contains(effectiveAppNorm) || BrowserApps.Contains(effectiveProcNorm);
+        bool isBrowser = IsBrowserApp(effectiveApp) || IsBrowserApp(effectiveProc);
 
         if (UiOps.Contains(action.Op))
         {
@@ -357,27 +445,99 @@ public sealed class SafetyGate
                         "Run automation script",
                         Truncate(raw, 120),
                         AllowSessionRemember: false,
-                        FullPayload: raw);
+                        FullPayload: raw,
+                        IgnoresGlobalToggle: webTainted);
                 }
                 break;
             }
 
             case "watch_screen":
             {
-                if (!string.IsNullOrWhiteSpace(action.ThenCommand) || webTainted)
+                var thenCmd = (action.ThenCommand ?? string.Empty).Trim();
+                var condition = (action.Condition ?? string.Empty).Trim();
+                var thenNorm = NormalizeForInspection(thenCmd);
+                var thenPath = NormalizePreservingPathBoundaries(thenCmd);
+                var condNorm = NormalizeForInspection(condition);
+                var condPath = NormalizePreservingPathBoundaries(condition);
+                if ((!string.IsNullOrEmpty(thenCmd) &&
+                     (MatchesHardBlockedCredential(thenNorm, thenPath, thenCmd.ToLowerInvariant()) || InspectEncodedCommand(thenCmd).HardBlocked)) ||
+                    (!string.IsNullOrEmpty(condition) &&
+                     (MatchesHardBlockedCredential(condNorm, condPath, condition.ToLowerInvariant()) || InspectEncodedCommand(condition).HardBlocked)))
                 {
-                    var preview = !string.IsNullOrWhiteSpace(action.ThenCommand)
-                        ? action.ThenCommand!
-                        : (action.Condition ?? string.Empty);
+                    var blockedPreview = !string.IsNullOrEmpty(thenCmd) ? thenCmd : condition;
                     return new SafetyRisk(
-                        webTainted ? "Screen watcher requested in web-tainted session" : "Screen watcher includes a follow-up command",
+                        "Blocked screen watcher referencing credentials or Benson settings",
+                        "Blocked watch_screen",
+                        Truncate(blockedPreview, 120),
+                        HardBlocked: true);
+                }
+                bool riskyCondition = !string.IsNullOrEmpty(condition) &&
+                                      (ContainsSecretRawOrDecoded(condition) ||
+                                       MatchesDangerousShellPattern(condNorm, condPath, condition.ToLowerInvariant()));
+                if (!string.IsNullOrEmpty(thenCmd) || webTainted || riskyCondition)
+                {
+                    var preview = !string.IsNullOrEmpty(thenCmd) ? thenCmd : condition;
+                    string reason = webTainted
+                        ? "Screen watcher requested in web-tainted session"
+                        : (!string.IsNullOrEmpty(thenCmd)
+                            ? "Screen watcher includes a follow-up command"
+                            : "Screen watcher condition looks sensitive or privileged");
+                    return new SafetyRisk(
+                        reason,
                         "Watch screen",
                         Truncate(preview, 120),
-                        AllowSessionRemember: !webTainted && string.IsNullOrWhiteSpace(action.ThenCommand),
-                        FullPayload: preview);
+                        AllowSessionRemember: !webTainted && string.IsNullOrEmpty(thenCmd) && !riskyCondition,
+                        FullPayload: preview,
+                        IgnoresGlobalToggle: webTainted);
                 }
                 break;
             }
+
+            case "schedule":
+            {
+                var later = (action.ThenCommand ?? string.Empty).Trim();
+                var label = (action.Label ?? action.Text ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(later) &&
+                    (MatchesHardBlockedCredential(
+                        NormalizeForInspection(later),
+                        NormalizePreservingPathBoundaries(later),
+                        later.ToLowerInvariant()) ||
+                     InspectEncodedCommand(later).HardBlocked))
+                {
+                    return new SafetyRisk(
+                        "Blocked scheduled command referencing credentials or Benson settings",
+                        "Blocked schedule",
+                        Truncate(later, 120),
+                        HardBlocked: true);
+                }
+                if (ContainsSecretRawOrDecoded(later) || ContainsSecretRawOrDecoded(label))
+                {
+                    return new SafetyRisk(
+                        "Blocked scheduling text that contains a detected secret",
+                        "Blocked schedule",
+                        "[REDACTED]",
+                        HardBlocked: true);
+                }
+                if (!string.IsNullOrEmpty(later) || webTainted)
+                {
+                    var payload = string.IsNullOrEmpty(later) ? label : later;
+                    return new SafetyRisk(
+                        webTainted
+                            ? "Scheduling was requested after web or message content"
+                            : "This command will run later by itself",
+                        string.IsNullOrEmpty(later) ? "Schedule a reminder" : $"Schedule: {Truncate(later, 48)}",
+                        Truncate(payload, 160),
+                        AllowSessionRemember: false,
+                        FullPayload: payload,
+                        AutoProceedSeconds: null,
+                        IgnoresGlobalToggle: webTainted);
+                }
+                break;
+            }
+
+            case "cancel_scheduled":
+            case "read_text":
+                break;
 
             case "open_app":
             {
@@ -459,7 +619,7 @@ public sealed class SafetyGate
                 if ((TerminalAndScriptingApps.Contains(normName) || TerminalAndScriptingApps.Contains(appKey) ||
                      TerminalAndScriptingApps.Contains(fileBase)) && webTainted)
                 {
-                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target, AllowSessionRemember: false);
+                    return new SafetyRisk("Opening terminal/scripting app after web content", $"Open {target}", target, AllowSessionRemember: false, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -477,7 +637,7 @@ public sealed class SafetyGate
                 }
                 if (webTainted && (hasEnc || MatchesDangerousShellPattern(norm, pathSepNorm, rawLow) || HasUncOrDoubleSlash(txt) || PrivacyRedactor.ContainsSecret(txt)))
                 {
-                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt);
+                    return new SafetyRisk("Staging shell/sensitive payload to clipboard after web content", "Copy text to clipboard", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -502,7 +662,7 @@ public sealed class SafetyGate
                 }
                 if (action.Op == "replace_selection" && webTainted)
                 {
-                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt);
+                    return new SafetyRisk("Replacing selected text after viewing web content requires confirmation", "Replace selected text", Truncate(txt, 80), AllowSessionRemember: false, FullPayload: txt, IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -515,7 +675,8 @@ public sealed class SafetyGate
                         $"Right-clicking inside {effectiveDisplayApp} in web-tainted session may paste clipboard (QuickEdit)",
                         $"Right-click in {effectiveDisplayApp}",
                         Truncate(action.Label ?? action.Target ?? effectiveDisplayApp, 80),
-                        AllowSessionRemember: false);
+                        AllowSessionRemember: false,
+                        IgnoresGlobalToggle: true);
                 }
                 break;
             }
@@ -564,11 +725,11 @@ public sealed class SafetyGate
                 }
                 if (webTainted && ((hasAlt && keyList.Contains("f4")) || ((hasCmd || hasCtrl) && keyList.Contains("q"))))
                 {
-                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false);
+                    return new SafetyRisk("Closing application after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
                 }
                 if (webTainted && hasCtrl && hasShift && hasDelete)
                 {
-                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false);
+                    return new SafetyRisk("Clear data / delete shortcut after web content requires confirmation", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
                 }
                 if (webTainted && (
                         (hasCmd && !hasCtrl && !hasAlt && !hasShift && !hasNonModifier) ||
@@ -576,7 +737,7 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "esc" or "escape")) ||
                         (hasAlt && keyList.Contains("space"))))
                 {
-                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview, AllowSessionRemember: false);
+                    return new SafetyRisk("Launching system Run/Search shortcut after web content", $"Press {preview}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
                 }
                 if (isTerminal && webTainted)
                 {
@@ -585,8 +746,16 @@ public sealed class SafetyGate
                         (hasCtrl && keyList.Any(k => k is "m" or "j")) ||
                         keyList.Any(k => k is "return" or "enter"))
                     {
-                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: false);
+                        return new SafetyRisk($"Pasting or executing inside {effectiveDisplayApp} after web content", $"Press {preview} in {effectiveDisplayApp}", preview, AllowSessionRemember: false, IgnoresGlobalToggle: true);
                     }
+                }
+                // Return, Enter, Ctrl+Enter, or Cmd+Return after typing in a chat or mail app sends the message:
+                // explicit confirmation with no auto-proceed when web-tainted, or 3s countdown when untainted.
+                if ((effectiveOutbound.ConfirmSends || webTainted) &&
+                    IsSendKeyCombo(keyList) &&
+                    SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, preview, webTainted) is { } sendKeyRisk)
+                {
+                    return sendKeyRisk;
                 }
                 break;
             }
@@ -608,13 +777,59 @@ public sealed class SafetyGate
                     var fragment = uri.Fragment.TrimStart('#');
                     var hostLow = uri.Host.ToLowerInvariant();
                     bool isKnownHost = HostMatchesAllowed(hostLow, allowedWebHosts);
+                    if (!isKnownHost && !WebSearchEngine.IsSafePublicHttpUrl(uri))
+                    {
+                        return new SafetyRisk(
+                            "Opening a local, private-network, or non-standard-port URL after web content requires explicit confirmation.",
+                            $"Open local URL {uri.Host}",
+                            Truncate(uri.AbsoluteUri, 100),
+                            AllowSessionRemember: false,
+                            FullPayload: uri.AbsoluteUri,
+                            AutoProceedSeconds: null,
+                            IgnoresGlobalToggle: true);
+                    }
                     bool looksExfil = LooksLikeEncodedExfil(query) || LooksLikeEncodedExfil(fragment);
                     bool suspiciousLen = isKnownHost
                         ? (query.Length > 240 || uri.AbsolutePath.Length > 280)
                         : (query.Length > 64 || uri.AbsolutePath.Length > 180 || fragment.Length > 64);
                     if (looksExfil || suspiciousLen)
                     {
-                        return new SafetyRisk("Possible URL data exfiltration after web content", $"Open URL on {uri.Host}", Truncate(uri.AbsoluteUri, 100), AllowSessionRemember: false, FullPayload: uri.AbsoluteUri);
+                        return new SafetyRisk(
+                            "Possible URL data exfiltration after web content",
+                            $"Open URL on {uri.Host}",
+                            Truncate(uri.AbsoluteUri, 100),
+                            AllowSessionRemember: false,
+                            FullPayload: uri.AbsoluteUri,
+                            AutoProceedSeconds: null,
+                            IgnoresGlobalToggle: true);
+                    }
+                    // Guard ANY unrequested host (including root '/' and short/multi-label subdomains) unless
+                    // explicitly named by the user or returned verbatim by web_search.
+                    bool isSearchResult = effectiveOutbound.SearchResultUrls is not null &&
+                                          effectiveOutbound.SearchResultUrls.Contains(CanonicalUrlKey(uri));
+                    if (effectiveOutbound.GuardUnrequestedLinks && !isKnownHost && !isSearchResult)
+                    {
+                        if (HostLooksLikeEncodedData(hostLow) || HasMultiLabelSubdomain(hostLow))
+                        {
+                            return new SafetyRisk(
+                                HostLooksLikeEncodedData(hostLow)
+                                    ? "Link to an unrequested site with an encoded-looking subdomain after web content"
+                                    : "Link to an unrequested subdomain after web content requires explicit confirmation",
+                                $"Open URL on {uri.Host}",
+                                Truncate(uri.AbsoluteUri, 100),
+                                AllowSessionRemember: false,
+                                FullPayload: uri.AbsoluteUri,
+                                AutoProceedSeconds: null,
+                                IgnoresGlobalToggle: true);
+                        }
+                        return new SafetyRisk(
+                            $"Link to a site you did not ask for, opened after reading web content. It opens in {(int)AutoProceedCountdownSeconds} seconds unless you cancel.",
+                            $"Open {uri.Host}",
+                            Truncate(uri.AbsoluteUri, 100),
+                            AllowSessionRemember: false,
+                            FullPayload: uri.AbsoluteUri,
+                            AutoProceedSeconds: AutoProceedCountdownSeconds,
+                            IgnoresGlobalToggle: true);
                     }
                 }
                 break;
@@ -636,8 +851,66 @@ public sealed class SafetyGate
                     var hostLow = uri.Host.ToLowerInvariant();
                     if (!HostMatchesAllowed(hostLow, allowedWebHosts))
                     {
-                        return new SafetyRisk($"Background fetch to unrequested domain ({hostLow}) after web content", $"Fetch {hostLow}", Truncate(uri.AbsoluteUri, 100), AllowSessionRemember: false, FullPayload: uri.AbsoluteUri);
+                        return new SafetyRisk(
+                            $"Background fetch to unrequested domain ({hostLow}) after web content",
+                            $"Fetch {hostLow}",
+                            Truncate(uri.AbsoluteUri, 100),
+                            AllowSessionRemember: false,
+                            FullPayload: uri.AbsoluteUri,
+                            IgnoresGlobalToggle: true);
                     }
+                }
+                break;
+            }
+
+            case "read_file":
+            {
+                var raw = (action.Path ?? action.Target ?? action.Url ?? string.Empty).Trim();
+                var resolved = FileTools.NormalizedPath(raw);
+                if (resolved is null)
+                {
+                    return new SafetyRisk(
+                        "Blocked reading a file without a valid absolute path",
+                        "Blocked read_file",
+                        Truncate(raw, 100),
+                        HardBlocked: true);
+                }
+                if (FileTools.ReadBlockReason(raw) is not null ||
+                    FileTools.ReadBlockReason(resolved) is not null ||
+                    MatchesHardBlockedCredential(
+                        NormalizeForInspection(resolved),
+                        NormalizePreservingPathBoundaries(resolved),
+                        resolved.ToLowerInvariant()))
+                {
+                    return new SafetyRisk(
+                        "Blocked reading credentials, keys, mail, browser data or Benson settings",
+                        "Blocked read_file",
+                        Truncate(resolved, 100),
+                        HardBlocked: true);
+                }
+                if (webTainted)
+                {
+                    var slash = resolved.Replace('\\', '/');
+                    int lastSep = slash.LastIndexOf('/');
+                    var fileName = lastSep >= 0 ? slash[(lastSep + 1)..] : slash;
+                    return new SafetyRisk(
+                        "Reading a local file was requested after web or message content",
+                        $"Read {Truncate(fileName, 48)}",
+                        Truncate(resolved, 160),
+                        AllowSessionRemember: true,
+                        FullPayload: resolved,
+                        AutoProceedSeconds: null,
+                        IgnoresGlobalToggle: true);
+                }
+                break;
+            }
+
+            case "find_files":
+            {
+                var q = action.Query ?? action.Text ?? action.Target ?? string.Empty;
+                if (ContainsSecretRawOrDecoded(q))
+                {
+                    return new SafetyRisk("Blocked file search containing a detected secret", "Blocked secret in file search", "[REDACTED_QUERY]", HardBlocked: true);
                 }
                 break;
             }
@@ -654,6 +927,7 @@ public sealed class SafetyGate
 
             case "ax_press":
             case "ocr_click":
+            case "press":
             case "click":
             case "double_click":
             {
@@ -662,12 +936,33 @@ public sealed class SafetyGate
                 {
                     var trimmed = (c ?? string.Empty).Trim();
                     if (trimmed.Length == 0) continue;
-                    var low = trimmed.ToLowerInvariant();
+                    var low = StripFormatChars(trimmed).ToLowerInvariant();
                     bool matchedUnambiguous = UnambiguousDangerousUIPhrases.Any(p => ContainsWholePhrase(p, low));
                     bool matchedShort = trimmed.Length <= 36 && ShortButtonDangerousWords.Any(w => ContainsWholePhrase(w, low));
                     if (matchedUnambiguous || matchedShort)
                     {
-                        return new SafetyRisk("Irreversible, privileged, or outbound UI action", $"Click \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: !webTainted);
+                        // A Send button after typing in a chat or mail app gets the same protection as Return/Ctrl+Enter
+                        // (explicit confirmation with AutoProceedSeconds == null when web-tainted).
+                        if (!matchedUnambiguous &&
+                            (effectiveOutbound.ConfirmSends || webTainted) &&
+                            trimmed.Length <= 36 &&
+                            ContainsWholePhrase("send", low) &&
+                            SendRiskIfMessaging(effectiveDisplayApp, effectiveOutbound, $"\"{Truncate(trimmed, 24)}\"", webTainted) is { } sendClickRisk)
+                        {
+                            return sendClickRisk;
+                        }
+                        bool isGuardedSend = effectiveOutbound.ConfirmSends &&
+                                             ContainsWholePhrase("send", low) &&
+                                             IsMessagingContext(effectiveDisplayApp, effectiveOutbound.WindowTitle, effectiveOutbound.BrowserUrl);
+                        return new SafetyRisk(
+                            webTainted
+                                ? "Irreversible, privileged, or outbound UI action requested after web content"
+                                : "Irreversible, privileged, or outbound UI action",
+                            $"Click \"{Truncate(trimmed, 40)}\"",
+                            trimmed,
+                            AllowSessionRemember: !webTainted,
+                            AutoProceedSeconds: null,
+                            IgnoresGlobalToggle: webTainted || isGuardedSend);
                     }
                 }
                 break;
@@ -680,16 +975,16 @@ public sealed class SafetyGate
                 {
                     var trimmed = (c ?? string.Empty).Trim();
                     if (trimmed.Length == 0) continue;
-                    var low = trimmed.ToLowerInvariant();
+                    var low = StripFormatChars(trimmed).ToLowerInvariant();
                     bool matchedUnambiguous = UnambiguousDangerousUIPhrases.Any(p => ContainsWholePhrase(p, low));
                     bool matchedShort = trimmed.Length <= 48 && ShortButtonDangerousWords.Any(w => ContainsWholePhrase(w, low));
                     if (matchedUnambiguous || matchedShort)
                     {
-                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: !webTainted);
+                        return new SafetyRisk("Potentially destructive or outbound menu item", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: !webTainted, IgnoresGlobalToggle: webTainted);
                     }
                     if (webTainted && WebTaintDestructiveMenuWords.Any(w => ContainsWholePhrase(w, low)))
                     {
-                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: false);
+                        return new SafetyRisk("Destructive or outbound menu command requested in web-tainted session", $"Menu \"{Truncate(trimmed, 40)}\"", trimmed, AllowSessionRemember: false, IgnoresGlobalToggle: true);
                     }
                 }
                 break;
@@ -715,7 +1010,8 @@ public sealed class SafetyGate
                         "Run browser script",
                         Truncate(raw, 100),
                         AllowSessionRemember: false,
-                        FullPayload: raw);
+                        FullPayload: raw,
+                        IgnoresGlobalToggle: webTainted);
                 }
                 break;
             }
@@ -796,22 +1092,234 @@ public sealed class SafetyGate
         return true;
     }
 
-    private static bool ContainsSecretRawOrDecoded(string? raw)
+    public static bool ContainsSecretRawOrDecoded(string? raw)
     {
         if (string.IsNullOrEmpty(raw)) return false;
         if (PrivacyRedactor.ContainsSecret(raw)) return true;
-        try
+        var current = raw;
+        for (int pass = 0; pass < 3; pass++)
         {
-            var decoded = Uri.UnescapeDataString(raw);
-            if (!string.Equals(decoded, raw, StringComparison.Ordinal) && PrivacyRedactor.ContainsSecret(decoded))
+            string decoded;
+            try
+            {
+                decoded = Uri.UnescapeDataString(current);
+            }
+            catch (UriFormatException)
+            {
+                decoded = LenientPercentDecode(current);
+            }
+            if (string.Equals(decoded, current, StringComparison.Ordinal))
+                break;
+            if (PrivacyRedactor.ContainsSecret(decoded))
                 return true;
-        }
-        catch (UriFormatException)
-        {
-            // Ignore malformed escape sequences.
+            current = decoded;
         }
         return false;
     }
+
+    private static int HexNibble(byte b) => b switch
+    {
+        >= (byte)'0' and <= (byte)'9' => b - '0',
+        >= (byte)'A' and <= (byte)'F' => b - 'A' + 10,
+        >= (byte)'a' and <= (byte)'f' => b - 'a' + 10,
+        _ => -1
+    };
+
+    private static string LenientPercentDecode(string raw)
+    {
+        var bytes = Encoding.UTF8.GetBytes(raw);
+        var output = new List<byte>(bytes.Length);
+        int i = 0;
+        while (i < bytes.Length)
+        {
+            if (bytes[i] == (byte)'%' && i + 2 < bytes.Length)
+            {
+                int hi = HexNibble(bytes[i + 1]);
+                int lo = HexNibble(bytes[i + 2]);
+                if (hi >= 0 && lo >= 0)
+                {
+                    output.Add((byte)((hi << 4) | lo));
+                    i += 3;
+                    continue;
+                }
+            }
+            output.Add(bytes[i]);
+            i++;
+        }
+        return Encoding.UTF8.GetString(output.ToArray());
+    }
+
+    /// <summary>
+    /// True for Return/Enter alone or with Ctrl or Cmd. Shift and Alt/Option variants insert a newline instead.
+    /// </summary>
+    public static bool IsSendKeyCombo(IReadOnlyList<string> keys)
+    {
+        if (keys is null || keys.Count == 0) return false;
+        bool hasEnter = false;
+        foreach (var raw in keys)
+        {
+            var k = NormalizeKeyToken(raw ?? string.Empty);
+            if (k is "shift" or "⇧" or "alt" or "opt" or "option" or "⌥")
+                return false;
+            if (k is "return" or "enter")
+            {
+                hasEnter = true;
+                continue;
+            }
+            if (k is not ("cmd" or "command" or "meta" or "⌘" or "ctrl" or "control" or "⌃"))
+                return false;
+        }
+        return hasEnter;
+    }
+
+    public static bool IsSendKeyAction(ActionStep action)
+    {
+        if (action is null || action.Op is not ("key" or "hotkey")) return false;
+        var rawTokens = action.Keys ?? (action.Key is not null ? new List<string> { action.Key } : []);
+        var tokens = new List<string>();
+        foreach (var token in rawTokens)
+        {
+            var t = (token ?? string.Empty).Trim();
+            if (t.Contains('+') && t.Length > 1)
+            {
+                foreach (var part in t.Split('+', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var norm = NormalizeKeyToken(part);
+                    if (norm.Length > 0) tokens.Add(norm);
+                }
+            }
+            else if (t.Length > 0)
+            {
+                var norm = NormalizeKeyToken(t);
+                if (norm.Length > 0) tokens.Add(norm);
+            }
+        }
+        return IsSendKeyCombo(tokens);
+    }
+
+    public static bool IsBrowserApp(string? app)
+    {
+        var norm = PrivacyAppPolicy.NormalizeProcessName(app);
+        if (norm.Length == 0) return false;
+        return BrowserApps.Contains(norm) || BrowserApps.Any(b => norm.StartsWith(b + " ", StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static bool IsMessagingContext(string? app, string? windowTitle, string? browserUrl = "")
+    {
+        var appNorm = PrivacyAppPolicy.NormalizeProcessName(app);
+        if (appNorm.Length > 0 &&
+            (MessagingApps.Contains(appNorm) || MessagingApps.Any(m => appNorm.StartsWith(m + " ", StringComparison.OrdinalIgnoreCase))))
+        {
+            return true;
+        }
+        if (!IsBrowserApp(app))
+            return false;
+
+        var titleLow = (windowTitle ?? string.Empty).ToLowerInvariant();
+        if (MessagingWindowCues.Any(c => titleLow.Contains(c, StringComparison.Ordinal)))
+            return true;
+
+        var trimmedUrl = (browserUrl ?? string.Empty).Trim();
+        if (trimmedUrl.Length > 0 && TryNormalizeHttpUrl(trimmedUrl, out var uri) && uri is not null)
+        {
+            var host = CanonicalHost(uri.Host);
+            if (MessagingUrlHosts.Any(h => host == h || host.EndsWith("." + h, StringComparison.Ordinal)))
+                return true;
+            var hostAndPath = host + uri.AbsolutePath.ToLowerInvariant();
+            if (MessagingUrlHostPaths.Any(p => hostAndPath.StartsWith(p, StringComparison.Ordinal)))
+                return true;
+        }
+        return false;
+    }
+
+    private static SafetyRisk? SendRiskIfMessaging(
+        string app,
+        SafetyOutboundContext outbound,
+        string trigger,
+        bool webTainted)
+    {
+        var typed = (outbound.RecentTypedText ?? string.Empty).Trim();
+        if (typed.Length == 0 || !IsMessagingContext(app, outbound.WindowTitle, outbound.BrowserUrl))
+            return null;
+
+        var title = (outbound.WindowTitle ?? string.Empty).Trim();
+        var place = title.Length == 0 ? app : $"{app}: {Truncate(title, 44)}";
+        // Web-tainted sessions NEVER use a 3s auto-proceed countdown; always require explicit confirmation.
+        double? autoProceed = webTainted ? null : AutoProceedCountdownSeconds;
+        string reason = webTainted
+            ? "Sending this message after viewing web or message content requires explicit confirmation."
+            : $"Sends this message. It goes out in {(int)AutoProceedCountdownSeconds} seconds unless you cancel.";
+        return new SafetyRisk(
+            reason,
+            $"Send in {place}",
+            Truncate(typed, 280),
+            AllowSessionRemember: false,
+            FullPayload: $"{trigger}|{typed}",
+            AutoProceedSeconds: autoProceed,
+            IgnoresGlobalToggle: outbound.ConfirmSends || webTainted);
+    }
+
+    /// <summary>
+    /// True when the canonical host (after stripping optional <c>www.</c>) has 3 or more DNS labels
+    /// (for example <c>948271.evil.com</c>), which can smuggle short data via DNS labels.
+    /// </summary>
+    public static bool HasMultiLabelSubdomain(string? host)
+    {
+        var labels = CanonicalHost(host ?? string.Empty).Split('.', StringSplitOptions.RemoveEmptyEntries);
+        return labels.Length >= 3;
+    }
+
+    /// <summary>
+    /// Stable comparison key for a URL: lowercased host (without leading www.), path without trailing slash, and query.
+    /// </summary>
+    public static string CanonicalUrlKey(Uri uri)
+    {
+        var host = CanonicalHost(uri.Host);
+        var path = uri.AbsolutePath;
+        while (path.Length > 1 && path.EndsWith('/'))
+            path = path[..^1];
+        if (path == "/")
+            path = string.Empty;
+        var query = string.IsNullOrEmpty(uri.Query) ? string.Empty : uri.Query;
+        return $"{host}{path}{query}";
+    }
+
+    public static string? CanonicalUrlKey(string? raw) =>
+        TryNormalizeHttpUrl(raw ?? string.Empty, out var uri) && uri is not null ? CanonicalUrlKey(uri) : null;
+
+    /// <summary>
+    /// True when a subdomain label looks like an encoded payload rather than a normal host name.
+    /// </summary>
+    public static bool HostLooksLikeEncodedData(string? host)
+    {
+        var labels = CanonicalHost(host ?? string.Empty).Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (labels.Length < 3) return false;
+        for (int i = 0; i < labels.Length - 2; i++)
+        {
+            var label = labels[i];
+            if (label.Length >= 24) return true;
+            if (label.Length < 12) continue;
+            int digits = 0;
+            int letters = 0;
+            bool allHex = true;
+            foreach (char c in label)
+            {
+                if (char.IsAsciiDigit(c)) digits++;
+                else if (char.IsAsciiLetter(c)) letters++;
+                if (!char.IsAsciiHexDigit(c)) allHex = false;
+            }
+            if (allHex && digits >= 2) return true;
+            if (digits >= 4 && letters >= 4) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a risk must be shown to the user. Turning off the global confirmation toggle skips
+    /// ordinary risks, but NEVER disables prompt-injection guards or <c>ConfirmSends</c> protection.
+    /// </summary>
+    public static bool ShouldAsk(SafetyRisk risk, bool confirmationsEnabled) =>
+        !risk.HardBlocked && (confirmationsEnabled || risk.IgnoresGlobalToggle);
 
     private static string NormalizeKeyToken(string raw) => raw.Trim().ToLowerInvariant() switch
     {
@@ -1053,11 +1561,15 @@ public sealed class SafetyGate
         return false;
     }
 
-    private static bool MatchesHardBlockedCredential(string norm, string pathSepNorm, string rawLow) =>
-        HardBlockedCredentialPatterns.Any(p =>
+    private static bool MatchesHardBlockedCredential(string norm, string pathSepNorm, string rawLow)
+    {
+        var rawSlashLow = rawLow.Replace('\\', '/');
+        return HardBlockedCredentialPatterns.Any(p =>
             norm.Contains(p, StringComparison.Ordinal) ||
             pathSepNorm.Contains(p, StringComparison.Ordinal) ||
-            rawLow.Contains(p, StringComparison.Ordinal));
+            rawLow.Contains(p, StringComparison.Ordinal) ||
+            rawSlashLow.Contains(p, StringComparison.Ordinal));
+    }
 
     private static bool MatchesDangerousShellPattern(string norm, string pathSepNorm, string rawLow)
     {
@@ -1095,7 +1607,7 @@ public sealed class SafetyGate
         }
         if (webTainted)
         {
-            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false);
+            return new SafetyRisk("Command requested in web-tainted session (prompt-injection guard)", $"Run {sourceLabel}: {Truncate(trimmed, 60)}", trimmed, AllowSessionRemember: false, IgnoresGlobalToggle: true);
         }
         if (hasEncodedCmd)
         {
@@ -1135,7 +1647,7 @@ public sealed class SafetyGate
         TimeSpan? timeout = null)
     {
         if (risk.HardBlocked) return false;
-        if (!requireVoiceConfirmation) return true;
+        if (!ShouldAsk(risk, requireVoiceConfirmation)) return true;
         if (IsAllowedForSession(risk))
         {
             log($"SafetyGate: auto-allowed for session ({risk.Summary})");
@@ -1143,7 +1655,15 @@ public sealed class SafetyGate
         }
 
         resetSttForConfirmation();
-        var pending = new PendingConfirmation(risk.Summary, risk.Reason, risk.Preview, risk.TargetRect, IsSessionAllowable(risk));
+        var pending = new PendingConfirmation(
+            risk.Summary,
+            risk.Reason,
+            risk.Preview,
+            risk.TargetRect,
+            IsSessionAllowable(risk),
+            risk.AutoProceedSeconds);
+        bool proceedsOnTimeout = risk.AutoProceedSeconds.HasValue;
+        var effectiveTimeout = timeout ?? TimeSpan.FromSeconds(risk.AutoProceedSeconds ?? ConfirmationTimeoutSeconds);
         TaskCompletionSource<bool> tcs;
         CancellationTokenSource timeoutCts;
         TaskCompletionSource<bool>? replacedTcs;
@@ -1156,7 +1676,7 @@ public sealed class SafetyGate
             _activeSetPending = setPending;
             tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _confirmationTcs = tcs;
-            timeoutCts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(15));
+            timeoutCts = new CancellationTokenSource(effectiveTimeout);
             _timeoutCts = timeoutCts;
         }
         try { replacedCts?.Cancel(); } catch (ObjectDisposedException) { }
@@ -1165,10 +1685,11 @@ public sealed class SafetyGate
         setPhase(JarvisPhase.Confirming);
         setPending(pending);
         playConfirmCue();
-        speakPrompt($"Please confirm: {risk.Summary}");
+        if (!risk.AutoProceedSeconds.HasValue)
+            speakPrompt($"Please confirm: {risk.Summary}");
 
         bool approved;
-        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, false, false, setPending, stopTts)))
+        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, proceedsOnTimeout, false, setPending, stopTts)))
         {
             approved = await tcs.Task.ConfigureAwait(false);
         }

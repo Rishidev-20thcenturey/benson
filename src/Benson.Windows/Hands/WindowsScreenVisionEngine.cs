@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Benson.Core.Abstractions;
+using Benson.Core.Brain;
 using Benson.Core.Models;
 using Benson.Core.Security;
 using Benson.Core.Vision;
@@ -185,6 +186,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         byte[]? bgra;
         int w, h, stride;
         RectD bounds;
+        long capturedAt;
         bool cachedPrivacy;
         string cachedExcludedKey;
         string currentExcludedKey;
@@ -196,18 +198,27 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             h = _latestHeight;
             stride = _latestStride;
             bounds = _latestBounds;
+            capturedAt = _latestCapturedTickMs;
             cachedPrivacy = _latestPrivacyShieldEnabled;
             cachedExcludedKey = _latestExcludedKey;
             currentExcludedKey = ComputeExcludedKey(_excludedApps);
         }
 
-        if (bgra is not null && cachedPrivacy &&
-            string.Equals(cachedExcludedKey, currentExcludedKey, StringComparison.Ordinal) &&
-            w >= 9 && h >= 8 && bounds.Contains(center))
+        // For tight ROIs (small toggles/checkboxes <= 64px) or stale ring frames, capture the region live
+        // so subtle local state flips are never masked by ring-buffer lag.
+        bool allowRingReuse = clamped > 64 &&
+                              bgra is not null &&
+                              cachedPrivacy &&
+                              (Environment.TickCount64 - capturedAt) <= 120 &&
+                              string.Equals(cachedExcludedKey, currentExcludedKey, StringComparison.Ordinal) &&
+                              w >= 9 && h >= 8 &&
+                              bounds.Contains(center);
+
+        if (allowRingReuse)
         {
             int rx = (int)Math.Round(center.X - bounds.X - clamped / 2.0);
             int ry = (int)Math.Round(center.Y - bounds.Y - clamped / 2.0);
-            return VisionMath.ComputeRoiDHashBgra(bgra, w, h, stride, new RectI(rx, ry, clamped, clamped));
+            return VisionMath.ComputeRoiDHashBgra(bgra!, w, h, stride, new RectI(rx, ry, clamped, clamped));
         }
 
         var rect = new Drawing.Rectangle(
@@ -284,7 +295,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         IReadOnlySet<string> excluded = excludedAppNames ?? GetExcludedSnapshot();
         string excludedKey = ComputeExcludedKey(excluded);
         int quality = Math.Clamp(jpegQuality, 20, 95);
-        int targetMaxW = Math.Clamp(maxWidth, 320, 2560);
+        int maxLongEdge = Math.Max(2560, ScreenshotPolicy.HighResMaxLongEdge);
+        int targetMaxW = Math.Clamp(maxWidth, 320, maxLongEdge);
 
         RectD[] displayRects = GetDisplayRects();
         if (displayRects.Length == 0)
@@ -434,17 +446,17 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             }
         }
 
-        // 3. Scale down cleanly if wider than maxWidth.
+        // 3. Scale down cleanly if wider than maxWidth or taller than high-res long-edge limit.
         int encW = rw;
         int encH = rh;
         Drawing.Bitmap targetBmp = rawBmp;
         Drawing.Bitmap? scaledBmp = null;
         try
         {
-            if (rw > targetMaxW)
+            if (rw > targetMaxW || rh > maxLongEdge)
             {
-                double scale = (double)targetMaxW / rw;
-                encW = targetMaxW;
+                double scale = Math.Min((double)targetMaxW / rw, (double)maxLongEdge / rh);
+                encW = Math.Max(1, (int)Math.Round(rw * scale));
                 encH = Math.Max(1, (int)Math.Round(rh * scale));
                 scaledBmp = ResizeBitmap(rawBmp, encW, encH);
                 targetBmp = scaledBmp;
@@ -875,6 +887,99 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             CacheOcrLines(lines, hash, bounds, ringSeq, privacyShieldEnabled, excludedKey, frameStartTick);
         }
         return PrivacyRedactor.SearchLines(lines, q, bounds, privacyShieldEnabled, nearPoint);
+    }
+
+    public async Task<IReadOnlyList<OcrTextTarget>> ExtractOcrTargetsAsync(
+        bool privacyShieldEnabled = true,
+        bool accurate = false,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        byte[]? bgra;
+        int w, h;
+        ulong hash;
+        ulong ringSeq;
+        RectD bounds;
+        long capturedAt;
+        bool cachedPrivacy;
+        string cachedExcludedKey;
+        HashSet<string> excluded;
+        string excludedKey;
+
+        lock (_lock)
+        {
+            excluded = [.. _excludedApps];
+            excludedKey = ComputeExcludedKey(excluded);
+            bgra = _latestBgra;
+            w = _latestWidth;
+            h = _latestHeight;
+            hash = _latestDHash;
+            ringSeq = _rawFrameSeq;
+            bounds = _latestBounds;
+            capturedAt = _latestCapturedTickMs;
+            cachedPrivacy = _latestPrivacyShieldEnabled;
+            cachedExcludedKey = _latestExcludedKey;
+        }
+
+        long now = Environment.TickCount64;
+        bool privacyCompatible = cachedPrivacy == privacyShieldEnabled &&
+                                 string.Equals(cachedExcludedKey, excludedKey, StringComparison.Ordinal);
+        bool ringFresh = bgra is not null && privacyCompatible && w > 0 && h > 0 && !bounds.IsEmpty && (now - capturedAt) < 1200;
+
+        long frameStartTick = capturedAt;
+        if (!ringFresh || accurate)
+        {
+            ringFresh = false;
+            ringSeq = 0;
+            var displays = GetDisplayRects();
+            if (displays.Length == 0) return Array.Empty<OcrTextTarget>();
+            PointD? cursor = Win32.GetCursorPos(out var pt) ? new PointD(pt.X, pt.Y) : null;
+            RectD? fgRect = TryResolveWindowRect(null);
+            int idx = VisionMath.SelectDisplayIndex(displays, fgRect, cursor);
+            bounds = displays[idx];
+            var gdi = new Drawing.Rectangle((int)bounds.X, (int)bounds.Y, (int)bounds.Width, (int)bounds.Height);
+            frameStartTick = Environment.TickCount64;
+            using var bmp = CaptureRegionToBitmap(gdi, excluded, includePrivacyBlocked: privacyShieldEnabled);
+            if (bmp is null) return Array.Empty<OcrTextTarget>();
+            bgra = CopyBitmapToBgra(bmp, out w, out h, out int stride);
+            hash = VisionMath.ComputeDHashBgra(bgra, w, h, stride);
+        }
+
+        List<CoreOcrLine>? lines = null;
+        if (!accurate && ringFresh && ringSeq != 0)
+        {
+            lines = TryGetCachedOcrLines(bounds, hash, ringSeq, privacyShieldEnabled, excludedKey);
+        }
+
+        if (lines is null)
+        {
+            lines = await RunOcrAsync(bgra!, w, h, ct).ConfigureAwait(false);
+            if (lines is null || lines.Count == 0) return Array.Empty<OcrTextTarget>();
+            if (ringSeq != 0)
+            {
+                CacheOcrLines(lines, hash, bounds, ringSeq, privacyShieldEnabled, excludedKey, frameStartTick);
+            }
+        }
+
+        var targets = new List<OcrTextTarget>(lines.Count);
+        foreach (var line in lines)
+        {
+            string text = (line.Text ?? string.Empty).Trim();
+            if (text.Length == 0) continue;
+            if (privacyShieldEnabled && PrivacyRedactor.ContainsSecret(text)) continue;
+
+            double lx = bounds.X + line.NormalizedBounds.X * bounds.Width;
+            double ly = bounds.Y + line.NormalizedBounds.Y * bounds.Height;
+            double lw = line.NormalizedBounds.Width * bounds.Width;
+            double lh = line.NormalizedBounds.Height * bounds.Height;
+            if (lw < 1.0 || lh < 1.0) continue;
+
+            var logicalRect = new RectD(lx, ly, lw, lh);
+            targets.Add(new OcrTextTarget(text, logicalRect, logicalRect.Center, line.Confidence));
+        }
+
+        return targets;
     }
 
     public short[] SnapshotSystemAudio16k(int? lastSeconds = null)

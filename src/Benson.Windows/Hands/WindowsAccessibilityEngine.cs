@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Benson.Core.Abstractions;
+using Benson.Core.Brain;
 using Benson.Core.Browser;
 using Benson.Core.Models;
 using Benson.Core.Security;
@@ -371,6 +372,13 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
 
                             if (safeTitle.Length > 0 || safeVal is not null || typeId == Uia.ControlType.Edit.Id || typeId == Uia.ControlType.Document.Id)
                             {
+                                bool isFocused = false;
+                                try { isFocused = cur.HasKeyboardFocus; } catch { }
+                                bool? isEnabled = null;
+                                try { isEnabled = cur.IsEnabled; } catch { }
+                                bool? isSelected = TryReadElementSelected(el, typeId);
+                                bool? isExpanded = TryReadElementExpanded(el, typeId);
+
                                 int id = nextId++;
                                 var snap = new AXNodeSnapshot(
                                     id,
@@ -380,7 +388,11 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
                                     (int)Math.Round(r.X),
                                     (int)Math.Round(r.Y),
                                     (int)Math.Round(r.Width),
-                                    (int)Math.Round(r.Height));
+                                    (int)Math.Round(r.Height),
+                                    isFocused,
+                                    isEnabled,
+                                    isSelected,
+                                    isExpanded);
                                 nodes.Add(snap);
                                 newCache[id] = (el, snap);
                             }
@@ -464,10 +476,39 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
 
     public AXNodeSnapshot? CachedNode(int id)
     {
+        Uia.AutomationElement el;
+        AXNodeSnapshot snap;
         lock (_lock)
         {
-            return _cache.TryGetValue(id, out var entry) ? entry.Snapshot : null;
+            if (!_cache.TryGetValue(id, out var entry))
+            {
+                return null;
+            }
+            el = entry.Element;
+            snap = entry.Snapshot;
         }
+
+        // Refresh live bounding rect when still available so cached clicks follow scrolled/relayout controls.
+        if (TryReadFreshRect(el) is { Width: >= 2, Height: >= 2 } freshRect)
+        {
+            var refreshed = snap with
+            {
+                X = (int)Math.Round(freshRect.X),
+                Y = (int)Math.Round(freshRect.Y),
+                W = (int)Math.Round(freshRect.Width),
+                H = (int)Math.Round(freshRect.Height)
+            };
+            lock (_lock)
+            {
+                if (_cache.TryGetValue(id, out var cur) && ReferenceEquals(cur.Element, el))
+                {
+                    _cache[id] = (el, refreshed);
+                }
+            }
+            return refreshed;
+        }
+
+        return snap;
     }
 
     public HitTestResult? HitTestElement(PointD globalPoint)
@@ -503,12 +544,58 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
                     (pid, procName, appName) = ResolveEffectiveWindowProcess(rootHwnd);
                 }
             }
+
             bool isPassword = cur.IsPassword || ContainsSensitiveHint(cur.Name, cur.AutomationId, cur.HelpText);
+            string role = ShortControlRole(cur.ControlType);
+            string rawTitle = FirstNonEmpty(cur.Name, cur.HelpText, cur.AutomationId) ?? string.Empty;
+            RectD? rect = ToFiniteRect(cur.BoundingRectangle);
+
+            // When hit-testing lands on an unlabeled decorative leaf (e.g. an icon inside a button/link),
+            // promote up to two hops within the same process to report the clickable interactive control clearly.
+            if (!isPassword &&
+                !InteractiveControlTypes.Contains(cur.ControlType.Id) &&
+                (rawTitle.Length == 0 || cur.ControlType.Id == Uia.ControlType.Image.Id || cur.ControlType.Id == Uia.ControlType.Text.Id))
+            {
+                try
+                {
+                    var walker = Uia.TreeWalker.ControlViewWalker;
+                    var parent = walker.GetParent(el);
+                    for (int hop = 0; hop < 2 && parent is not null; hop++)
+                    {
+                        var pCur = parent.Current;
+                        if (pCur.ProcessId != cur.ProcessId || pCur.ControlType.Id == Uia.ControlType.Window.Id)
+                        {
+                            break;
+                        }
+                        if (pCur.IsPassword || ContainsSensitiveHint(pCur.Name, pCur.AutomationId, pCur.HelpText))
+                        {
+                            isPassword = true;
+                            break;
+                        }
+                        if (InteractiveControlTypes.Contains(pCur.ControlType.Id))
+                        {
+                            string pTitle = FirstNonEmpty(pCur.Name, pCur.HelpText, pCur.AutomationId) ?? string.Empty;
+                            if (pTitle.Length > 0 || rawTitle.Length == 0)
+                            {
+                                role = ShortControlRole(pCur.ControlType);
+                                if (pTitle.Length > 0) rawTitle = pTitle;
+                                rect = ToFiniteRect(pCur.BoundingRectangle) ?? rect;
+                            }
+                            break;
+                        }
+                        parent = walker.GetParent(parent);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
             string title = isPassword
                 ? "[Sensitive Field]"
-                : PrivacyRedactor.RedactText(FirstNonEmpty(cur.Name, cur.HelpText, cur.AutomationId) ?? string.Empty);
+                : PrivacyRedactor.RedactText(rawTitle);
             if (title.Length > 120) title = title[..120];
-            return new HitTestResult(pid, appName, procName, ShortControlRole(cur.ControlType), title, ToFiniteRect(cur.BoundingRectangle), isPassword);
+            return new HitTestResult(pid, appName, procName, role, title, rect, isPassword);
         }
         catch
         {
@@ -740,13 +827,28 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
             return new ToolExecResult(true, $"Invoked UI element #{id}");
         }
 
-        if (snap is { W: > 0, H: > 0 })
+        PointD? clickPoint = null;
+        if (TryReadFreshRect(el) is { Width: >= 2, Height: >= 2 } freshRect)
         {
-            if (!IsElementAllowed(el, out blockReason) || !IsPointAllowedForRawInput(snap.Center, out blockReason))
+            clickPoint = freshRect.Center;
+        }
+        else if (snap is { W: > 0, H: > 0 })
+        {
+            var hit = HitTestElement(snap.Center);
+            if (hit is not null && !TargetResolver.CachedCenterStillMatches(snap.Role, snap.Title, hit.Role, hit.Title))
+            {
+                return new ToolExecResult(false, $"UI element #{id} moved or is no longer at its previous position");
+            }
+            clickPoint = snap.Center;
+        }
+
+        if (clickPoint is { } targetPt)
+        {
+            if (!IsElementAllowed(el, out blockReason) || !IsPointAllowedForRawInput(targetPt, out blockReason))
             {
                 return new ToolExecResult(false, blockReason);
             }
-            Win32.SendTaggedLeftClick(snap.Center.X, snap.Center.Y, backgroundOnly);
+            Win32.SendTaggedLeftClick(targetPt.X, targetPt.Y, backgroundOnly);
             return new ToolExecResult(true, backgroundOnly
                 ? $"Background clicked UI element #{id}"
                 : $"Clicked center of UI element #{id}");
@@ -802,9 +904,13 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
             return new ToolExecResult(false, $"SetValue #{id} failed: {ex.Message}");
         }
 
-        if (snap is { W: > 0, H: > 0 })
+        PointD? focusPoint = TryReadFreshRect(el) is { Width: >= 2, Height: >= 2 } freshEditRect
+            ? freshEditRect.Center
+            : (snap is { W: > 0, H: > 0 } ? snap.Center : null);
+
+        if (focusPoint is { } editPt)
         {
-            if (!IsElementAllowed(el, out blockReason) || !IsPointAllowedForRawInput(snap.Center, out blockReason))
+            if (!IsElementAllowed(el, out blockReason) || !IsPointAllowedForRawInput(editPt, out blockReason))
             {
                 return new ToolExecResult(false, blockReason);
             }
@@ -815,7 +921,7 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
                 {
                     return new ToolExecResult(false, "Paused: secure password field is focused");
                 }
-                Win32.SendTaggedLeftClick(snap.Center.X, snap.Center.Y, preserveCursor: false);
+                Win32.SendTaggedLeftClick(editPt.X, editPt.Y, preserveCursor: false);
             }
             return new ToolExecResult(false, $"UI element #{id} is read-only or lacks ValuePattern");
         }
@@ -1321,6 +1427,91 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
             {
                 string? v = valuePat.Current.Value?.Trim();
                 return string.IsNullOrEmpty(v) ? null : v;
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static RectD? TryReadFreshRect(Uia.AutomationElement el)
+    {
+        try
+        {
+            var cur = el.Current;
+            if (cur.IsOffscreen) return null;
+            return ToFiniteRect(cur.BoundingRectangle);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool? TryReadElementSelected(Uia.AutomationElement el, int typeId)
+    {
+        try
+        {
+            if (typeId == Uia.ControlType.TabItem.Id ||
+                typeId == Uia.ControlType.ListItem.Id ||
+                typeId == Uia.ControlType.RadioButton.Id ||
+                typeId == Uia.ControlType.TreeItem.Id ||
+                typeId == Uia.ControlType.DataItem.Id ||
+                typeId == Uia.ControlType.MenuItem.Id)
+            {
+                if (el.TryGetCurrentPattern(Uia.SelectionItemPattern.Pattern, out var sp) &&
+                    sp is Uia.SelectionItemPattern sel)
+                {
+                    return sel.Current.IsSelected;
+                }
+            }
+
+            if (typeId == Uia.ControlType.CheckBox.Id ||
+                typeId == Uia.ControlType.Button.Id ||
+                typeId == Uia.ControlType.RadioButton.Id ||
+                typeId == Uia.ControlType.MenuItem.Id)
+            {
+                if (el.TryGetCurrentPattern(Uia.TogglePattern.Pattern, out var tp) &&
+                    tp is Uia.TogglePattern toggle)
+                {
+                    return toggle.Current.ToggleState switch
+                    {
+                        Uia.ToggleState.On => true,
+                        Uia.ToggleState.Off => false,
+                        _ => null
+                    };
+                }
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static bool? TryReadElementExpanded(Uia.AutomationElement el, int typeId)
+    {
+        try
+        {
+            if (typeId == Uia.ControlType.ComboBox.Id ||
+                typeId == Uia.ControlType.TreeItem.Id ||
+                typeId == Uia.ControlType.MenuItem.Id ||
+                typeId == Uia.ControlType.Button.Id ||
+                typeId == Uia.ControlType.SplitButton.Id ||
+                typeId == Uia.ControlType.ListItem.Id ||
+                typeId == Uia.ControlType.DataItem.Id)
+            {
+                if (el.TryGetCurrentPattern(Uia.ExpandCollapsePattern.Pattern, out var ep) &&
+                    ep is Uia.ExpandCollapsePattern exp)
+                {
+                    return exp.Current.ExpandCollapseState switch
+                    {
+                        Uia.ExpandCollapseState.Expanded or Uia.ExpandCollapseState.PartiallyExpanded => true,
+                        Uia.ExpandCollapseState.Collapsed => false,
+                        _ => null
+                    };
+                }
             }
         }
         catch

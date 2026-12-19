@@ -412,12 +412,79 @@ public sealed class WindowsInputInjector : IInputInjector
         }
     }
 
+    private static readonly HashSet<string> NativeChatApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "slack", "discord", "whatsapp", "whatsapp.root", "telegram", "telegram desktop",
+        "microsoft teams", "teams", "ms-teams", "msteams",
+        "chatgpt", "messages", "signal", "messenger", "wechat", "line", "beeper", "element", "google chat"
+    };
+
+    private static readonly string[] BrowserChatTitleCues =
+    [
+        "chatgpt", "claude"
+    ];
+
+    public static bool ShouldRemapNewlineToShiftEnter(
+        string? appName,
+        string? processName,
+        string? windowTitle,
+        string? browserUrl = "")
+    {
+        string normApp = (appName ?? string.Empty).Trim();
+        string normProc = PrivacyAppPolicy.NormalizeProcessName(processName);
+
+        if (NativeChatApps.Contains(normApp) || NativeChatApps.Contains(normProc))
+        {
+            return true;
+        }
+
+        if (SafetyGate.IsBrowserApp(normApp) || SafetyGate.IsBrowserApp(normProc))
+        {
+            if (SafetyGate.IsMessagingContext(normApp, windowTitle ?? string.Empty, browserUrl ?? string.Empty) ||
+                SafetyGate.IsMessagingContext(normProc, windowTitle ?? string.Empty, browserUrl ?? string.Empty))
+            {
+                return true;
+            }
+
+            string lowTitle = (windowTitle ?? string.Empty).ToLowerInvariant();
+            foreach (string cue in BrowserChatTitleCues)
+            {
+                if (lowTitle.Contains(cue, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsForegroundChatContext()
+    {
+        try
+        {
+            IntPtr fg = Win32.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            var (_, procName, appName) = WindowsAccessibilityEngine.ResolveEffectiveWindowProcess(fg);
+            string title = Win32.ReadWindowText(fg);
+            return ShouldRemapNewlineToShiftEnter(appName, procName, title);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public async Task TypeTextAsync(string text, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(text)) return;
         if (IsSecureInputActive()) return;
 
-        if (text.Length > 24 &&
+        bool hasNewline = text.IndexOfAny(['\n', '\r']) >= 0;
+        bool remapNewlines = hasNewline && IsForegroundChatContext();
+
+        if (!remapNewlines &&
+            text.Length > 24 &&
             !text.Contains('\0') &&
             !PrivacyRedactor.ContainsSecret(text) &&
             await PastePreservingClipboardAsync(text, ct).ConfigureAwait(false))
@@ -426,7 +493,7 @@ public sealed class WindowsInputInjector : IInputInjector
         }
 
         if (IsSecureInputActive()) return;
-        await TypeUnicodeTextAsync(text, ct).ConfigureAwait(false);
+        await TypeUnicodeTextAsync(text, remapNewlines, ct).ConfigureAwait(false);
     }
 
     public async Task PasteReplacingSelectionAsync(string text, CancellationToken ct = default)
@@ -434,14 +501,18 @@ public sealed class WindowsInputInjector : IInputInjector
         if (string.IsNullOrEmpty(text) || text.Contains('\0')) return;
         if (IsSecureInputActive()) return;
 
-        if (!PrivacyRedactor.ContainsSecret(text) &&
+        bool hasNewline = text.IndexOfAny(['\n', '\r']) >= 0;
+        bool remapNewlines = hasNewline && IsForegroundChatContext();
+
+        if (!remapNewlines &&
+            !PrivacyRedactor.ContainsSecret(text) &&
             await PastePreservingClipboardAsync(text, ct).ConfigureAwait(false))
         {
             return;
         }
 
         if (IsSecureInputActive()) return;
-        await TypeUnicodeTextAsync(text, ct).ConfigureAwait(false);
+        await TypeUnicodeTextAsync(text, remapNewlines, ct).ConfigureAwait(false);
     }
 
     public void PressKey(string key)
@@ -949,7 +1020,7 @@ public sealed class WindowsInputInjector : IInputInjector
         _ = Win32.SendInput(1, input, InputSize);
     }
 
-    private async Task TypeUnicodeTextAsync(string text, CancellationToken ct)
+    private async Task TypeUnicodeTextAsync(string text, bool remapNewlinesToShiftEnter, CancellationToken ct)
     {
         string normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
         string[] lines = normalized.Split('\n');
@@ -960,16 +1031,34 @@ public sealed class WindowsInputInjector : IInputInjector
             string line = lines[lineIdx];
             if (line.Length > 0)
             {
-                foreach (string chunk in InputChordParser.Utf16SafeChunks(line, 20))
+                if (remapNewlinesToShiftEnter &&
+                    line.Length > 24 &&
+                    !line.Contains('\0') &&
+                    !PrivacyRedactor.ContainsSecret(line) &&
+                    await PastePreservingClipboardAsync(line, ct).ConfigureAwait(false))
                 {
-                    ct.ThrowIfCancellationRequested();
-                    SendUnicodeChunk(chunk);
-                    await Task.Delay(3, ct).ConfigureAwait(false);
+                    // Pasted this line safely without raw newline characters.
+                }
+                else
+                {
+                    foreach (string chunk in InputChordParser.Utf16SafeChunks(line, 20))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        SendUnicodeChunk(chunk);
+                        await Task.Delay(3, ct).ConfigureAwait(false);
+                    }
                 }
             }
             if (lineIdx < lines.Length - 1)
             {
-                PressKey("return");
+                if (remapNewlinesToShiftEnter)
+                {
+                    PressHotkey(["shift", "return"]);
+                }
+                else
+                {
+                    PressKey("return");
+                }
                 await Task.Delay(20, ct).ConfigureAwait(false);
             }
         }
