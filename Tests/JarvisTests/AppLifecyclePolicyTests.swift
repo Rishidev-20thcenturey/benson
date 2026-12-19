@@ -6,6 +6,31 @@ import FluidAudio
 
 final class AppLifecyclePolicyTests: XCTestCase {
 
+    func testCommandHintFollowsEverySelectedShortcut() {
+        for hotkey in NotchBarHotkey.allCases {
+            let shortcut = CommandBarShortcut(selected: hotkey, failed: nil)
+            XCTAssertEqual(shortcut.name, hotkey.displayName)
+            XCTAssertTrue(shortcut.placeholder.contains(hotkey.displayName))
+            XCTAssertNil(shortcut.warning)
+        }
+    }
+
+    func testFailedCommandShortcutShowsFallbackUntilReselectedOrRecovered() {
+        let failed = CommandBarShortcut(selected: .ctrlSpace, failed: .ctrlSpace)
+        XCTAssertNil(failed.name)
+        XCTAssertFalse(failed.placeholder.contains("Space"))
+        XCTAssertTrue(failed.warning?.contains(NotchBarHotkey.ctrlSpace.displayName) == true)
+        XCTAssertTrue(failed.warning?.contains("menu") == true)
+
+        let changed = CommandBarShortcut(selected: .optionJ, failed: .ctrlSpace)
+        XCTAssertEqual(changed.name, NotchBarHotkey.optionJ.displayName)
+        XCTAssertNil(changed.warning)
+
+        let recovered = CommandBarShortcut(selected: .ctrlSpace, failed: nil)
+        XCTAssertEqual(recovered.name, NotchBarHotkey.ctrlSpace.displayName)
+        XCTAssertNil(recovered.warning)
+    }
+
     // MARK: - Esc twice only acts when Benson is doing something
 
     func testKeyboardAbortIsIgnoredWhileIdle() {

@@ -136,6 +136,19 @@ public enum NotchBarHotkey: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
+struct CommandBarShortcut {
+    let selected: NotchBarHotkey
+    let failed: NotchBarHotkey?
+
+    var name: String? { selected == failed ? nil : selected.displayName }
+    var placeholder: String { name.map { "Command (or press \($0))" } ?? "Type a command" }
+
+    var warning: String? {
+        guard selected == failed else { return nil }
+        return "Benson couldn’t register \(selected.displayName). Another app may be using it. Choose a different Notch Bar shortcut or open the command bar from Benson’s menu."
+    }
+}
+
 public enum AbortHotkey: String, CaseIterable, Identifiable, Codable, Sendable {
     case optionEsc = "optionEsc"
     case ctrlEsc = "ctrlEsc"
@@ -721,6 +734,10 @@ public final class AppState: ObservableObject {
     /// C17b: Configurable Notch Command Bar & Emergency Abort hotkeys.
     @Published public var notchBarHotkey: NotchBarHotkey {
         didSet { UserDefaults.standard.set(notchBarHotkey.rawValue, forKey: "jarvis.notchBarHotkey") }
+    }
+    @Published var failedNotchBarHotkey: NotchBarHotkey?
+    var commandShortcut: CommandBarShortcut {
+        CommandBarShortcut(selected: notchBarHotkey, failed: failedNotchBarHotkey)
     }
     @Published public var abortHotkey: AbortHotkey {
         didSet { UserDefaults.standard.set(abortHotkey.rawValue, forKey: "jarvis.abortHotkey") }

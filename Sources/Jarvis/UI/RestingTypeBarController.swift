@@ -176,8 +176,11 @@ private final class RestingTypeBarPanel: NSPanel {
 private final class RestingTypeBarModel: ObservableObject {
     @Published var notchHeight: CGFloat = 0
     @Published var topBleed: CGFloat = 0
-    @Published var hotkeyHint: String = "⌥ Space"
-    @Published var hotkeySpokenName: String = "Option + Space"
+    @Published var hotkeyHint: String = "Click"
+    @Published var hotkeySpokenName: String?
+    var activationHint: String {
+        hotkeySpokenName.map { "Opens the command bar. Shortcut: \($0)." } ?? "Opens the command bar."
+    }
     @Published var isPresented: Bool = false
 }
 
@@ -241,7 +244,7 @@ private struct RestingTypeBarView: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .accessibilityLabel("Type to Benson")
-        .accessibilityHint("Opens the command bar. Shortcut: \(model.hotkeySpokenName).")
+        .accessibilityHint(Text(model.activationHint))
         .opacity(model.isPresented ? 1.0 : 0.0)
         .offset(y: model.isPresented ? 0 : -6)
         .animation(
@@ -322,6 +325,7 @@ final class RestingTypeBarController {
         watch(GuideModeController.shared.$activeSteps.map { $0.isEmpty }.removeDuplicates())
 
         appState.$notchBarHotkey
+            .combineLatest(appState.$failedNotchBarHotkey)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.refreshHotkeyLabels()
@@ -393,8 +397,8 @@ final class RestingTypeBarController {
 
     private func refreshHotkeyLabels() {
         guard let appState else { return }
-        let name = appState.notchBarHotkey.displayName
-        let hint = RestingTypeBarLayout.keycapHint(forHotkeyName: name)
+        let name = appState.commandShortcut.name
+        let hint = name.map { RestingTypeBarLayout.keycapHint(forHotkeyName: $0) } ?? "Click"
         if model.hotkeySpokenName != name { model.hotkeySpokenName = name }
         if model.hotkeyHint != hint { model.hotkeyHint = hint }
     }
@@ -691,14 +695,17 @@ final class RestingTypeBarController {
 
 /// Toggle for "Always show the type bar", placed next to the command bar hotkey in Settings.
 struct AlwaysShowTypeBarToggleRow: View {
-    let hotkeyName: String
+    let hotkeyName: String?
+    private var activationHint: String {
+        hotkeyName.map { "Click it or press \($0) to type." } ?? "Click it to type."
+    }
     @AppStorage(RestingTypeBarSettings.defaultsKey) private var isOn: Bool = RestingTypeBarSettings.defaultValue
 
     var body: some View {
         Toggle(isOn: $isOn) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Always show the type bar")
-                Text("Keeps a small \"Type to Benson\" bar at the top of the screen while Benson is idle. Click it or press \(hotkeyName) to type.")
+                Text("Keeps a small \"Type to Benson\" bar at the top of the screen while Benson is idle. \(activationHint)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

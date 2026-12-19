@@ -480,6 +480,14 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     }
 
     private nonisolated static func wireHardwareCallbacks() {
+        InputInjector.shared.onNotchHotkeyRegistration = { hotkey, registered in
+            DispatchQueue.main.async {
+                let state = AppState.shared
+                guard state.notchBarHotkey == hotkey else { return }
+                let failed: NotchBarHotkey? = registered ? nil : hotkey
+                if state.failedNotchBarHotkey != failed { state.failedNotchBarHotkey = failed }
+            }
+        }
         InputInjector.shared.onDoubleEscapeAbort = {
             Task { @MainActor in
                 // Esc twice in another app must do nothing while Benson is idle (no chime, no hidden undo chip).

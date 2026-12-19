@@ -1433,7 +1433,7 @@ private struct OnboardingRootView: View {
                 )
                 tipRow(
                     icon: "command",
-                    headline: appState.notchBarHotkey.displayName,
+                    headline: appState.commandShortcut.name ?? "Open the command bar from Benson’s menu",
                     detail: "Type silently from the notch anytime"
                 )
                 tipRow(

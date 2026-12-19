@@ -15,6 +15,7 @@ public final class InputInjector: @unchecked Sendable {
 
     public var onDoubleEscapeAbort: (@Sendable () -> Void)?
     public var onManualWakeHotkey: (@Sendable () -> Void)?
+    public var onNotchHotkeyRegistration: (@Sendable (NotchBarHotkey, Bool) -> Void)?
     public var onHumanMouseOverride: (@Sendable () -> Void)?
     /// Fired on every smooth glide step so our luminous custom Jarvis cursor rides in 0ms lockstep.
     public var onCursorGlideFrame: (@Sendable (CGPoint) -> Void)?
@@ -539,6 +540,7 @@ public final class InputInjector: @unchecked Sendable {
             let notchRegistered = (self.carbonNotchHotKeyRef != nil)
             self.lifecycleLock.unlock()
             self.tapState.withLock { $0.carbonNotchHotkeyActive = notchRegistered }
+            self.onNotchHotkeyRegistration?(latestHotkey, notchRegistered)
         }
     }
 
