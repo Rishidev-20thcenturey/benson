@@ -5,8 +5,9 @@
 <h1 align="center">Benson for Windows</h1>
 
 <p align="center">
-  A native Windows 10/11 (x64 &amp; ARM64) voice and vision desktop agent built in C# / .NET 9 (WPF + Win32 + WinRT).<br/>
-  Watches your screen when needed, listens 100% locally ($0 voice API fees), and controls your PC with your own API keys (BYOK).
+  <strong>The fastest open-source Skydive alternative for Windows.</strong><br/>
+  Native Windows 10/11 (x64 &amp; ARM64) in C# / .NET 9: 100% local voice ($0), speculative early start, and streaming execution that often starts acting before you finish speaking.<br/>
+  Bring your own API key, zero subscription.
 </p>
 
 <p align="center">
@@ -43,6 +44,7 @@
   - **Local Privacy Shield** hides Benson overlays (`WDA_EXCLUDEFROMCAPTURE`) and masks password managers (`1Password`, `Bitwarden`, `KeePass`, `KeePassXC`, `Dashlane`, `LastPass`, `Proton Pass`, `Signal`, `Windows Security`) and custom blocked apps, plus password fields and OCR-detected API keys, JWTs, PEM keys, SSNs, and Luhn credit cards locally before upload.
   - API keys are stored only in **Windows Credential Manager** (`CRED_TYPE_GENERIC` under `com.kenveroworks.benson.byok/*`).
   - OS-layer **SafetyGate** hard-blocks credential/DPAPI/SAM/SSH/AWS/self-tampering commands and UAC dialogs, confirms destructive actions (voice or button, 15s timeout, session allowlist), and includes instant controls (move mouse to pause, `"STOP"`, `Alt + Esc`, or `Esc × 2` when active).
+- **OS-layer controls & roadmap:** Move your mouse to pause with a **Resume** button, say **"sleep"** to end the open-mic window early, or stop immediately via **"stop"**, `Alt + Esc`, or `Esc × 2`. Dedicated local GUI models and real-time modes are on the roadmap.
 - **Built-in MCP server (`Benson.exe --mcp`):** Drive Windows safely over JSON-RPC 2.0 stdio (`2024-11-05`, `benson-windows`) from Claude Code, Cursor, or Codex using `benson_*` tools (legacy `jarvis_*` aliases remain accepted).
 
 ## Keyboard Shortcuts (Windows)
