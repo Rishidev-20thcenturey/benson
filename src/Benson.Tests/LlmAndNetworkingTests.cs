@@ -45,7 +45,7 @@ public sealed class LlmAndNetworkingTests
         Assert.That(local, Is.EqualTo(0.0));
         var schema = JarvisPrompts.GetExecuteBatchSchemaNode();
         var ops = schema["properties"]!["actions"]!["items"]!["properties"]!["op"]!["enum"]!.AsArray();
-        Assert.That(ops.Count, Is.EqualTo(35));
+        Assert.That(ops.Count, Is.EqualTo(36));
     }
 
     [Test]

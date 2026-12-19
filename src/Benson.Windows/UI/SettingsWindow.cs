@@ -634,6 +634,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             if (provider == LLMProviderChoice.OpenRouter)
             {
                 _openRouterPicker.SelectedModelId = _appState.OpenRouterModelId;
+                _openRouterPicker.SelectedImageModelId = _appState.OpenRouterImageModelId;
                 _openRouterPicker.EnsureLoaded();
             }
 
@@ -1299,15 +1300,21 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         openRouterLinkRow.Children.Add(openRouterLinkBtn);
         openRouterPanel.Children.Add(openRouterLinkRow);
 
-        openRouterPicker = new OpenRouterModelPickerControl
+        openRouterPicker = new OpenRouterModelPickerControl(showImageModelPicker: true)
         {
             SelectedModelId = _appState.OpenRouterModelId,
+            SelectedImageModelId = _appState.OpenRouterImageModelId,
             Margin = new Wpf.Thickness(0, 0, 0, 2)
         };
         openRouterPicker.SelectionChanged += modelId =>
         {
             if (!_isSyncing && !string.IsNullOrWhiteSpace(modelId))
                 _appState.OpenRouterModelId = modelId;
+        };
+        openRouterPicker.ImageSelectionChanged += imageModelId =>
+        {
+            if (!_isSyncing)
+                _appState.OpenRouterImageModelId = imageModelId;
         };
         openRouterPanel.Children.Add(openRouterPicker);
 

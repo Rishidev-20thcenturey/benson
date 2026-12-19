@@ -825,7 +825,8 @@ public static class OrchestratorHelpers
         string? pinnedGoal = null,
         string? extraTrustedNote = null,
         string? ocrTargetsBlock = null,
-        ScreenFilmstrip? filmstrip = null)
+        ScreenFilmstrip? filmstrip = null,
+        string? imageGenerationModel = null)
     {
         var parts = new List<string>();
         if (command is not null)
@@ -860,6 +861,8 @@ public static class OrchestratorHelpers
         {
             var meta = $"OS: Windows | DATE: {DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} | SCREEN: {(int)screenSize.Width}x{(int)screenSize.Height} | DEFAULT BROWSER: {defaultBrowser} | SHELL/SCRIPTS: {shellAllowed.ToString().ToLowerInvariant()} | BACKGROUND MODE: {(backgroundMode ? "ON" : "OFF")} | PRIVACY SHIELD: {(privacyEnabled ? "ON" : "OFF")}";
             if (!string.IsNullOrEmpty(cursorPart)) meta += $" | {cursorPart}";
+            if (!string.IsNullOrWhiteSpace(imageGenerationModel))
+                meta += " | IMAGE GENERATION: ON (call generate_image {text, aspect_ratio?} to create and show an image on screen)";
             parts.Add(meta);
             if (!string.IsNullOrWhiteSpace(memorySnippet))
             {

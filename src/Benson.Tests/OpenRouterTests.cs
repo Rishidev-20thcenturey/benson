@@ -223,4 +223,98 @@ public sealed class OpenRouterTests
         Assert.That(missingModel.IsReady, Is.False);
         Assert.That(missingModel.Summary, Is.EqualTo("missing model"));
     }
+
+    [Test]
+    public void CatalogParsesPricingAndImageModelsAndDeepEscalation()
+    {
+        const string json = """
+        {"data":[
+            {"id":"anthropic/claude-haiku-5.5","name":"Claude Haiku 5.5","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"],"pricing":{"prompt":"0.0000001","completion":"0.0000005"}},
+            {"id":"openrouter/auto","name":"Auto Router","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"],"pricing":{"prompt":"-1","completion":"-1"}},
+            {"id":"free/vision","name":"Free Vision","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools"],"pricing":{"prompt":"0","completion":"0"}},
+            {"id":"google/gemini-image","name":"Gemini Image","architecture":{"input_modalities":["text","image"],"output_modalities":["text","image"]},"supported_parameters":["tools"],"pricing":{"prompt":"0.0000003","completion":"0.00003","image":"0"}},
+            {"id":"bfl/flux-pro","name":"Flux Pro","architecture":{"input_modalities":["text"],"output_modalities":["image"]},"supported_parameters":[],"pricing":{"image":"0.04"}},
+            {"id":"bfl/flux-pro:batch","name":"Flux Batch","architecture":{"input_modalities":["text"],"output_modalities":["image"]},"supported_parameters":[],"pricing":{"image":"0.02"}}
+        ]}
+        """;
+
+        var catalog = OpenRouterCatalog.ParseCatalog(json);
+        var haiku = catalog.ChatModels.Single(m => m.Id == "anthropic/claude-haiku-5.5");
+        Assert.That(haiku.ChatPriceLabel, Is.EqualTo("$0.10/$0.50 /M"));
+
+        var autoRouter = catalog.ChatModels.Single(m => m.Id == "openrouter/auto");
+        Assert.That(autoRouter.ChatPriceLabel, Is.Null);
+
+        var freeVision = catalog.ChatModels.Single(m => m.Id == "free/vision");
+        Assert.That(freeVision.ChatPriceLabel, Is.EqualTo("Free"));
+
+        Assert.That(catalog.ImageModels.Select(m => m.Id).ToArray(), Is.EqualTo(new[] { "bfl/flux-pro", "google/gemini-image" }));
+        var flux = catalog.ImageModels.Single(m => m.Id == "bfl/flux-pro");
+        Assert.That(flux.ImagePriceLabel, Is.EqualTo("$0.04/img"));
+        Assert.That(flux.SupportsTextOutput, Is.False);
+
+        var gemini = catalog.ImageModels.Single(m => m.Id == "google/gemini-image");
+        Assert.That(gemini.ImagePriceLabel, Is.EqualTo("$30/M out"));
+        Assert.That(gemini.SupportsTextOutput, Is.True);
+
+        Assert.That(OpenRouterCatalog.ResolveDeepModelId("anthropic/claude-haiku-5.5", false), Is.EqualTo("anthropic/claude-haiku-5.5"));
+        Assert.That(OpenRouterCatalog.ResolveDeepModelId("anthropic/claude-haiku-5.5", true), Is.EqualTo("anthropic/claude-sonnet-5.5"));
+        Assert.That(OpenRouterCatalog.ResolveDeepModelId("openai/gpt-5", true), Is.EqualTo("openai/gpt-5"));
+    }
+
+    [Test]
+    public void ImageClientBuildsRequestParsesDataUrlValidatesMagicBytesAndModalityFallback()
+    {
+        string body = OpenRouterImageClient.BuildRequestJson("minimal sunset", "google/gemini-image", "16:9", imageOnlyModality: false);
+        using (var doc = JsonDocument.Parse(body))
+        {
+            Assert.That(doc.RootElement.GetProperty("model").GetString(), Is.EqualTo("google/gemini-image"));
+            Assert.That(doc.RootElement.GetProperty("modalities").EnumerateArray().Select(e => e.GetString()).ToArray(), Is.EqualTo(new[] { "image", "text" }));
+            Assert.That(doc.RootElement.GetProperty("image_config").GetProperty("aspect_ratio").GetString(), Is.EqualTo("16:9"));
+        }
+
+        string invalidBody = OpenRouterImageClient.BuildRequestJson("cat", "bfl/flux-pro", "99:1", imageOnlyModality: true);
+        using (var doc = JsonDocument.Parse(invalidBody))
+        {
+            Assert.That(doc.RootElement.GetProperty("modalities").EnumerateArray().Select(e => e.GetString()).ToArray(), Is.EqualTo(new[] { "image" }));
+            Assert.That(doc.RootElement.TryGetProperty("image_config", out _), Is.False);
+        }
+
+        using var req = OpenRouterImageClient.BuildHttpRequest(body, "sk-or-test");
+        Assert.That(req.RequestUri?.AbsoluteUri, Is.EqualTo("https://openrouter.ai/api/v1/chat/completions"));
+        Assert.That(req.Headers.GetValues("Authorization").Single(), Is.EqualTo("Bearer sk-or-test"));
+        Assert.That(req.Headers.GetValues("X-Title").Single(), Is.EqualTo("Benson"));
+        Assert.That(req.Headers.GetValues("HTTP-Referer").Single(), Is.EqualTo("https://github.com/kenveroworks/benson"));
+
+        Assert.That(OpenRouterImageClient.ShouldRetryWithAlternateModality(400, "Unsupported modalities: text"), Is.True);
+        Assert.That(OpenRouterImageClient.ShouldRetryWithAlternateModality(401, "Invalid key"), Is.False);
+
+        byte[] fakePng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        string pngB64 = Convert.ToBase64String(fakePng);
+        string respJson = $$"""
+        {
+          "choices": [{
+            "message": {
+              "role": "assistant",
+              "content": "Here is your sunset.",
+              "images": [{
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,{{pngB64}}"}
+              }]
+            }
+          }],
+          "usage": {"cost": 0.039}
+        }
+        """;
+
+        var parsed = OpenRouterImageClient.ParseImageSource(respJson);
+        Assert.That(parsed.Caption, Is.EqualTo("Here is your sunset."));
+        Assert.That(parsed.CostUsd, Is.EqualTo(0.039).Within(0.0001));
+        var (bytes, mime) = OpenRouterImageClient.DecodeDataUrl(parsed.DataUrl!);
+        Assert.That(mime, Is.EqualTo("image/png"));
+        Assert.That(bytes, Is.EqualTo(fakePng));
+
+        string fakeTextB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("not an image payload"));
+        Assert.Throws<InvalidOperationException>(() => OpenRouterImageClient.DecodeDataUrl($"data:image/png;base64,{fakeTextB64}"));
+    }
 }

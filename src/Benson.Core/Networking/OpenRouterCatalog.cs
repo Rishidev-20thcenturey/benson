@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -5,12 +6,13 @@ using System.Text.Json;
 namespace Benson.Core.Networking;
 
 /// <summary>
-/// OpenRouter model catalog metadata, filtering, and discovery client.
+/// OpenRouter model catalog metadata, pricing, image-model filtering, and discovery client.
 /// </summary>
 public static class OpenRouterCatalog
 {
     public const string BaseUrl = "https://openrouter.ai/api/v1";
     public const string DefaultModel = "anthropic/claude-haiku-5.5";
+    public const string DefaultDeepAnthropicModel = "anthropic/claude-sonnet-5.5";
     public const string AppTitle = "Benson";
     public const string AppReferer = "https://github.com/kenveroworks/benson";
 
@@ -28,8 +30,122 @@ public static class OpenRouterCatalog
         return modelId.Trim().ToLowerInvariant().StartsWith("anthropic/", StringComparison.Ordinal);
     }
 
-    public sealed record Model(string Id, string Name)
+    /// <summary>
+    /// Resolves the deep-escalation target for an OpenRouter model (escalates Haiku 5.5 to Sonnet 5.5 when opted in).
+    /// </summary>
+    public static string ResolveDeepModelId(string? modelId, bool useDeepEscalation)
     {
+        string trimmed = (modelId ?? string.Empty).Trim();
+        if (!useDeepEscalation)
+            return trimmed;
+        return string.Equals(trimmed, DefaultModel, StringComparison.OrdinalIgnoreCase)
+            ? DefaultDeepAnthropicModel
+            : trimmed;
+    }
+
+    public sealed record Pricing(
+        double? PromptPerToken = null,
+        double? CompletionPerToken = null,
+        double? ImagePrice = null,
+        double? RequestPrice = null)
+    {
+        /// <summary>
+        /// Compact chat price tag (e.g. "$0.10/$0.50 /M" or "Free"). Null when dynamic (-1) or unavailable.
+        /// </summary>
+        public string? ChatPriceLabel
+        {
+            get
+            {
+                if (PromptPerToken is not { } p || CompletionPerToken is not { } c || p < 0 || c < 0)
+                    return null;
+                if (p == 0 && c == 0)
+                    return "Free";
+                return $"{FormatUsd(p * 1_000_000.0)}/{FormatUsd(c * 1_000_000.0)} /M";
+            }
+        }
+
+        /// <summary>
+        /// Compact image generation price tag (e.g. "$0.04/img", "$30/M out", or "Free").
+        /// </summary>
+        public string? ImagePriceLabel
+        {
+            get
+            {
+                if (ImagePrice is { } img && img > 0)
+                    return $"{FormatUsd(img)}/img";
+                if (RequestPrice is { } req && req > 0)
+                    return $"{FormatUsd(req)}/img";
+                if (CompletionPerToken is { } comp && comp > 0)
+                    return $"{FormatUsd(comp * 1_000_000.0)}/M out";
+
+                bool pZero = (PromptPerToken ?? 0) == 0;
+                bool cZero = (CompletionPerToken ?? 0) == 0;
+                bool imgZero = (ImagePrice ?? 0) == 0;
+                bool reqZero = (RequestPrice ?? 0) == 0;
+                bool hasAnyZero = PromptPerToken == 0 || CompletionPerToken == 0 || ImagePrice == 0 || RequestPrice == 0;
+                if (hasAnyZero && pZero && cZero && imgZero && reqZero)
+                    return "Free";
+                return null;
+            }
+        }
+
+        public string? ChatPriceDetail
+        {
+            get
+            {
+                if (PromptPerToken is not { } p || CompletionPerToken is not { } c || p < 0 || c < 0)
+                    return null;
+                if (p == 0 && c == 0)
+                    return "Free";
+                return $"{FormatUsd(p * 1_000_000.0)} input / {FormatUsd(c * 1_000_000.0)} output per 1M tokens";
+            }
+        }
+
+        public string? ImagePriceDetail
+        {
+            get
+            {
+                if (ImagePrice is { } img && img > 0)
+                    return $"{FormatUsd(img)} per generated image";
+                if (RequestPrice is { } req && req > 0)
+                    return $"{FormatUsd(req)} per image request";
+                if (CompletionPerToken is { } comp && comp > 0)
+                    return $"{FormatUsd(comp * 1_000_000.0)} per 1M output tokens (token-priced image model)";
+                return ImagePriceLabel == "Free" ? "Free" : null;
+            }
+        }
+
+        public static string FormatUsd(double value)
+        {
+            if (!double.IsFinite(value) || value <= 0)
+                return "$0";
+            if (value < 0.001)
+                return string.Create(CultureInfo.InvariantCulture, $"${value:F4}");
+            if (value < 0.01)
+                return string.Create(CultureInfo.InvariantCulture, $"${value:F3}");
+            if (value < 10.0)
+            {
+                double rounded = Math.Round(value, 2, MidpointRounding.AwayFromZero);
+                return Math.Abs(rounded - Math.Round(rounded)) < 0.0001
+                    ? string.Create(CultureInfo.InvariantCulture, $"${rounded:F0}")
+                    : string.Create(CultureInfo.InvariantCulture, $"${rounded:F2}");
+            }
+            double roundedLarge = Math.Round(value, 1, MidpointRounding.AwayFromZero);
+            return Math.Abs(roundedLarge - Math.Round(roundedLarge)) < 0.0001
+                ? string.Create(CultureInfo.InvariantCulture, $"${roundedLarge:F0}")
+                : string.Create(CultureInfo.InvariantCulture, $"${roundedLarge:F1}");
+        }
+    }
+
+    public sealed record Model(
+        string Id,
+        string Name,
+        Pricing? Pricing = null,
+        bool SupportsTextOutput = true)
+    {
+        public string? ChatPriceLabel => Pricing?.ChatPriceLabel;
+        public string? ImagePriceLabel => Pricing?.ImagePriceLabel;
+
         public bool Matches(string? query)
         {
             if (string.IsNullOrEmpty(query))
@@ -39,11 +155,15 @@ public static class OpenRouterCatalog
         }
     }
 
+    public sealed record Catalog(
+        IReadOnlyList<Model> ChatModels,
+        IReadOnlyList<Model> ImageModels);
+
     /// <summary>
-    /// Parses an OpenRouter <c>/api/v1/models</c> JSON response, keeping only interactive vision + text + tool-calling
-    /// models (excluding <c>:batch</c> entries), deduplicated by ID and sorted by display name.
+    /// Parses an OpenRouter <c>/api/v1/models</c> JSON response into both chat/vision tool-calling models
+    /// and image-generation models from a single pass.
     /// </summary>
-    public static IReadOnlyList<Model> ParseModels(ReadOnlyMemory<byte> data)
+    public static Catalog ParseCatalog(ReadOnlyMemory<byte> data)
     {
         using var doc = JsonDocument.Parse(data);
         var root = doc.RootElement;
@@ -54,8 +174,10 @@ public static class OpenRouterCatalog
             throw new JsonException("OpenRouter catalog response is missing a 'data' array.");
         }
 
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var models = new List<Model>();
+        var seenChat = new HashSet<string>(StringComparer.Ordinal);
+        var seenImage = new HashSet<string>(StringComparer.Ordinal);
+        var chatModels = new List<Model>();
+        var imageModels = new List<Model>();
 
         foreach (var entry in dataEl.EnumerateArray())
         {
@@ -69,30 +191,51 @@ public static class OpenRouterCatalog
             if (!entry.TryGetProperty("architecture", out var arch) || arch.ValueKind != JsonValueKind.Object)
                 continue;
 
-            if (!JsonArrayContainsString(arch, "input_modalities", "image"))
-                continue;
-            if (!JsonArrayContainsString(arch, "output_modalities", "text"))
-                continue;
-            if (!JsonArrayContainsString(entry, "supported_parameters", "tools"))
-                continue;
-
-            if (!seen.Add(id))
-                continue;
+            bool hasImageIn = JsonArrayContainsString(arch, "input_modalities", "image");
+            bool hasTextOut = JsonArrayContainsString(arch, "output_modalities", "text");
+            bool hasImageOut = JsonArrayContainsString(arch, "output_modalities", "image");
+            bool hasTools = JsonArrayContainsString(entry, "supported_parameters", "tools");
 
             string? rawName = TryGetString(entry, "name");
             string name = string.IsNullOrEmpty(rawName) ? id : rawName;
-            models.Add(new Model(id, name));
+            Pricing? pricing = TryParsePricing(entry);
+
+            if (hasImageIn && hasTextOut && hasTools && seenChat.Add(id))
+            {
+                chatModels.Add(new Model(id, name, pricing, SupportsTextOutput: true));
+            }
+
+            if (hasImageOut && seenImage.Add(id))
+            {
+                imageModels.Add(new Model(id, name, pricing, SupportsTextOutput: hasTextOut));
+            }
         }
 
-        models.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-        return models;
+        chatModels.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        imageModels.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        return new Catalog(chatModels, imageModels);
     }
 
+    public static Catalog ParseCatalog(string json) =>
+        ParseCatalog(Encoding.UTF8.GetBytes(json ?? string.Empty));
+
     /// <summary>
-    /// Parses an OpenRouter <c>/api/v1/models</c> UTF-8 JSON string.
+    /// Parses interactive vision + text + tool-calling models (excluding <c>:batch</c>).
     /// </summary>
+    public static IReadOnlyList<Model> ParseModels(ReadOnlyMemory<byte> data) =>
+        ParseCatalog(data).ChatModels;
+
     public static IReadOnlyList<Model> ParseModels(string json) =>
-        ParseModels(Encoding.UTF8.GetBytes(json ?? string.Empty));
+        ParseCatalog(json).ChatModels;
+
+    /// <summary>
+    /// Parses image-generating models (<c>output_modalities</c> containing <c>"image"</c>).
+    /// </summary>
+    public static IReadOnlyList<Model> ParseImageModels(ReadOnlyMemory<byte> data) =>
+        ParseCatalog(data).ImageModels;
+
+    public static IReadOnlyList<Model> ParseImageModels(string json) =>
+        ParseCatalog(json).ImageModels;
 
     /// <summary>
     /// Builds the read-only catalog discovery GET request (sends ranking headers, never sends an API key).
@@ -109,19 +252,13 @@ public static class OpenRouterCatalog
         return req;
     }
 
-    /// <summary>
-    /// Fetches and filters the live OpenRouter model catalog without sending any API key.
-    /// </summary>
-    public static async Task<IReadOnlyList<Model>> FetchAsync(CancellationToken ct = default)
+    public static async Task<Catalog> FetchCatalogAsync(CancellationToken ct = default)
     {
         using var client = LlmNetworking.CreateHardenedClient(TimeSpan.FromSeconds(20));
-        return await FetchAsync(client, ct).ConfigureAwait(false);
+        return await FetchCatalogAsync(client, ct).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Fetches and filters the OpenRouter model catalog using the provided <see cref="HttpClient"/>.
-    /// </summary>
-    public static async Task<IReadOnlyList<Model>> FetchAsync(HttpClient httpClient, CancellationToken ct = default)
+    public static async Task<Catalog> FetchCatalogAsync(HttpClient httpClient, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         using var req = BuildFetchRequest();
@@ -145,11 +282,49 @@ public static class OpenRouterCatalog
             ms.Write(buffer, 0, read);
         }
 
-        var catalog = ParseModels(ms.GetBuffer().AsMemory(0, (int)ms.Length));
-        if (catalog.Count == 0)
+        var catalog = ParseCatalog(ms.GetBuffer().AsMemory(0, (int)ms.Length));
+        if (catalog.ChatModels.Count == 0)
             throw new InvalidOperationException("OpenRouter catalog returned no compatible vision tool-calling models.");
 
         return catalog;
+    }
+
+    public static async Task<IReadOnlyList<Model>> FetchAsync(CancellationToken ct = default) =>
+        (await FetchCatalogAsync(ct).ConfigureAwait(false)).ChatModels;
+
+    public static async Task<IReadOnlyList<Model>> FetchAsync(HttpClient httpClient, CancellationToken ct = default) =>
+        (await FetchCatalogAsync(httpClient, ct).ConfigureAwait(false)).ChatModels;
+
+    private static Pricing? TryParsePricing(JsonElement entry)
+    {
+        if (!entry.TryGetProperty("pricing", out var pr) || pr.ValueKind != JsonValueKind.Object)
+            return null;
+        double? prompt = TryParseDouble(pr, "prompt");
+        double? completion = TryParseDouble(pr, "completion");
+        double? image = TryParseDouble(pr, "image");
+        double? request = TryParseDouble(pr, "request");
+        if (prompt is null && completion is null && image is null && request is null)
+            return null;
+        return new Pricing(prompt, completion, image, request);
+    }
+
+    private static double? TryParseDouble(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var prop))
+            return null;
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var num) && double.IsFinite(num))
+            return num;
+        if (prop.ValueKind == JsonValueKind.String)
+        {
+            var s = prop.GetString()?.Trim();
+            if (!string.IsNullOrEmpty(s) &&
+                double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) &&
+                double.IsFinite(parsed))
+            {
+                return parsed;
+            }
+        }
+        return null;
     }
 
     private static string? TryGetString(JsonElement obj, string name) =>

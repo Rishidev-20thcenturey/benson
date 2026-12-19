@@ -126,7 +126,7 @@ public static class JarvisPrompts
                       "type_text", "replace_selection", "hotkey", "key",
                       "open_app", "open_url", "cdp_eval", "applescript", "shell",
                       "clipboard_set", "wait_ms", "wait_for",
-                      "read_text", "find_files", "read_file", "screen_history",
+                      "read_text", "find_files", "read_file", "screen_history", "generate_image",
                       "schedule", "cancel_scheduled",
                       "clear_drawings", "guide_steps", "watch_screen"
                     ]
@@ -153,6 +153,7 @@ public static class JarvisPrompts
                   "delay_s": { "type": "integer", "description": "Relative delay in seconds (5-86400) for `schedule`." },
                   "at": { "type": "string", "description": "Local clock time (e.g. `17:30`, `5:30pm`) for `schedule`." },
                   "seconds": { "type": "integer", "description": "Rolling lookback window in seconds (2-10, default 10) for `screen_history`." },
+                  "aspect_ratio": { "type": "string", "description": "Optional aspect ratio (1:1, 16:9, 9:16, 4:3, 3:2) for `generate_image` when IMAGE GENERATION is ON." },
                   "url": { "type": "string" },
                   "query": { "type": "string" },
                   "script": { "type": "string" },

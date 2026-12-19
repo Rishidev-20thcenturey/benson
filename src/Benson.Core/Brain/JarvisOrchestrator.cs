@@ -550,11 +550,15 @@ public sealed class JarvisOrchestrator : IDisposable
                     ReleasePendingDraft(cts, bridge);
                     return;
                 }
+                string? draftImgModel = route.Choice == LLMProviderChoice.OpenRouter && !string.IsNullOrWhiteSpace(_state.OpenRouterImageModelId)
+                    ? _state.OpenRouterImageModelId
+                    : null;
                 var turnText = OrchestratorHelpers.ComposeTurnText(
                     trimmed, null, 1, _tools.DefaultBrowserName(), desktop, new SizeD(1920, 1080),
                     null, frame, cursor, [], [], 0, null, _state.EnableShellAndScripts,
                     _state.BackgroundModeEnabled, _state.EnablePrivacyShield, null, _memory.LoadPromptSnippet(),
-                    coordinateSpace: route.CoordSpace);
+                    coordinateSpace: route.CoordSpace,
+                    imageGenerationModel: draftImgModel);
                 List<ConversationMessage> msgs;
                 lock (_lock) msgs = [.. _sessionMessages.Select(m => m.Clone()), new ConversationMessage(ConversationRole.User, turnText, imageBase64: b64, imageWidth: (int?)frame?.EncodedSize.Width, imageHeight: (int?)frame?.EncodedSize.Height)];
                 var draftTier = frame is not null ? ModelTier.Vision : ModelTier.Fast;
@@ -1661,6 +1665,9 @@ public sealed class JarvisOrchestrator : IDisposable
                     ? new SizeD(activeFrame.LogicalBounds.Width, activeFrame.LogicalBounds.Height)
                     : new SizeD(1920, 1080);
 
+                string? turnImgModel = route.Choice == LLMProviderChoice.OpenRouter && !string.IsNullOrWhiteSpace(_state.OpenRouterImageModelId)
+                    ? _state.OpenRouterImageModelId
+                    : null;
                 var turnText = OrchestratorHelpers.ComposeTurnText(
                     turn == 1 ? command : null,
                     turn == 1 ? preOpenedNote : null,
@@ -1684,7 +1691,8 @@ public sealed class JarvisOrchestrator : IDisposable
                     pinnedGoal: turn >= 2 ? activeUserCommand : null,
                     extraTrustedNote: extraTrustedNoteForTurn,
                     ocrTargetsBlock: ocrTargetsBlock,
-                    filmstrip: activeFilmstrip);
+                    filmstrip: activeFilmstrip,
+                    imageGenerationModel: turnImgModel);
 
                 turnTier = (escalateDeep && _state.UseDeepEscalation)
                     ? ModelTier.Deep
@@ -3268,6 +3276,46 @@ public sealed class JarvisOrchestrator : IDisposable
                 int secs = (int)ScreenHistoryPolicy.ClampedWindowSeconds(step.Seconds);
                 return new(true, $"Attaching recent {secs}s screen filmstrip", ScreenHistorySeconds: secs);
             }
+            case "generate_image":
+            {
+                if (_state.ProviderChoice != LLMProviderChoice.OpenRouter)
+                    return new(false, "Image generation requires OpenRouter with a saved API key.");
+                var orKey = _secrets.Load(SecretAccount.OpenRouter)?.Trim();
+                if (string.IsNullOrEmpty(orKey))
+                    return new(false, "Image generation requires OpenRouter with a saved API key.");
+                var imgModel = _state.OpenRouterImageModelId;
+                if (string.IsNullOrWhiteSpace(imgModel))
+                    return new(false, "No OpenRouter image model selected. Choose one in Settings under OpenRouter > Image model.");
+                var prompt = (step.Text ?? step.Query ?? step.Target ?? step.Label ?? string.Empty).Trim();
+                if (prompt.Length == 0)
+                    return new(false, "Missing image prompt for generate_image.");
+                try
+                {
+                    var artifact = await OpenRouterImageClient.Shared.GenerateAsync(
+                        prompt,
+                        imgModel,
+                        orKey,
+                        aspectRatio: step.AspectRatio,
+                        ct: ct).ConfigureAwait(false);
+                    if (ct.IsCancellationRequested)
+                        return new(false, "Canceled.");
+                    if (artifact.EstimatedCostUsd is { } cost && cost > 0)
+                        _state.RecordUsage(0, 0, 0, cost);
+                    _state.ShowGeneratedImage(artifact);
+                    _state.AppendLog($"Generated image via {artifact.ModelId} in {artifact.LatencyMs}ms");
+                    return new(true, $"Generated and displayed image on screen ({artifact.ModelId}). The user can copy or save it from the preview card.");
+                }
+                catch (OperationCanceledException)
+                {
+                    return new(false, "Canceled.");
+                }
+                catch (Exception ex)
+                {
+                    var scrubbed = ScrubExceptionMessage(ex.Message);
+                    _state.AppendLog($"Image generation failed ({imgModel}): {scrubbed}");
+                    return new(false, $"Image generation failed: {scrubbed}");
+                }
+            }
             case "type_text":
             {
                 var txt = step.Text ?? string.Empty;
@@ -3749,6 +3797,7 @@ public sealed class JarvisOrchestrator : IDisposable
         if (low is "voice clear") { _state.VoiceReplyChoice = DarianVoiceChoice.Clear; _state.ShowReply("Voice: Clear.", 2.0); return true; }
         if (low is "new session" or "fresh start" or "reset session" or "clear session" or "forget everything" or "clear memory") { ClearSession(); _state.ShowReply("Started a new session.", 2.0); return true; }
         if (low is "clear screen" or "clear drawings" or "erase drawings" or "hide drawings" or "clear annotations") { _state.ClearDrawings(); return true; }
+        if (low is "close image" or "hide image" or "dismiss image" or "close the image" or "hide the image" && _state.GeneratedImage is not null) { _state.DismissGeneratedImage(); return true; }
 
         var excluded = _state.ExcludedAppNameSet();
         bool InjectBlocked() => IsFrontmostProtectedOrPrivacyBlocked(out _, excluded);
@@ -4688,7 +4737,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 ApiKey: orKey,
                 ModelId: model,
                 VisionModelId: model,
-                DeepModelId: model,
+                DeepModelId: OpenRouterCatalog.ResolveDeepModelId(model, _state.UseDeepEscalation),
                 Label: "OpenRouter",
                 CustomBaseUrl: OpenRouterCatalog.BaseUrl,
                 IsLocal: false,
