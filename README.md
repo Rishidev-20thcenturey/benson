@@ -5,8 +5,9 @@
 <h1 align="center">Benson</h1>
 
 <p align="center">
-  Talk to your Mac and it does the task: opens apps, clicks, types, reads the screen and answers.<br/>
-  Listening happens on your Mac, you bring your own API key, and there is no subscription.
+  <strong>The fastest open-source Skydive alternative for macOS.</strong><br/>
+  Built to feel instant: 100% local voice, speculative early start, and streaming execution that often starts acting before you finish speaking.<br/>
+  Bring your own API key, zero subscription.
 </p>
 
 <p align="center">
@@ -65,6 +66,7 @@ After each command Benson keeps listening for follow-ups for about a minute, so 
 | Pause and take over yourself | Move your mouse (pauses Benson with a Resume button; click Resume or say "continue" to carry on) |
 | Approve or refuse a risky action | Click the card, say "confirm" or "cancel", or press **Control + Option + Return** / **Control + Option + Esc** |
 | Undo what it just did | Say **"undo that"** or click the Undo chip |
+| End open mic early | Say **"sleep"** (or click the small microphone indicator at the top of the screen) |
 | Stop listening | Turn off **Listening** in the Benson menu |
 
 Benson asks before destructive actions such as deleting files, and it refuses to tamper with credentials and system security settings.
@@ -83,7 +85,7 @@ Skydive is the closest product, so here is an honest comparison as of this writi
 - **Works wherever your API key works**, including the EU, the UK and Switzerland, where Skydive is not offered.
 - **Speech stays on your Mac.** Skydive processes a live video stream of your desktop and your microphone audio in the cloud. Benson recognizes speech locally and sends still screenshots only when needed.
 - **Runs on macOS 14 and later.** Skydive needs macOS 26.
-- **Where Skydive is better:** its live video loop handles fast-moving, highly visual work such as games and 3D tools far better. Benson looks at the screen one step at a time, which suits everyday tasks: browsing, email, documents, settings.
+- **Where Skydive is better:** its live video loop handles fast-moving, highly visual work such as games and 3D tools far better. Benson looks at the screen one step at a time, which suits everyday tasks: browsing, email, documents, settings. Dedicated local GUI models and real-time modes are on the roadmap.
 
 ## Updates
 
