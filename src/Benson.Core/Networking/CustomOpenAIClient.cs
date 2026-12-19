@@ -11,7 +11,7 @@ namespace Benson.Core.Networking;
 
 /// <summary>
 /// Universal OpenAI-compatible Chat Completions client (<c>/chat/completions</c>) with cached per-(host, model)
-/// capability negotiation, strict HTTPS-only bearer token transport, OpenRouter ranking headers
+/// capability negotiation, bearer token transport over HTTPS or loopback only, OpenRouter ranking headers
 /// (<c>X-Title: Benson</c>, <c>HTTP-Referer</c>), <see cref="LlmRetryContext"/> header recording,
 /// <see cref="LLMClientErrorKind.ServerStreamError"/> mapping, and SSE streaming with early <c>onIgnoreKnown</c> detection.
 /// </summary>
@@ -89,6 +89,23 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
     {
         string host = uri.Host.Trim('[', ']').ToLowerInvariant();
         return host is "localhost" or "127.0.0.1" or "::1";
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when the saved API key should be sent as a <c>Bearer</c> header to
+    /// <paramref name="endpointUri"/>: always over HTTPS, and over plain HTTP only to loopback hosts, where
+    /// traffic never leaves the machine. That lets keyed local servers (LM Studio, llama.cpp or vLLM started
+    /// with an API key) authenticate. Non-local HTTP endpoints are rejected by
+    /// <see cref="ValidateEndpointSecurity"/>, so a key never crosses a network in plaintext. The key check
+    /// in Settings (<see cref="ApiKeyValidator.BuildRequest"/>) follows the same rule.
+    /// </summary>
+    public static bool ShouldAttachBearerKey(string? apiKey, Uri? endpointUri)
+    {
+        if (string.IsNullOrEmpty(apiKey) || endpointUri is null || !endpointUri.IsAbsoluteUri)
+            return false;
+        if (endpointUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return endpointUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) && IsLocalEndpoint(endpointUri);
     }
 
     /// <summary>
@@ -422,7 +439,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
 
     /// <summary>
     /// Builds the full <see cref="HttpRequestMessage"/> including OpenRouter ranking headers
-    /// (<c>X-Title: Benson</c> and <c>HTTP-Referer</c>) and HTTPS-only bearer auth.
+    /// (<c>X-Title: Benson</c> and <c>HTTP-Referer</c>) and bearer auth per <see cref="ShouldAttachBearerKey"/>.
     /// </summary>
     public static HttpRequestMessage BuildHttpRequest(
         LLMRequestPayload payload,
@@ -641,8 +658,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             Content = body
         };
-        // Never transmit Authorization headers over plaintext HTTP, even to localhost.
-        if (!string.IsNullOrEmpty(apiKey) && endpointUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+        if (ShouldAttachBearerKey(apiKey, endpointUri))
             req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {apiKey}");
         req.Headers.TryAddWithoutValidation("X-Title", OpenRouterCatalog.AppTitle);
         req.Headers.TryAddWithoutValidation("HTTP-Referer", OpenRouterCatalog.AppReferer);

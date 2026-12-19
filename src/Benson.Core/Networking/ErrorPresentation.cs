@@ -49,6 +49,13 @@ public sealed record FriendlyError(
 /// </summary>
 public static class ErrorPresenter
 {
+    /// <summary>
+    /// A 401 from a custom endpoint is as often a missing key (a local server started with one) as a wrong
+    /// key, so the message covers both.
+    /// </summary>
+    public const string CustomKeyRejectedMessage =
+        "Your custom endpoint rejected the request. If the server needs an API key, save the right one in Settings.";
+
     public static string ProviderName(LLMProviderChoice provider) => provider switch
     {
         LLMProviderChoice.Anthropic or LLMProviderChoice.Auto => "Anthropic",
@@ -142,7 +149,9 @@ public static class ErrorPresenter
         {
             return new FriendlyError(
                 FriendlyErrorKind.RejectedKey,
-                $"Your {name} API key was rejected. Check that the key is correct and still active.",
+                provider == LLMProviderChoice.Custom
+                    ? CustomKeyRejectedMessage
+                    : $"Your {name} API key was rejected. Check that the key is correct and still active.",
                 "Key rejected",
                 "Fix Key",
                 FriendlyErrorAction.OpenSettings());
@@ -269,7 +278,9 @@ public static class ErrorPresenter
             case LlmErrorKind.InvalidKey:
                 return new FriendlyError(
                     FriendlyErrorKind.RejectedKey,
-                    Message($"Your {name} API key was rejected. Check that the key is correct and still active."),
+                    provider == LLMProviderChoice.Custom
+                        ? CustomKeyRejectedMessage
+                        : Message($"Your {name} API key was rejected. Check that the key is correct and still active."),
                     "Key rejected",
                     "Fix Key",
                     FriendlyErrorAction.OpenSettings());
@@ -461,8 +472,10 @@ public static class ApiKeyValidator
                 if (scheme != "https" && !(scheme == "http" && isLocal))
                     return null;
 
+                // Same rule as the chat client, so a key that checks out here also reaches the server
+                // on a real request: HTTPS anywhere, plain HTTP only to this PC.
                 req = new HttpRequestMessage(HttpMethod.Get, uri);
-                if (scheme == "https")
+                if (CustomOpenAIClient.ShouldAttachBearerKey(trimmedKey, uri))
                     req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {trimmedKey}");
                 break;
             }
