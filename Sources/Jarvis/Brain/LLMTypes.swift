@@ -148,6 +148,7 @@ public enum ModelCoordinateSpace: String, CaseIterable, Identifiable, Codable, S
             || m.contains("holo1")
             || m.contains("holo2")
             || m.contains("holo3")
+            || m.contains("holo4")
             || m.contains("hcompany/holo")
             || m.contains("gui-owl")
             || m.contains("mai-ui")
@@ -159,7 +160,7 @@ public enum ModelCoordinateSpace: String, CaseIterable, Identifiable, Codable, S
     /// to skip long thinking traces on `.lowest` effort.
     public static func supportsThinkingToggle(modelID: String) -> Bool {
         let m = modelID.lowercased()
-        return m.contains("qwen3") || m.contains("qwen-3") || m.contains("holo3")
+        return m.contains("qwen3") || m.contains("qwen-3") || m.contains("holo3") || m.contains("holo4")
     }
 }
 

@@ -31,17 +31,81 @@ final class RestingTypeBarTests: XCTestCase {
 
     // MARK: Setting
 
-    func testSettingIsOffByDefaultAndStoredInUserDefaults() throws {
+    func testSettingIsOnByDefaultAndStoredInUserDefaults() throws {
         XCTAssertEqual(RestingTypeBarSettings.defaultsKey, "jarvis.alwaysShowTypeBar")
-        XCTAssertFalse(RestingTypeBarSettings.defaultValue)
+        XCTAssertTrue(RestingTypeBarSettings.defaultValue)
         let suite = "RestingTypeBarTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        XCTAssertFalse(RestingTypeBarSettings.isEnabled(in: defaults))
-        defaults.set(true, forKey: RestingTypeBarSettings.defaultsKey)
         XCTAssertTrue(RestingTypeBarSettings.isEnabled(in: defaults))
         defaults.set(false, forKey: RestingTypeBarSettings.defaultsKey)
         XCTAssertFalse(RestingTypeBarSettings.isEnabled(in: defaults))
+        defaults.set(true, forKey: RestingTypeBarSettings.defaultsKey)
+        XCTAssertTrue(RestingTypeBarSettings.isEnabled(in: defaults))
+    }
+
+    func testUnifiedBarDisplayModePriorityAndPersistence() {
+        // Dormant follows alwaysShowCommandBar.
+        XCTAssertEqual(
+            StatusPillController.resolvedUnifiedBarMode(
+                isTyping: false, isSteeringTyping: false, alwaysShowCommandBar: true,
+                phase: .sleeping, isSessionAwake: false, isListeningEnabled: true, isPausedForLock: false,
+                hasPendingConfirmation: false, isScreenRecording: false, recordingCountdown: nil,
+                canUndoLastTask: false, errorPillLabel: nil, pausedByUserTakeover: false, isGuideActive: false
+            ),
+            .ready(isOpenMic: false)
+        )
+        XCTAssertEqual(
+            StatusPillController.resolvedUnifiedBarMode(
+                isTyping: false, isSteeringTyping: false, alwaysShowCommandBar: false,
+                phase: .sleeping, isSessionAwake: false, isListeningEnabled: true, isPausedForLock: false,
+                hasPendingConfirmation: false, isScreenRecording: false, recordingCountdown: nil,
+                canUndoLastTask: false, errorPillLabel: nil, pausedByUserTakeover: false, isGuideActive: false
+            ),
+            .hidden
+        )
+
+        // Open-mic shows ready(isOpenMic: true) even when alwaysShowCommandBar is off.
+        XCTAssertEqual(
+            StatusPillController.resolvedUnifiedBarMode(
+                isTyping: false, isSteeringTyping: false, alwaysShowCommandBar: false,
+                phase: .sleeping, isSessionAwake: true, isListeningEnabled: true, isPausedForLock: false,
+                hasPendingConfirmation: false, isScreenRecording: false, recordingCountdown: nil,
+                canUndoLastTask: false, errorPillLabel: nil, pausedByUserTakeover: false, isGuideActive: false
+            ),
+            .ready(isOpenMic: true)
+        )
+
+        // Active working phase, error, pause, confirmation, and guide take priority over ready/open-mic.
+        XCTAssertEqual(
+            StatusPillController.resolvedUnifiedBarMode(
+                isTyping: false, isSteeringTyping: false, alwaysShowCommandBar: true,
+                phase: .thinking, isSessionAwake: true, isListeningEnabled: true, isPausedForLock: false,
+                hasPendingConfirmation: false, isScreenRecording: false, recordingCountdown: nil,
+                canUndoLastTask: false, errorPillLabel: nil, pausedByUserTakeover: false, isGuideActive: false
+            ),
+            .working
+        )
+        XCTAssertEqual(
+            StatusPillController.resolvedUnifiedBarMode(
+                isTyping: false, isSteeringTyping: false, alwaysShowCommandBar: true,
+                phase: .sleeping, isSessionAwake: true, isListeningEnabled: true, isPausedForLock: false,
+                hasPendingConfirmation: false, isScreenRecording: false, recordingCountdown: nil,
+                canUndoLastTask: true, errorPillLabel: nil, pausedByUserTakeover: false, isGuideActive: false
+            ),
+            .undoChip
+        )
+
+        // Inline typing & steering always win while open.
+        XCTAssertEqual(
+            StatusPillController.resolvedUnifiedBarMode(
+                isTyping: true, isSteeringTyping: true, alwaysShowCommandBar: false,
+                phase: .acting, isSessionAwake: true, isListeningEnabled: true, isPausedForLock: false,
+                hasPendingConfirmation: false, isScreenRecording: false, recordingCountdown: nil,
+                canUndoLastTask: false, errorPillLabel: nil, pausedByUserTakeover: false, isGuideActive: false
+            ),
+            .typing(isSteering: true)
+        )
     }
 
     func testSettingOffKeepsTodaysBehaviour() {

@@ -53,7 +53,9 @@ public final class HUDOverlayController {
     private weak var boundAppState: AppState?
 
     private static let replyShadowPad: CGFloat = 36
-    private static let replyMaxCardWidth: CGFloat = 350
+    /// The reply card is always the top bar's width: it no longer hugs short replies or widens as text
+    /// streams in.
+    private static let replyMaxCardWidth: CGFloat = StatusPillController.compactBarWidth
     private static let replyMaxCardHeight: CGFloat = 360
 
     private init() {}
@@ -120,10 +122,10 @@ public final class HUDOverlayController {
 
         appState.$phase
             .combineLatest(appState.$isScreenRecording, appState.$screenRecordingCountdown, appState.$canUndoLastTask)
-            .combineLatest(appState.$backgroundPiPThumbnail)
+            .combineLatest(appState.$backgroundPiPThumbnail, appState.$isSessionAwake)
             .dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _ in
+            .sink { [weak self] _, _, _ in
                 guard let self, appState.replyText != nil else { return }
                 self.syncReplyPanelFromCurrentState(appState: appState)
             }
@@ -299,7 +301,7 @@ public final class HUDOverlayController {
     /// avoiding async `GeometryReader`/`PreferenceKey` loops that can lock short cards at the max height.
     public static func shouldScrollReplyBody(
         text: String,
-        maxCardWidth: CGFloat = 350,
+        maxCardWidth: CGFloat = StatusPillController.compactBarWidth,
         maxBodyHeight: CGFloat = 280
     ) -> Bool {
         shouldScrollReplyBody(
@@ -335,7 +337,7 @@ public final class HUDOverlayController {
     /// the floating panel opens at its final height and samples surface contrast behind the exact card rect.
     internal static func estimatedReplyCardSize(
         for text: String,
-        maxCardWidth: CGFloat = 350,
+        maxCardWidth: CGFloat = StatusPillController.compactBarWidth,
         maxBodyHeight: CGFloat = 280,
         hasAction: Bool = false
     ) -> CGSize {
@@ -357,7 +359,7 @@ public final class HUDOverlayController {
         )
         let bodyH = min(maxBodyHeight, ceil(rect.height))
         let extraActionH: CGFloat = hasAction ? 28 : 0
-        let w = min(maxCardWidth, max(72, ceil(rect.width) + hPad + 8))
+        let w = maxCardWidth
         let h = min(replyMaxCardHeight, max(34, bodyH + vPad + extraActionH))
         return CGSize(width: w, height: h)
     }
@@ -672,7 +674,8 @@ public final class HUDOverlayController {
                 statusWidgetActive: statusActive,
                 hasBackgroundPiP: appState.backgroundPiPThumbnail != nil,
                 openMicIndicatorActive: openMicActive,
-                undoChipOnly: undoOnly
+                undoChipOnly: undoOnly,
+                persistentBarVisible: RestingTypeBarSettings.isEnabled()
             )
             let avoidLocal: CGRect? = replyAvoidRect.flatMap { rect in
                 let local = CGRect(
@@ -973,17 +976,19 @@ public struct HUDCanvasView: View {
         statusWidgetActive: Bool,
         hasBackgroundPiP: Bool,
         openMicIndicatorActive: Bool = false,
-        undoChipOnly: Bool = false
+        undoChipOnly: Bool = false,
+        persistentBarVisible: Bool = false
     ) -> CGFloat {
         let notch = max(notchHeight, 26)
+        // The floating bar ends 46 pt below the menu bar; leave a 10 pt gap under it.
         if statusWidgetActive {
-            if undoChipOnly {
-                return notch + 44
+            if hasBackgroundPiP && !undoChipOnly {
+                return notch + 190
             }
-            return notch + (hasBackgroundPiP ? 236 : 86)
+            return notch + 56
         }
-        if openMicIndicatorActive {
-            return notch + 38
+        if openMicIndicatorActive || persistentBarVisible {
+            return notch + 56
         }
         return notch + 16
     }
@@ -1657,7 +1662,7 @@ private struct TypewriterReplyCardView: View {
         let cornerRadius: CGFloat = (isCompactSingleLine && !hasAction) ? 20 : 18
         let needsScroll = renderCache.needsScroll(
             fullText,
-            maxCardWidth: 350,
+            maxCardWidth: StatusPillController.compactBarWidth,
             maxBodyHeight: Self.maxBodyHeight
         )
 
@@ -1727,6 +1732,7 @@ private struct TypewriterReplyCardView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, (isCompactSingleLine && !hasAction) ? 14 : 16)
         .padding(.vertical, (isCompactSingleLine && !hasAction) ? 8.5 : 12)
         .background(
@@ -1794,7 +1800,7 @@ private struct TypewriterReplyCardView: View {
         }
         .shadow(color: Color.black.opacity(useLightSurface ? 0.42 : 0.32), radius: 14, y: 6)
         .animation(.easeInOut(duration: 0.2), value: useLightSurface)
-        .frame(maxWidth: 350)
+        .frame(width: StatusPillController.compactBarWidth)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
                 isHovered = hovering

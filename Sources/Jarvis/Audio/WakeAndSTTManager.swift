@@ -120,6 +120,7 @@ private final class AudioRequestBox: @unchecked Sendable {
     private var isMutedForTTS: Bool = false
     private var isCommandActiveGate: Bool = false
     private var lastMeterUpdate: CFAbsoluteTime = 0
+    private var lastEmittedMeterLevel: Float = 0
     private var ambientFloorRMS: Float = 0.0012
     private var hpPrevIn: Float = 0
     private var hpPrevOut: Float = 0
@@ -155,6 +156,7 @@ private final class AudioRequestBox: @unchecked Sendable {
             pcm16Scratch = scratch
             hpPrevIn = 0
             hpPrevOut = 0
+            lastEmittedMeterLevel = 0
             ambientFloorRMS = 0.0012
             speechActive = false
             lastSpeechAt = 0
@@ -225,6 +227,7 @@ private final class AudioRequestBox: @unchecked Sendable {
     func setMuted(_ muted: Bool) {
         lock.withLock {
             isMutedForTTS = muted
+            lastEmittedMeterLevel = 0
             enhancerGeneration &+= 1
             speechActive = false
             lastSpeechAt = 0
@@ -599,10 +602,16 @@ private final class AudioRequestBox: @unchecked Sendable {
         let totalWritten = pcmRing.totalWritten
         let rms = sqrt(sumSq / Float(convertedCount))
         // B3: Skip spawning MainActor level-meter tasks completely while popover AND listening meter are inactive!
-        let meterActive = PopoverMetricsState.isVisibleForAudioTap || WakeAndSTTManager.isListeningMeterActiveForAudioTap
+        let popoverVisible = PopoverMetricsState.isVisibleForAudioTap
+        let meterActive = popoverVisible || WakeAndSTTManager.isListeningMeterActiveForAudioTap
         if meterActive && (now - lastMeterUpdate) >= 0.05 {
             lastMeterUpdate = now
-            outputs.emitLevel = min(1.0, rms * 10.0)
+            let rawLevel = min(1.0, rms * 10.0)
+            let cleanLevel: Float = (!popoverVisible && rawLevel < 0.025) ? 0 : rawLevel
+            if popoverVisible || cleanLevel > 0 || lastEmittedMeterLevel > 0 {
+                lastEmittedMeterLevel = cleanLevel
+                outputs.emitLevel = cleanLevel
+            }
         }
 
         // C1: CoreML Silero neural VAD when loaded & fresh, with graceful automatic fallback
