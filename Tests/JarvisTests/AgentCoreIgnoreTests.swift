@@ -125,6 +125,23 @@ final class AgentCoreIgnoreTests: XCTestCase {
         XCTAssertFalse(IdleTurnPolicy.isIdlePlan(ModelPlanResponse(actions: [ActionStep(op: "key", key: "return")], done: false, ignore: true)))
     }
 
+    func testAnIdlePlanEndsTheTaskOnlyWhenNothingIsInFlight() {
+        let silent = ModelPlanResponse(actions: [], done: false)
+        // "Don't do anything yet": nothing has run and the model proposes nothing. Done.
+        XCTAssertTrue(IdleTurnPolicy.idlePlanEndsTaskNow(silent, taskHasActed: false))
+        // After the task acted, an empty silent plan usually means the page is still loading: look again
+        // (the re-look limit ends it if it keeps happening).
+        XCTAssertFalse(IdleTurnPolicy.idlePlanEndsTaskNow(silent, taskHasActed: true))
+        // The model is talking to the user: show it and stop.
+        XCTAssertTrue(IdleTurnPolicy.idlePlanEndsTaskNow(ModelPlanResponse(say: "Which file do you mean?", actions: [], done: false), taskHasActed: true))
+        // A kept "ignore" always ends at once.
+        XCTAssertTrue(IdleTurnPolicy.idlePlanEndsTaskNow(ModelPlanResponse(actions: [], done: false, need_screenshot: true, ignore: true), taskHasActed: true))
+        // Plans that act, finish, or ask for a look are not idle.
+        XCTAssertFalse(IdleTurnPolicy.idlePlanEndsTaskNow(ModelPlanResponse(actions: [], done: true), taskHasActed: false))
+        XCTAssertFalse(IdleTurnPolicy.idlePlanEndsTaskNow(ModelPlanResponse(actions: [], done: false, need_screenshot: true), taskHasActed: false))
+        XCTAssertFalse(IdleTurnPolicy.idlePlanEndsTaskNow(ModelPlanResponse(actions: [ActionStep(op: "key", key: "return")], done: false), taskHasActed: false))
+    }
+
     func testObserveOnlyTurnsGetOneHintThenEnd() {
         // Re-looks with no actions: allowed, hinted, ended.
         XCTAssertEqual(IdleTurnPolicy.observeOnlyVerdict(streak: 1, planHasNoActions: true), .proceed)

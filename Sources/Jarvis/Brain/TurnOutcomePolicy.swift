@@ -150,6 +150,17 @@ public enum IdleTurnPolicy {
         return !plan.need_screenshot && !plan.escalate_deep
     }
 
+    /// Whether an idle plan ends the task right away. It does when the model wanted the words ignored, when it
+    /// has something to tell the user (a question, "I'll wait"), or when the task has not acted yet, so there
+    /// is nothing in flight to wait for. After the task has acted, an empty plan with nothing to say usually
+    /// means "still loading, look again", and it goes through the re-look limit instead.
+    public static func idlePlanEndsTaskNow(_ plan: ModelPlanResponse, taskHasActed: Bool) -> Bool {
+        guard isIdlePlan(plan) else { return false }
+        if plan.ignore { return true }
+        let hasSay = !(plan.say ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasSay || !taskHasActed
+    }
+
     /// A turn that only observed: no actions, or nothing but `wait_ms`.
     public static func isObserveOnly(_ plan: ModelPlanResponse) -> Bool {
         !plan.done && (plan.actions.isEmpty || plan.actions.allSatisfy { $0.op == "wait_ms" })

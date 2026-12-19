@@ -2058,7 +2058,8 @@ public final class JarvisOrchestrator {
         var maxTurns = TurnBudgetPolicy.baseTurns
         var progressNotes: [String] = []
         var lastUnsentSay: String? = nil
-        var ignoreOverridden = false
+        /// True once any step of this task has run.
+        var taskHasActed = false
         /// Once a turn of this task needed thinking, `tool_choice` stays `auto` until the task ends.
         var taskUsesAutoToolChoice = false
         /// True once a step that changes the screen or an app's state ran: only such tasks are checked after done.
@@ -3189,7 +3190,6 @@ public final class JarvisOrchestrator {
             )
             if plan.ignore && !honorIgnore {
                 // Treated as `ignore: false`: the message stays in memory and the plan runs as written.
-                ignoreOverridden = true
                 state.appendLog("Kept message despite ignore flag (turn \(turn), \(fromOpenSession ? "open mic" : "direct command"))")
             }
             if !honorIgnore && turn == 1 && !untrustedOrigin
@@ -3462,7 +3462,11 @@ public final class JarvisOrchestrator {
 
             // A plan with nothing to run and no request for a fresh look is finished, not stuck. Turns that only
             // re-look or wait get one hint and are then ended, and they never raise effort.
-            let idlePlan = IdleTurnPolicy.isIdlePlan(plan) && streamExecutedCount == 0
+            let idlePlan = streamExecutedCount == 0
+                && IdleTurnPolicy.idlePlanEndsTaskNow(plan, taskHasActed: taskHasActed)
+            if !plan.actions.isEmpty {
+                taskHasActed = true
+            }
             let isObserveOnlyTurn = IdleTurnPolicy.isObserveOnly(plan)
             var stalledOut = false
             if isObserveOnlyTurn && !idlePlan {
@@ -3580,7 +3584,7 @@ public final class JarvisOrchestrator {
                 state.phase = .sleeping
                 WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
                 // Words the model wanted dropped as side talk end quietly: no chime for something Benson did nothing about.
-                let quietFinish = ignoreOverridden && plan.actions.isEmpty && streamExecutedCount == 0
+                let quietFinish = plan.ignore && !honorIgnore && plan.actions.isEmpty && streamExecutedCount == 0
                 if !quietFinish {
                     SoundCuePlayer.shared.play(.done)
                 }
