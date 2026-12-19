@@ -6,8 +6,7 @@
 
 <p align="center">
   <strong>The fastest open-source Skydive alternative for Windows.</strong><br/>
-  Native Windows 10/11 (x64 &amp; ARM64) in C# / .NET 9: 100% local voice ($0), speculative early start, and streaming execution that often starts acting before you finish speaking.<br/>
-  Bring your own API key, zero subscription.
+  Native C# / .NET 9, 100% local voice, streaming actions that start before you finish speaking, BYOK.
 </p>
 
 <p align="center">

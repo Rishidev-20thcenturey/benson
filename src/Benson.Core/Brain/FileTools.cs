@@ -735,7 +735,9 @@ public static class FileTools
         var home = !string.IsNullOrEmpty(homeDirectory)
             ? homeDirectory
             : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-
+        var listableHome = !string.IsNullOrEmpty(homeDirectory)
+            ? homeDirectory
+            : (searchRoots is { Count: > 0 } ? searchRoots[0] : home);
         var roots = new List<string>();
         if (searchRoots is { Count: > 0 })
         {
@@ -830,7 +832,7 @@ public static class FileTools
                             continue;
 
                         if (foldersOnly &&
-                            IsListable(fullPath, home) &&
+                            IsListable(fullPath, listableHome) &&
                             (q.Length == 0 || entry.Name.Contains(q, StringComparison.OrdinalIgnoreCase)))
                         {
                             DateTimeOffset? mod = null;
@@ -856,7 +858,7 @@ public static class FileTools
                     if (q.Length > 0 && !entry.Name.Contains(q, StringComparison.OrdinalIgnoreCase))
                         continue;
 
-                    if (!IsListable(fullPath, home))
+                    if (!IsListable(fullPath, listableHome))
                         continue;
 
                     DateTimeOffset? modified = null;

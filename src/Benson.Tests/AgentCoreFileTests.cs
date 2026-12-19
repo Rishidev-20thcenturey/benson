@@ -202,7 +202,7 @@ public sealed class AgentCoreFileTests
     }
 
     [Test]
-    public async Task ReadFileAsync_AndFindFilesAsync_HonorCancellationToken()
+    public void ReadFileAsync_AndFindFilesAsync_HonorCancellationToken()
     {
         var path = Path.Combine(_tempDir, "cancel.txt");
         File.WriteAllText(path, "hello world");
@@ -236,6 +236,14 @@ public sealed class AgentCoreFileTests
         Assert.That(results, Has.Count.EqualTo(2));
         Assert.That(results[0].Name, Is.EqualTo("invoice-2026.txt"));
         Assert.That(results[1].Name, Is.EqualTo("invoice-2025.txt"));
+
+        // Verify explicit searchRoots inside a Windows-style AppData/Local/Temp folder still work.
+        var nestedTemp = Path.Combine(_tempDir, "AppData", "Local", "Temp", "sandbox");
+        Directory.CreateDirectory(nestedTemp);
+        File.WriteAllText(Path.Combine(nestedTemp, "invoice-win.txt"), "windows temp");
+        var winTempResults = await FileTools.FindFilesAsync("invoice", kind: "text", limit: 10, searchRoots: [nestedTemp], homeDirectory: null);
+        Assert.That(winTempResults, Has.Count.EqualTo(1));
+        Assert.That(winTempResults[0].Name, Is.EqualTo("invoice-win.txt"));
 
         var formatted = FileTools.FormatResults(results, "invoice", homeDirectory: _tempDir);
         Assert.That(formatted, Does.Contain("FILES matching \"invoice\""));

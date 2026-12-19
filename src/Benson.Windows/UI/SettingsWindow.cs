@@ -613,7 +613,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             // Session bar
             int turns = Math.Max(1, _appState.SessionTurnCount / 2);
             bool hasHistory = _appState.SessionTurnCount > 0;
-            _sessionIcon.Text = hasHistory ? "\uD83D\uDCAC" : "\u2726";
+            _sessionIcon.Text = hasHistory ? "\uD83D\uDCAC" : "\u25CF";
+            _sessionIcon.FontSize = hasHistory ? 12 : 9;
             _sessionIcon.Foreground = hasHistory ? WpfHelpers.AccentBlueBrush : WpfHelpers.TextSecondaryBrush;
             _sessionLabel.Text = hasHistory ? $"Session active \u00B7 {turns} {(turns == 1 ? "turn" : "turns")}" : "Fresh session ready";
             _sessionLabel.Foreground = hasHistory ? WpfHelpers.TextPrimaryBrush : WpfHelpers.TextSecondaryBrush;
@@ -1123,8 +1124,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
 
         icon = new WpfControls.TextBlock
         {
-            Text = "\u2726",
-            FontSize = 12,
+            Text = "\u25CF",
+            FontSize = 9,
             Foreground = WpfHelpers.TextSecondaryBrush,
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             Margin = new Wpf.Thickness(0, 0, 7, 0)
@@ -1132,8 +1133,8 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         label = new WpfControls.TextBlock
         {
             Text = "Fresh session ready",
-            FontSize = 11.5,
-            FontWeight = Wpf.FontWeights.Medium,
+            FontSize = 12.5,
+            FontWeight = Wpf.FontWeights.SemiBold,
             Foreground = WpfHelpers.TextSecondaryBrush,
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             TextTrimming = Wpf.TextTrimming.CharacterEllipsis

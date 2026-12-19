@@ -1203,6 +1203,41 @@ public static class OpenMicAddressee
                 return Verdict.Addressed;
         }
 
+        // Natural follow-up questions to the assistant ("do you know what game this is?", "did you click it?", "are you listening?").
+        if (rest.StartsWith("do you know ", StringComparison.Ordinal)
+            || rest.StartsWith("do you see ", StringComparison.Ordinal)
+            || rest.StartsWith("do you recognize ", StringComparison.Ordinal)
+            || rest.StartsWith("do you recognise ", StringComparison.Ordinal)
+            || rest.StartsWith("what do you think of ", StringComparison.Ordinal))
+        {
+            if (tokens.Any(t => DeicticWords.Contains(t) || QuestionStarters.Contains(t)))
+                return Verdict.Addressed;
+        }
+        if (rest.StartsWith("what are you doing", StringComparison.Ordinal)
+            || rest.StartsWith("are you listening", StringComparison.Ordinal)
+            || rest.StartsWith("are you still there", StringComparison.Ordinal)
+            || rest.StartsWith("are you done", StringComparison.Ordinal)
+            || rest.StartsWith("have you finished", StringComparison.Ordinal))
+        {
+            return Verdict.Addressed;
+        }
+        if (rest.StartsWith("did you ", StringComparison.Ordinal)
+            && idx + 2 < tokens.Count
+            && CommandVerbs.Contains(tokens[idx + 2]))
+        {
+            return Verdict.Addressed;
+        }
+        if ((rest.StartsWith("that's ", StringComparison.Ordinal)
+             || rest.StartsWith("thats ", StringComparison.Ordinal)
+             || rest.StartsWith("it's ", StringComparison.Ordinal)
+             || rest.StartsWith("its ", StringComparison.Ordinal))
+            && tokens.Count <= 8
+            && tokens.Any(t => t is "wrong" or "right" or "not" or "working" or "loading" or "broken"
+                or "left" or "top" or "bottom" or "button" or "link" or "tab" or "one" or "here" or "there"))
+        {
+            return Verdict.Addressed;
+        }
+
         bool isChatterOpener = ChatterOpeners.Any(o =>
             rest.StartsWith(o, StringComparison.Ordinal) || padded.StartsWith(o, StringComparison.Ordinal));
         if (isChatterOpener)
