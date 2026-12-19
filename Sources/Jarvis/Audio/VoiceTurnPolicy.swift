@@ -430,9 +430,29 @@ public enum OpenMicAddressee {
 
         // Questions about what is on screen read as addressed to the assistant.
         let questionStarters: Set<String> = ["what", "what's", "whats", "where", "where's", "which", "who", "who's", "how", "why", "when"]
+        let deictic: Set<String> = ["this", "that", "these", "those", "here", "screen", "page", "window", "tab", "it"]
         if questionStarters.contains(first) {
-            let deictic: Set<String> = ["this", "that", "these", "those", "here", "screen", "page", "window", "tab", "it"]
             if tokens.contains(where: { deictic.contains($0) }) && !chatterOpeners.contains(where: { rest.hasPrefix($0) }) {
+                return .addressed
+            }
+        }
+
+        // Natural follow-up questions to the assistant ("do you know what game this is?", "did you click it?", "are you listening?").
+        let assistantQuestionLeads = ["do you know ", "do you see ", "do you recognize ", "do you recognise ", "what do you think of "]
+        if assistantQuestionLeads.contains(where: { rest.hasPrefix($0) }) {
+            let hasCue = tokens.contains(where: { deictic.contains($0) || questionStarters.contains($0) })
+            if hasCue { return .addressed }
+        }
+        let assistantStatusChecks = ["what are you doing", "are you listening", "are you still there", "are you done", "have you finished"]
+        if assistantStatusChecks.contains(where: { rest.hasPrefix($0) }) {
+            return .addressed
+        }
+        if rest.hasPrefix("did you "), tokens.dropFirst(idx + 2).first.map({ commandVerbs.contains($0) }) == true {
+            return .addressed
+        }
+        if rest.hasPrefix("that's ") || rest.hasPrefix("thats ") || rest.hasPrefix("it's ") || rest.hasPrefix("its ") {
+            let feedbackCues: Set<String> = ["wrong", "right", "not", "working", "loading", "broken", "left", "top", "bottom", "button", "link", "tab", "one", "here", "there"]
+            if tokens.count <= 8 && tokens.contains(where: { feedbackCues.contains($0) }) {
                 return .addressed
             }
         }

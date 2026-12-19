@@ -6,8 +6,7 @@
 
 <p align="center">
   <strong>The fastest open-source Skydive alternative for macOS.</strong><br/>
-  Built to feel instant: 100% local voice, speculative early start, and streaming execution that often starts acting before you finish speaking.<br/>
-  Bring your own API key, zero subscription.
+  100% local voice, streaming actions that start before you finish speaking, BYOK, zero subscription.
 </p>
 
 <p align="center">

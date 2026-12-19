@@ -512,14 +512,14 @@ public struct SettingsView: View {
         let hasHistory = appState.sessionTurnCount > 0
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: hasHistory ? "bubble.left.and.bubble.right.fill" : "sparkles")
-                    .font(.system(size: 11.5, weight: .semibold))
+                Image(systemName: hasHistory ? "bubble.left.and.bubble.right.fill" : "bubble.left")
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(hasHistory ? Color.accentColor : Color.secondary)
 
                 Text(hasHistory
                      ? "Session active · \(turns) \(turns == 1 ? "turn" : "turns")"
                      : "Fresh session ready")
-                    .font(.caption.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(hasHistory ? Color.primary : Color.secondary)
                     .lineLimit(1)
 
