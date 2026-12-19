@@ -346,6 +346,8 @@ public final class JarvisOrchestrator {
     /// Text typed by the agent that has not been sent yet, with when and where, so Return in a chat or mail
     /// app can be recognized as a send and shown with a countdown.
     private var pendingTypedText: (text: String, at: Date, bundleID: String)?
+    /// Background check that runs after a task reported done (see `CompletionCheck`). Cancelled by any new work.
+    private var completionCheckTask: Task<Void, Never>?
     /// Whether the most recent pointer click landed on an interactive element (from the pre-click hit-test).
     private var lastClickLandedOnControl: Bool?
     /// Model that planned the current turn's actions (for per-model click scoring).
@@ -1605,6 +1607,8 @@ public final class JarvisOrchestrator {
     }
 
     private func cancelActiveWork() {
+        completionCheckTask?.cancel()
+        completionCheckTask = nil
         activeTaskID = UUID()
         activeWaitTask?.cancel()
         activeWaitTask = nil
@@ -1921,6 +1925,8 @@ public final class JarvisOrchestrator {
         var ignoreOverridden = false
         /// Once a turn of this task needed thinking, `tool_choice` stays `auto` until the task ends.
         var taskUsesAutoToolChoice = false
+        /// True once a step that changes the screen or an app's state ran: only such tasks are checked after done.
+        var taskChangedSomething = false
         var toolCallNudges = 0
         var pendingToolCallNudge = false
 
@@ -3200,6 +3206,10 @@ public final class JarvisOrchestrator {
                 )
                 guard isTaskStillCurrent(taskID) else { return }
             }
+            if (streamExecutedCount > 0 || !remainingActions.isEmpty)
+                && plan.actions.contains(where: { Self.isScreenMutatingOp($0.op) }) {
+                taskChangedSomething = true
+            }
             if roiUnchangedAny {
                 combinedResults.append("NOTE: Pixels immediately around the click did not change — the click may have missed or hit a disabled control; verify with the red crosshair or try zoom(x,y).")
                 lastClickROIUnchanged = true
@@ -3411,6 +3421,19 @@ public final class JarvisOrchestrator {
                     }
                     if didStreamSay { state.dismissReply() }
                 }
+                // Done is already on screen. Now take one settled look and only speak up if it did not work.
+                startCompletionCheck(
+                    mode: CompletionCheck.mode(
+                        planDone: plan.done,
+                        expect: plan.expect,
+                        taskChangedSomething: taskChangedSomething,
+                        localEnabled: state.verifyCompletionLocally,
+                        modelEnabled: state.modelCompletionCheck
+                    ),
+                    goal: activeUserCommand,
+                    route: route,
+                    windowFrame: desktop.windowFrame
+                )
                 return
             }
 
@@ -5863,8 +5886,9 @@ public final class JarvisOrchestrator {
         let start = clock.now
         var iteration = 0
         while true {
+            if Task.isCancelled { return (false, elapsedMs(since: start, clock: clock), "cancelled") }
             if let taskID, !isTaskStillCurrent(taskID) { return (false, elapsedMs(since: start, clock: clock), "cancelled") }
-            if !steeringQueue.isEmpty { return (false, elapsedMs(since: start, clock: clock), "steering") }
+            if taskID != nil, !steeringQueue.isEmpty { return (false, elapsedMs(since: start, clock: clock), "steering") }
 
             let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             let winFrame = await Self.focusedWindowHintOffMain(for: frontPID)?.frame
@@ -5890,13 +5914,140 @@ public final class JarvisOrchestrator {
             if elapsed >= timeoutMs { return (false, elapsed, "timeout") }
             iteration += 1
             ScreenVisionEngine.shared.invalidateBufferedFrame()
-            let nap = Task<Void, Never> {
+            if taskID != nil {
+                // Inside a task the nap can be cut short by live steering, like `wait_ms`.
+                let nap = Task<Void, Never> {
+                    try? await Task.sleep(nanoseconds: UInt64(WaitPolicy.pollIntervalMs) * 1_000_000)
+                }
+                activeWaitTask = nap
+                await nap.value
+                if activeWaitTask == nap { activeWaitTask = nil }
+            } else {
                 try? await Task.sleep(nanoseconds: UInt64(WaitPolicy.pollIntervalMs) * 1_000_000)
             }
-            activeWaitTask = nap
-            await nap.value
-            if activeWaitTask == nap { activeWaitTask = nil }
         }
+    }
+
+    // MARK: - Completion check (after done)
+
+    private func startCompletionCheck(
+        mode: CompletionCheck.Mode,
+        goal: String,
+        route: ProviderRoute,
+        windowFrame: CGRect
+    ) {
+        completionCheckTask?.cancel()
+        completionCheckTask = nil
+        guard mode != .none else { return }
+        completionCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let state = AppState.shared
+            let privacyOn = state.enablePrivacyShield
+            let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
+            await ScreenVisionEngine.shared.waitForScreenSettle(
+                windowFrame: windowFrame,
+                cursorGlobalPoint: InputInjector.shared.currentMouseLocation(),
+                maxWaitMs: 500
+            )
+            guard !Task.isCancelled, self.activeTask == nil else { return }
+
+            switch mode {
+            case .none:
+                return
+
+            case .local(let expected):
+                var found = false
+                let terms = CompletionCheck.searchTerms(for: expected)
+                let perTermMs = max(WaitPolicy.minTimeoutMs, CompletionCheck.localTimeoutMs / max(1, terms.count))
+                for term in terms {
+                    let outcome = await self.waitForVisibleText(
+                        term,
+                        timeoutMs: perTermMs,
+                        excludedApps: excludedApps,
+                        taskID: nil,
+                        allowAccessibilityLookup: false
+                    )
+                    if outcome.found { found = true; break }
+                    if Task.isCancelled { return }
+                }
+                guard !Task.isCancelled, self.activeTask == nil else { return }
+                if found {
+                    state.appendLog("Completion check: \"\(expected.prefix(60))\" is on screen")
+                } else {
+                    self.reportUnconfirmedCompletion(CompletionCheck.unconfirmedReply(expected: expected))
+                }
+
+            case .model:
+                let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                let secureRects: [CGRect] = privacyOn
+                    ? await Task.detached(priority: .userInitiated) {
+                        AccessibilityEngine.shared.captureSecureFieldRects(excludedAppNames: excludedApps, privacyShieldEnabled: true)
+                    }.value
+                    : []
+                let frame = await Self.captureFrameIfNeeded(
+                    true,
+                    preferActiveWindow: state.preferActiveWindowCrop,
+                    frontmostPID: frontPID,
+                    cursorGlobalPoint: InputInjector.shared.currentMouseLocation(),
+                    retryClickGlobalPoint: nil,
+                    privacyShieldEnabled: privacyOn,
+                    excludedAppNames: excludedApps,
+                    secureFieldGlobalRects: secureRects,
+                    maxWidth: 1024
+                )
+                guard !Task.isCancelled, self.activeTask == nil, let frame else { return }
+                let b64 = await Self.encodeBase64OffMain(frame.jpegData)
+                let message = ConversationMessage(
+                    role: .user,
+                    text: CompletionCheck.modelCheckPrompt(goal: goal),
+                    imageBase64: b64,
+                    imageWidth: Int(frame.encodedSize.width),
+                    imageHeight: Int(frame.encodedSize.height)
+                )
+                let payload = LLMRequestPayload(
+                    systemPrompt: JarvisPrompts.systemPrompt,
+                    messages: [message],
+                    tier: .vision,
+                    modelID: route.modelID(for: .vision),
+                    apiKey: route.apiKey,
+                    customBaseURL: route.customBaseURL,
+                    reasoningEffort: .lowest
+                )
+                guard let result = try? await route.client.executePlan(payload) else { return }
+                guard !Task.isCancelled, self.activeTask == nil else { return }
+                if let usage = result.usage {
+                    state.recordUsage(
+                        inputTokens: usage.inputTokens,
+                        cachedReadTokens: usage.cachedReadTokens,
+                        outputTokens: usage.outputTokens,
+                        estimatedUSD: usage.estimatedUSD
+                    )
+                }
+                let verdict = CompletionCheck.modelVerdict(result.plan)
+                if verdict.confirmed {
+                    state.appendLog("Completion check: the model confirmed the goal is met")
+                } else {
+                    self.reportUnconfirmedCompletion(CompletionCheck.modelUnconfirmedReply(missing: verdict.missing))
+                }
+            }
+        }
+    }
+
+    /// Tells the user a finished task could not be confirmed, with a Retry button, and records it in session
+    /// memory so a retry knows what was doubted.
+    private func reportUnconfirmedCompletion(_ text: String) {
+        let state = AppState.shared
+        let safe = state.enablePrivacyShield ? PrivacyRedactor.redactText(text) : text
+        sessionMessages.append(ConversationMessage(role: .assistant, text: "Replied: \(safe)"))
+        state.sessionTurnCount = sessionMessages.count
+        lastEngagementAt = Date()
+        state.appendLog("Completion check: \(safe)")
+        state.showReply(
+            safe,
+            autoHideAfter: 10.0,
+            actionLabel: "Retry",
+            action: { JarvisOrchestrator.shared.handleUserCommand(CompletionCheck.retryCommand) }
+        )
     }
 
     private func executeSingleCore(

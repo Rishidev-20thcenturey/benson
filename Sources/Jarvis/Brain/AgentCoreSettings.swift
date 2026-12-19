@@ -29,6 +29,20 @@ public extension AppState {
         set { setAgentCoreBool(newValue, key: "jarvis.confirmSends") }
     }
 
+    /// After a task that changed something reports done, look for the text the model said should be visible
+    /// and speak up only if it is missing. Local, no model call. Default ON.
+    var verifyCompletionLocally: Bool {
+        get { agentCoreBool("jarvis.verifyCompletionLocally", default: true) }
+        set { setAgentCoreBool(newValue, key: "jarvis.verifyCompletionLocally") }
+    }
+
+    /// When the model gave nothing to look for, ask it once with a fresh screenshot whether the goal is met
+    /// (one extra small model call per task that changed something). Default OFF.
+    var modelCompletionCheck: Bool {
+        get { agentCoreBool("jarvis.modelCompletionCheck", default: false) }
+        set { setAgentCoreBool(newValue, key: "jarvis.modelCompletionCheck") }
+    }
+
     /// Move a click that lands within 10 points of a button, link or field onto that control (checked against
     /// the live element first). Default ON.
     var snapNearMissClicks: Bool {
@@ -81,6 +95,16 @@ public struct AgentCoreSettingsRows: View {
             "Countdown Before Sending Messages",
             "Shows the message and where it is going, then sends after 3 seconds unless you cancel",
             isOn: $appState.confirmSends
+        )
+        row(
+            "Check Finished Tasks",
+            "After a change, looks for the text that proves it worked and tells you if it is missing (local, free)",
+            isOn: $appState.verifyCompletionLocally
+        )
+        row(
+            "Ask the Model to Double-Check",
+            "Experimental: one extra small model call per task when there is nothing to look for locally",
+            isOn: $appState.modelCompletionCheck
         )
         row(
             "Snap Near-Miss Clicks",
