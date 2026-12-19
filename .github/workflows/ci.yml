@@ -33,3 +33,33 @@ jobs:
           RESP="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .build/debug/Jarvis --mcp)"
           echo "$RESP"
           printf '%s' "$RESP" | grep -q '"protocolVersion"'
+
+  # Optimized build plus the spoken half of the voice regression harness: the wake corpus is
+  # read aloud by the system voice and run through the bundled recognizer (no mic, no network).
+  # The transcript half is a hard gate inside `swift test` above. This half depends on the
+  # runner's voice, so it reports its numbers and only warns until they are known to be stable
+  # on GitHub's machines; remove `continue-on-error` then to make it a hard gate too.
+  voice-audio:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (release)
+        run: swift build -c release
+
+      - name: Voice regression (transcript and audio layers)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          .build/release/Jarvis --voice-regression --audio \
+            --corpus Resources/Shared/voice-regression-corpus.json \
+            --earlybird Resources/Earlybird \
+            --min-audio-recall 0.70 --max-audio-false-wakes 1 | tee voice-regression.txt
+          {
+            echo '### Voice regression'
+            echo '```'
+            cat voice-regression.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

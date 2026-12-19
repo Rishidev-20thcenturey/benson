@@ -19,7 +19,70 @@ private final class KeyableNotchPanel: NSPanel {
     }
 }
 
+/// Geometry of the Notch Command Bar. The visible bar keeps its original size and position; the
+/// panel around it is larger, with transparent margins on the left, right and bottom, so the
+/// drop shadow can be drawn in SwiftUI around the rounded shape (an AppKit window shadow is
+/// rectangular and showed square corners outside the rounded bottom).
+enum NotchBarLayout {
+    static let barWidth: CGFloat = 456
+    static let cornerRadius: CGFloat = 20
+    /// Transparent margin on each side of the bar, wide enough for the SwiftUI shadow blur.
+    static let sidePadding: CGFloat = 28
+    /// Transparent margin below the bar (shadow blur plus its downward offset).
+    static let bottomPadding: CGFloat = 34
+    /// How far the bar extends past the top of the screen so no gap shows against the bezel.
+    static let topBleed: CGFloat = 1
+    /// Height at the top of the outline where no stroke is drawn, so the bar meets the bezel
+    /// with pure black instead of a pale hairline.
+    static let openTopInset: CGFloat = 3
+
+    static func barHeight(notchTop: CGFloat) -> CGFloat {
+        notchTop > 0 ? notchTop + 56 : 58
+    }
+
+    /// The bar's visible rect in AppKit screen coordinates (bottom-left origin).
+    static func barFrame(screenFrame: NSRect, notchTop: CGFloat) -> NSRect {
+        let height = barHeight(notchTop: notchTop)
+        return NSRect(
+            x: screenFrame.midX - barWidth / 2.0,
+            y: screenFrame.maxY - height,
+            width: barWidth,
+            height: height
+        )
+    }
+
+    /// The panel frame: the bar, its shadow margins, and `topBleed` above the screen edge.
+    static func panelFrame(screenFrame: NSRect, notchTop: CGFloat, topBleed: CGFloat) -> NSRect {
+        let bar = barFrame(screenFrame: screenFrame, notchTop: notchTop)
+        return NSRect(
+            x: bar.minX - sidePadding,
+            y: bar.minY - bottomPadding,
+            width: bar.width + sidePadding * 2.0,
+            height: bar.height + bottomPadding + topBleed
+        )
+    }
+
+    /// The bar's rect inside the panel's content view (top-left origin, as SwiftUI lays it out).
+    static func barRectInPanel(notchTop: CGFloat, topBleed: CGFloat) -> CGRect {
+        CGRect(
+            x: sidePadding,
+            y: 0,
+            width: barWidth,
+            height: barHeight(notchTop: notchTop) + topBleed
+        )
+    }
+
+    /// Bleeding past the top edge is only safe when no other display sits directly above;
+    /// otherwise a 1 pt black line would show along the bottom of that display.
+    static func resolvedTopBleed(screenFrame: NSRect, otherScreenFrames: [NSRect]) -> CGFloat {
+        let probe = NSPoint(x: screenFrame.midX, y: screenFrame.maxY + topBleed)
+        let hasDisplayAbove = otherScreenFrames.contains { $0 != screenFrame && $0.insetBy(dx: 0, dy: -0.5).contains(probe) }
+        return hasDisplayAbove ? 0 : topBleed
+    }
+}
+
 /// Pure-black Dynamic Island Notch Command Bar (`Option + Space`):
+/// - Solid black on every macOS version (no Liquid Glass) so it blends into the notch
 /// - Drops seamlessly from the MacBook webcam notch for silent public typing (0 extra RAM, 100% accuracy)
 /// - Saves and restores the previously focused app on submit so Jarvis ALWAYS observes your real target window
 /// - Also includes a 1-click mic button to jump straight into hands-free voice mode
@@ -42,6 +105,7 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     private var isTargetVisible: Bool = false
     private var presentTask: Task<Void, Never>?
     private var hideTask: Task<Void, Never>?
+    private var placeholderIndex: Int = 0
     private static let maxHistoryCount = 30
 
     private override init() {
@@ -56,6 +120,9 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     public func recordCommandHistory(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // Every user-initiated command passes through here, so this is where the pill learns which
+        // known app or site the command names ("Opening YouTube").
+        AppState.shared.notePillTargetCandidate(fromCommand: trimmed)
         if commandHistory.last != trimmed {
             commandHistory.append(trimmed)
             if commandHistory.count > Self.maxHistoryCount {
@@ -114,11 +181,11 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
         guard let screen else { return }
 
         let notchTop = screen.safeAreaInsets.top
-        let width: CGFloat = 456
-        let height: CGFloat = (notchTop > 0 ? notchTop + 56 : 58)
-        let originX = screen.frame.midX - width / 2.0
-        let originY = screen.frame.maxY - height
-        let frame = NSRect(x: originX, y: originY, width: width, height: height)
+        let topBleed = NotchBarLayout.resolvedTopBleed(
+            screenFrame: screen.frame,
+            otherScreenFrames: NSScreen.screens.map(\.frame)
+        )
+        let frame = NotchBarLayout.panelFrame(screenFrame: screen.frame, notchTop: notchTop, topBleed: topBleed)
 
         let p: KeyableNotchPanel
         if let existing = panel {
@@ -135,7 +202,9 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
             p.sharingType = .none // Keep silent public Notch Bar hidden from Zoom/Meet/Discord screen shares!
             p.backgroundColor = .clear
             p.isOpaque = false
-            p.hasShadow = true
+            // The shadow is drawn in SwiftUI around the rounded bar (see `NotchBarLayout`); a window
+            // shadow here would outline the rectangular panel instead.
+            p.hasShadow = false
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
             p.isReleasedWhenClosed = false
             p.delegate = self
@@ -164,6 +233,8 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
             let host = NSHostingView(rootView: view)
             host.frame = NSRect(origin: .zero, size: frame.size)
             host.autoresizingMask = [.width, .height]
+            host.wantsLayer = true
+            host.layer?.backgroundColor = .clear
             p.contentView = host
             self.panel = p
         }
@@ -179,7 +250,11 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
         let wasAlreadyVisible = p.isVisible
         p.ignoresMouseEvents = false
         viewModel.notchHeight = notchTop
+        viewModel.topBleed = topBleed
         viewModel.isSteeringMode = JarvisOrchestrator.shared.hasRunningTask
+        // A different example each time the bar opens, so people discover what they can ask.
+        viewModel.placeholder = ThingsToTry.placeholder(forIndex: placeholderIndex)
+        placeholderIndex += 1
         viewModel.inputText = ""
         historyIndex = nil
         draftBeforeHistory = ""
@@ -280,6 +355,12 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
         if wasSteering {
             JarvisOrchestrator.shared.injectSteeringNote(cmd)
         } else {
+            // Typed turns are timed from the moment Return was pressed.
+            StageTimingRecorder.shared.beginTurn(
+                source: "typed",
+                wordCount: cmd.split(whereSeparator: { $0.isWhitespace }).count
+            )
+            StageTimingRecorder.shared.mark(.dispatch)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 90_000_000)
                 JarvisOrchestrator.shared.handleUserCommand(cmd)
@@ -298,7 +379,9 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
 @MainActor
 private final class NotchBarViewModel: ObservableObject {
     @Published var inputText: String = ""
+    @Published var placeholder: String = "Ask Benson anything…"
     @Published var notchHeight: CGFloat = 0
+    @Published var topBleed: CGFloat = 0
     @Published var focusTrigger: Int = 0
     @Published var isSteeringMode: Bool = false
     @Published var isExpanded: Bool = false
@@ -314,12 +397,22 @@ private struct NotchCommandBarView: View {
 
     @FocusState private var isFieldFocused: Bool
 
+    private var barShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 0,
+            bottomLeadingRadius: NotchBarLayout.cornerRadius,
+            bottomTrailingRadius: NotchBarLayout.cornerRadius,
+            topTrailingRadius: 0,
+            style: .continuous
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if viewModel.notchHeight > 0 {
-                Color.clear.frame(height: viewModel.notchHeight + 2)
+                Color.clear.frame(height: viewModel.notchHeight + 2 + viewModel.topBleed)
             } else {
-                Color.clear.frame(height: 6)
+                Color.clear.frame(height: 6 + viewModel.topBleed)
             }
 
             HStack(spacing: 10) {
@@ -331,7 +424,8 @@ private struct NotchCommandBarView: View {
                             : Color(red: 0.35, green: 0.78, blue: 1.0)
                     )
 
-                TextField(viewModel.isSteeringMode ? "Steer Benson…" : "Ask Benson anything…", text: $viewModel.inputText)
+                TextField(viewModel.isSteeringMode ? "Steer Benson…" : viewModel.placeholder, text: $viewModel.inputText)
+                    .accessibilityLabel(viewModel.isSteeringMode ? "Steer Benson" : "Command for Benson")
                     .textFieldStyle(.plain)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Color.white)
@@ -357,6 +451,7 @@ private struct NotchCommandBarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Switch to voice listening")
+                .accessibilityLabel("Switch to voice")
 
                 Button {
                     onSubmit(viewModel.inputText)
@@ -374,46 +469,39 @@ private struct NotchCommandBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Send command")
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // Solid black on every macOS version, so the bar reads as part of the notch. Liquid Glass
+        // is deliberately not used here: its rim drew a pale line along the top edge.
+        .background(Color.black)
+        .overlay {
+            // Hairline on the left, bottom and right only. The top is left unstroked so the bar
+            // sits flush against the bezel with no pale line.
+            barShape
+                .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+                .mask {
+                    Rectangle().padding(.top, NotchBarLayout.openTopInset)
+                }
+                .allowsHitTesting(false)
+        }
+        .clipShape(barShape)
+        .contentShape(barShape)
+        // Clicks on the bar's own empty area stay with the bar (and focus the field) instead of
+        // falling through to the dismiss handler behind it.
+        .onTapGesture { isFieldFocused = true }
+        .shadow(color: Color.black.opacity(0.34), radius: 14, y: 6)
+        .padding(.horizontal, NotchBarLayout.sidePadding)
+        .padding(.bottom, NotchBarLayout.bottomPadding)
         .background {
-            // Real Liquid Glass on macOS 26+ (tinted near-black to keep the white foreground
-            // legible and the notch-flush identity); painted-black fallback on macOS 14–25.
-            if #available(macOS 26.0, *) {
-                Color.clear
-                    .glassEffect(
-                        BensonGlass.tintedRegular,
-                        in: UnevenRoundedRectangle(
-                            topLeadingRadius: 0,
-                            bottomLeadingRadius: 20,
-                            bottomTrailingRadius: 20,
-                            topTrailingRadius: 0,
-                            style: .continuous
-                        )
-                    )
-            } else {
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 0,
-                    bottomLeadingRadius: 20,
-                    bottomTrailingRadius: 20,
-                    topTrailingRadius: 0,
-                    style: .continuous
-                )
-                .fill(Color.black)
-                .overlay(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 0,
-                        bottomLeadingRadius: 20,
-                        bottomTrailingRadius: 20,
-                        topTrailingRadius: 0,
-                        style: .continuous
-                    )
-                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
-                )
-            }
+            // The transparent shadow margins belong to the panel, so a click there never reaches
+            // the app underneath. Treat it like any other click outside the bar and dismiss.
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { onDismiss() }
         }
         .task(id: viewModel.focusTrigger) {
             try? await Task.sleep(nanoseconds: 35_000_000)

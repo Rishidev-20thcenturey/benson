@@ -40,6 +40,14 @@ public struct SettingsView: View {
     @State private var shortcutsClearedNote: Bool = false
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var launchAtLoginNote: String = ""
+    @State private var keyStatusIsProblem: Bool = false
+    @State private var isCheckingKey: Bool = false
+    @State private var showThingsToTry: Bool = false
+    @State private var diagnosticsCopiedNote: Bool = false
+    @State private var inputDevices: [AudioInputDeviceInfo] = []
+    @State private var showCustomWakeField: Bool = false
+    @State private var customWakeWordDraft: String = ""
+    @State private var permissionRepairNote: String = ""
 
     public init(
         appState: AppState = .shared,
@@ -71,9 +79,11 @@ public struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 headerRow
+                listeningStatusBanner
                 if let updateTag = appState.availableUpdateTag {
                     updateBanner(tag: updateTag)
                 }
+                stalePermissionCard
                 sessionBar
                 apiCard
                 if setupNeeded {
@@ -83,6 +93,7 @@ public struct SettingsView: View {
                     voiceAndPrivacyCard
                     permissionsAndTestCard(prominentDemo: false)
                 }
+                thingsToTryCard
                 advancedDisclosure
             }
             .padding(16)
@@ -107,6 +118,7 @@ public struct SettingsView: View {
             ParakeetLocalSTT.shared.refreshInstallState()
             appState.refreshMemoryUsage()
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            inputDevices = AudioInputDevices.availableInputs()
             refreshPermissions()
             dismissFocus()
         }
@@ -129,7 +141,8 @@ public struct SettingsView: View {
 
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if !appState.permissions.microphone || !appState.permissions.accessibility || !appState.permissions.screenRecording {
+                if !appState.permissions.microphone || !appState.permissions.accessibility
+                    || !appState.permissions.screenRecording || !appState.permissions.inputMonitoring {
                     refreshPermissions()
                 }
             }
@@ -154,7 +167,7 @@ public struct SettingsView: View {
                     Text("Benson")
                         .font(.system(size: 17, weight: .semibold, design: .rounded))
                     if hasMonthlyUsageStats {
-                        Text("\(appState.monthlyUsageStats.formattedCost) / 30d · \(appState.monthlyUsageStats.cacheHitPercent)% cached")
+                        Text("\(appState.monthlyUsageStats.formattedCost) / 30d")
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
@@ -174,21 +187,29 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Open Notch Command Bar (Option + Space)")
+                .help("Open Notch Command Bar (\(appState.notchBarHotkey.displayName))")
+                .accessibilityLabel("Open command bar")
             }
 
-            Toggle("", isOn: $appState.isWakeListeningEnabled)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .help("Toggle wake word listening")
-                .onChange(of: appState.isWakeListeningEnabled) { _, enabled in
-                    if enabled {
-                        WakeAndSTTManager.shared.startListening()
-                    } else {
-                        WakeAndSTTManager.shared.stopListening()
-                    }
+            HStack(spacing: 5) {
+                Text("Listening")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Toggle("Listening", isOn: $appState.isWakeListeningEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel("Wake word listening")
+            }
+            .help("Turn the microphone and wake word on or off. Benson remembers this after a restart.")
+            .onChange(of: appState.isWakeListeningEnabled) { _, enabled in
+                if enabled {
+                    WakeAndSTTManager.shared.startListening()
+                } else {
+                    WakeAndSTTManager.shared.stopListening()
                 }
+            }
 
             Button("Quit") {
                 if let onQuit {
@@ -203,6 +224,191 @@ public struct SettingsView: View {
             .controlSize(.small)
             .help("Quit Benson completely")
         }
+    }
+
+    /// Says why Benson cannot hear right now, instead of leaving it to a log line.
+    @ViewBuilder
+    private var listeningStatusBanner: some View {
+        if let micNote = appState.micFailureNote {
+            noticeBanner(icon: "mic.slash.fill", tint: .orange, text: "Benson can't hear you. \(micNote)", buttonTitle: "Retry") {
+                WakeAndSTTManager.shared.retryMicrophone()
+            }
+        } else if appState.isListeningPausedForLock {
+            noticeBanner(
+                icon: "lock.fill",
+                tint: .secondary,
+                text: "Listening is paused while the Mac is locked or the display is asleep.",
+                buttonTitle: nil,
+                action: nil
+            )
+        } else if appState.isOpenMicHeldForMedia {
+            noticeBanner(
+                icon: "speaker.wave.2.fill",
+                tint: .secondary,
+                text: "Media is playing through the speakers, so follow-ups need the wake word.",
+                buttonTitle: nil,
+                action: nil
+            )
+        }
+    }
+
+    private func noticeBanner(
+        icon: String,
+        tint: Color,
+        text: String,
+        buttonTitle: String?,
+        action: (() -> Void)?
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 12))
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let buttonTitle, let action {
+                Button(buttonTitle, action: action)
+                    .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
+    }
+
+    /// After an update, macOS can keep showing Benson as allowed while the permission no longer
+    /// applies to the new copy. This card explains the remove-and-re-add step and offers to do the
+    /// removal.
+    @ViewBuilder
+    private var stalePermissionCard: some View {
+        let stale = PermissionRepair.staleKinds(
+            hasCompletedOnboarding: appState.hasCompletedOnboarding,
+            accessibility: appState.permissions.accessibility,
+            screenRecording: appState.permissions.screenRecording
+        )
+        if !stale.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text("\(stale.map(\.title).joined(separator: " and ")) needs to be granted again")
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(PermissionRepair.explanation)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(stale, id: \.rawValue) { kind in
+                    HStack(spacing: 6) {
+                        Text(kind.title)
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button("Reset Benson's Entry") {
+                            repairPermission(kind)
+                        }
+                        .controlSize(.mini)
+                        .help("Removes Benson's old entry so macOS asks again, then opens the \(kind.title) list")
+                        Button("Open Settings") {
+                            if let url = URL(string: kind.settingsURL) {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+                if !permissionRepairNote.isEmpty {
+                    Text(permissionRepairNote)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.orange.opacity(0.25), lineWidth: 0.75)
+            )
+        }
+    }
+
+    private func repairPermission(_ kind: PermissionRepair.Kind) {
+        let cleared = PermissionRepair.resetOwnEntry(kind: kind)
+        switch kind {
+        case .accessibility:
+            _ = AccessibilityEngine.shared.isTrusted(prompt: true)
+        case .screenRecording:
+            _ = ScreenVisionEngine.shared.requestScreenRecordingPermission()
+        }
+        if let url = URL(string: kind.settingsURL) {
+            NSWorkspace.shared.open(url)
+        }
+        permissionRepairNote = cleared
+            ? "Old entry removed. Turn Benson on in the \(kind.title) list. Screen Recording also needs Benson to be quit and reopened."
+            : "Could not remove the old entry automatically. In the \(kind.title) list, select Benson, click the minus button, then add it again."
+        refreshPermissions()
+    }
+
+    /// Example commands, how to stop, and the two files that teach Benson your preferences.
+    private var thingsToTryCard: some View {
+        DisclosureGroup("Things to Try", isExpanded: $showThingsToTry) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(ThingsToTry.examples) { example in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\"\(example.phrase)\"")
+                            .font(.caption.weight(.medium))
+                        Text(example.note)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                Divider()
+                Text(ThingsToTry.howToStop)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Moving the mouse while Benson is clicking also takes control back.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Divider()
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Teach Benson your preferences")
+                            .font(.caption.weight(.medium))
+                        Text("Standing instructions live in memory.md, voice shortcuts in shortcuts.md. Both stay on your Mac.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Instructions") {
+                        JarvisMemoryStore.shared.openInDefaultEditor()
+                    }
+                    .controlSize(.mini)
+                    .help("Open memory.md (for example: \"Use Apple Mail for email\")")
+                    Button("Shortcuts") {
+                        JarvisShortcutStore.shared.openInDefaultEditor()
+                    }
+                    .controlSize(.mini)
+                    .help("Open shortcuts.md")
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.subheadline.weight(.medium))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func updateBanner(tag: String) -> some View {
@@ -339,6 +545,7 @@ public struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Cancel active screen watcher")
+                    .accessibilityLabel("Cancel screen watcher")
                 }
             }
         }
@@ -437,12 +644,14 @@ public struct SettingsView: View {
                         isSaved: appState.hasOpenAIKey,
                         input: $openAIInput,
                         onSave: {
+                            let savedKey = openAIInput
                             let status = KeychainStore.saveWithStatus(openAIInput, for: .openAI)
                             if status == errSecSuccess {
                                 openAIInput = ""
                                 appState.refreshKeychainStatus()
                                 keyStatusNote = "OpenAI key saved."
                                 dismissFocus()
+                                verifySavedKey(savedKey, provider: .openAI)
                             } else {
                                 keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                             }
@@ -473,12 +682,14 @@ public struct SettingsView: View {
                         isSaved: appState.hasAnthropicKey,
                         input: $anthropicInput,
                         onSave: {
+                            let savedKey = anthropicInput
                             let status = KeychainStore.saveWithStatus(anthropicInput, for: .anthropic)
                             if status == errSecSuccess {
                                 anthropicInput = ""
                                 appState.refreshKeychainStatus()
                                 keyStatusNote = "Anthropic key saved."
                                 dismissFocus()
+                                verifySavedKey(savedKey, provider: .anthropic)
                             } else {
                                 keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                             }
@@ -494,9 +705,17 @@ public struct SettingsView: View {
             }
 
             if !keyStatusNote.isEmpty {
-                Text(keyStatusNote)
-                    .font(.caption)
-                    .foregroundStyle(keyStatusNote.hasPrefix("Could not save") ? Color.orange : Color.secondary)
+                HStack(spacing: 5) {
+                    if isCheckingKey {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(keyStatusNote)
+                        .font(.caption)
+                        .foregroundStyle(
+                            (keyStatusNote.hasPrefix("Could not save") || keyStatusIsProblem) ? Color.orange : Color.secondary
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Divider()
@@ -506,20 +725,42 @@ public struct SettingsView: View {
                     Text("Effort")
                         .font(.subheadline)
                         .frame(width: 84, alignment: .leading)
-                    Picker("Effort", selection: $appState.reasoningEffort) {
-                        ForEach(ReasoningEffortLevel.allCases) { level in
-                            Text(level.shortLabel).tag(level)
+                    Picker("Effort", selection: simpleEffortBinding) {
+                        ForEach(SimpleEffortLevel.allCases) { level in
+                            Text(level.displayName).tag(level)
                         }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .accessibilityLabel("Effort")
                 }
-                Text(effortNote)
+                Text(SimpleEffortLevel(effort: appState.reasoningEffort).detail)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .help("How hard the model thinks before acting (also controllable by voice)")
+            .help("How hard the model thinks before acting (also controllable by voice). The exact level is under Advanced.")
+        }
+    }
+
+    private var simpleEffortBinding: Binding<SimpleEffortLevel> {
+        Binding(
+            get: { SimpleEffortLevel(effort: appState.reasoningEffort) },
+            set: { appState.reasoningEffort = $0.effort }
+        )
+    }
+
+    /// Checks a freshly saved key with one read-only "list models" request, so a typo or an empty
+    /// account shows up now instead of on the first real command.
+    private func verifySavedKey(_ key: String, provider: APIKeyValidator.Provider) {
+        isCheckingKey = true
+        keyStatusIsProblem = false
+        keyStatusNote = "Key saved. Checking it…"
+        Task { @MainActor in
+            let result = await APIKeyValidator.validate(provider: provider, key: key)
+            isCheckingKey = false
+            keyStatusIsProblem = result.isProblem
+            keyStatusNote = result.note
         }
     }
 
@@ -565,204 +806,13 @@ public struct SettingsView: View {
 
     private var voiceAndPrivacyCard: some View {
         card("Listening & Privacy") {
-            HStack {
-                Text("Wake Word")
-                    .font(.subheadline)
-                Spacer()
-                TextField("benson", text: $appState.wakeWord)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 120)
-                    .focused($focusedField, equals: .wakeWord)
-            }
+            wakePhraseRows
 
             PopoverLiveMicRow()
 
-            // Selectable voice transcription engine (persisted across launches)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("Voice Engine")
-                        .font(.subheadline)
-                        .frame(width: 84, alignment: .leading)
-                    Picker("Voice Engine", selection: $appState.sttMode) {
-                        Text(appState.isParakeetInstalled ? "Earlybird + Parakeet ($0)" : "Earlybird (Fast, $0)")
-                            .tag(STTProviderMode.earlybird)
-                        Text("\(appState.parakeetModelChoice.shortName) ($0, Best Offline)")
-                            .tag(STTProviderMode.parakeet)
-                        Text("Apple Speech ($0, Built-in)")
-                            .tag(STTProviderMode.appleLocal)
-                        Text("OpenAI Cloud (Accurate)")
-                            .tag(STTProviderMode.openAI)
-                        Text("Groq Whisper Turbo (Fast Cloud)")
-                            .tag(STTProviderMode.groq)
-                    }
-                    .labelsHidden()
-                }
+            voicePackSummaryRow
 
-                if appState.sttMode == .earlybird || appState.sttMode == .parakeet {
-                    let parakeetName = appState.parakeetModelChoice.shortName
-                    HStack(spacing: 8) {
-                        Text("Parakeet")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 84, alignment: .leading)
-                        Picker("Parakeet Model", selection: $appState.parakeetModelChoice) {
-                            ForEach(ParakeetModelChoice.allCases) { choice in
-                                Text(choice.displayName).tag(choice)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                    }
-                    .help("English (v2) is strictly English-only; Multilingual (Ultra) supports 25 languages")
-
-                    if appState.isParakeetDownloading {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text(appState.parakeetStatusNote.isEmpty
-                                 ? "Installing \(parakeetName) (~630 MB)…"
-                                 : appState.parakeetStatusNote)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                    } else if appState.isParakeetInstalled {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                            Text("\(parakeetName) ready · auto-refines every command ($0 offline, unloads on sleep)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Remove", role: .destructive) {
-                                ParakeetLocalSTT.shared.removeDownloadedModel()
-                            }
-                            .controlSize(.mini)
-                        }
-                    } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles")
-                                .font(.caption2)
-                                .foregroundStyle(.blue)
-                            Text("Recommended: add \(parakeetName) (~630 MB, $0) for ~2.5x better accuracy on casual speech")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Download") {
-                                ParakeetLocalSTT.shared.downloadModel()
-                            }
-                            .controlSize(.mini)
-                        }
-                        if !appState.parakeetStatusNote.isEmpty {
-                            Text(appState.parakeetStatusNote)
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    if !appState.isEarlybirdAvailable {
-                        Text("Earlybird weights missing · using Apple Speech for live trigger")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-                } else if appState.sttMode == .openAI {
-                    if !appState.hasOpenAIKey {
-                        Text("Add an OpenAI API key above (reuses the same key for gpt-4o-mini-transcribe).")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    } else {
-                        Text("Uses gpt-4o-mini-transcribe (~$0.003/min). Only short command clips are sent.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if appState.sttMode == .groq {
-                    keyRow(
-                        label: "Groq Key",
-                        placeholder: "gsk_... (whisper-large-v3-turbo)",
-                        field: .groqKey,
-                        isSaved: appState.hasGroqKey,
-                        input: $groqKeyInput,
-                        onSave: {
-                            let status = KeychainStore.saveWithStatus(groqKeyInput, for: .groq)
-                            if status == errSecSuccess {
-                                groqKeyInput = ""
-                                appState.refreshKeychainStatus()
-                                groqStatusNote = ""
-                                dismissFocus()
-                            } else {
-                                groqStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
-                            }
-                        },
-                        onClear: {
-                            KeychainStore.delete(.groq)
-                            appState.refreshKeychainStatus()
-                            groqStatusNote = ""
-                            dismissFocus()
-                        }
-                    )
-                    if !groqStatusNote.isEmpty {
-                        Text(groqStatusNote)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    } else {
-                        Text("Uses Groq whisper-large-v3-turbo (~150-300 ms, ~$0.04/hr). Only short command clips are sent.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("Uses built-in on-device Apple Speech Recognition (requires Speech permission).")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text("Voice Reply")
-                        .font(.subheadline)
-                        .frame(width: 84, alignment: .leading)
-                    Picker("Voice Reply", selection: $appState.voiceReplyChoice) {
-                        ForEach(DarianVoiceChoice.allCases) { choice in
-                            Text(choice.displayName).tag(choice)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    if appState.voiceReplyChoice != .off {
-                        Button {
-                            DarianTTSPlayer.shared.speak(
-                                "Ready whenever you need me.",
-                                voice: appState.voiceReplyChoice
-                            )
-                        } label: {
-                            Image(systemName: "speaker.wave.2.fill")
-                                .font(.caption)
-                        }
-                        .controlSize(.small)
-                        .help("Preview \(appState.voiceReplyChoice.displayName) voice")
-                    }
-                }
-                if appState.voiceReplyChoice != .off && !DarianTTSPlayer.isInstalled(appState.voiceReplyChoice) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Optional Darian binaries are not bundled. Place them in Resources/Darian and rebuild to enable \(appState.voiceReplyChoice.displayName).")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                        if let url = URL(string: "https://github.com/AustinAWay/Darian-Voice") {
-                            Link("Get Darian", destination: url)
-                                .font(.caption2)
-                        }
-                    }
-                }
-            }
-
-            Toggle(isOn: $appState.backgroundModeEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Background Mode")
-                        .font(.subheadline)
-                    Text("Prefer background AX/scripts & restore your mouse cursor after clicks")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            voiceReplyRows
 
             Divider()
 
@@ -793,6 +843,7 @@ public struct SettingsView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("Stop hiding \(app)")
                                 }
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
@@ -812,6 +863,351 @@ public struct SettingsView: View {
                             .disabled(newBlockedAppInput.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Wake phrase, voice pack summary, voice reply
+
+    private var wakePhraseBinding: Binding<WakePhraseChoice> {
+        Binding(
+            get: {
+                if showCustomWakeField { return .custom }
+                return WakePhraseChoice.from(wakeWord: appState.wakeWord)
+            },
+            set: { choice in
+                switch choice {
+                case .preset(let phrase):
+                    showCustomWakeField = false
+                    appState.wakeWord = phrase
+                case .custom:
+                    // Keep the current phrase until a custom name is typed, so Benson is never left
+                    // with an empty wake word.
+                    customWakeWordDraft = WakePhraseChoice.from(wakeWord: appState.wakeWord) == .custom ? appState.wakeWord : ""
+                    showCustomWakeField = true
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var wakePhraseRows: some View {
+        let presets = VoiceLexicon.active.wake.selectablePhrases
+        let isCustom = showCustomWakeField || WakePhraseChoice.from(wakeWord: appState.wakeWord) == .custom
+        HStack {
+            Text("Wake Phrase")
+                .font(.subheadline)
+            Spacer()
+            Picker("Wake Phrase", selection: wakePhraseBinding) {
+                ForEach(presets, id: \.self) { preset in
+                    Text(WakePhraseChoice.displayName(forPreset: preset)).tag(WakePhraseChoice.preset(preset))
+                }
+                Text("Custom…").tag(WakePhraseChoice.custom)
+            }
+            .labelsHidden()
+            .frame(width: 150)
+            .accessibilityLabel("Wake phrase")
+        }
+        .help("\"Hey Benson\" is harder to trigger by accident than the name alone.")
+        if isCustom {
+            HStack {
+                Text("Custom name")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TextField("for example: Athena", text: $customWakeWordDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 150)
+                    .focused($focusedField, equals: .wakeWord)
+                    .onChange(of: customWakeWordDraft) { _, draft in
+                        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            appState.wakeWord = trimmed
+                        }
+                    }
+                    .onAppear {
+                        if customWakeWordDraft.isEmpty, WakePhraseChoice.from(wakeWord: appState.wakeWord) == .custom {
+                            customWakeWordDraft = appState.wakeWord
+                        }
+                    }
+            }
+            Text("Pick a name of two or more syllables that you do not say often.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// One line on the main view about speech recognition. The engine pickers live under Advanced.
+    @ViewBuilder
+    private var voicePackSummaryRow: some View {
+        let isLocalHybrid = (appState.sttMode == .earlybird || appState.sttMode == .parakeet)
+        if appState.isParakeetDownloading {
+            VStack(alignment: .leading, spacing: 3) {
+                if let fraction = appState.parakeetDownloadFraction {
+                    ProgressView(value: fraction)
+                        .controlSize(.small)
+                        .accessibilityLabel("Voice pack download")
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(appState.parakeetStatusNote.isEmpty ? "Downloading the voice pack…" : appState.parakeetStatusNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Text("Benson already works with the lighter built-in engine and switches over when this finishes.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: (isLocalHybrid && !appState.isParakeetInstalled) ? "sparkles" : "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle((isLocalHybrid && !appState.isParakeetInstalled) ? Color.blue : Color.green)
+                    .accessibilityHidden(true)
+                Text(voicePackSummaryText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if isLocalHybrid && !appState.isParakeetInstalled {
+                    Button("Download") {
+                        ParakeetLocalSTT.shared.downloadModel()
+                    }
+                    .controlSize(.mini)
+                    .help("Download the high-accuracy voice pack (~630 MB, one time)")
+                }
+                Button("Change…") {
+                    showAdvanced = true
+                    showAdvVoice = true
+                }
+                .controlSize(.mini)
+                .help("Speech engine options are under Advanced, Voice & Audio")
+            }
+            if !appState.parakeetStatusNote.isEmpty && !appState.isParakeetInstalled {
+                Text(appState.parakeetStatusNote)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var voicePackSummaryText: String {
+        switch appState.sttMode {
+        case .earlybird, .parakeet:
+            return appState.isParakeetInstalled
+                ? "Speech is recognized on this Mac (\(appState.parakeetModelChoice.shortName) voice pack installed)."
+                : "Speech is recognized on this Mac with the lighter built-in engine. The voice pack (~630 MB) is more accurate."
+        case .appleLocal:
+            return "Speech is recognized on this Mac with Apple Speech."
+        case .openAI:
+            return "Commands are transcribed by OpenAI (short clips only)."
+        case .groq:
+            return "Commands are transcribed by Groq (short clips only)."
+        }
+    }
+
+    /// Voices that can speak with their own engine in this build, plus the current choice.
+    private var selectableVoiceChoices: [DarianVoiceChoice] {
+        var list: [DarianVoiceChoice] = [.off, .system]
+        for choice in [DarianVoiceChoice.pico, .nano, .clear] where DarianTTSPlayer.helperURL(for: choice) != nil {
+            list.append(choice)
+        }
+        if !list.contains(appState.voiceReplyChoice) {
+            list.append(appState.voiceReplyChoice)
+        }
+        return list
+    }
+
+    @ViewBuilder
+    private var voiceReplyRows: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("Voice Reply")
+                    .font(.subheadline)
+                    .frame(width: 84, alignment: .leading)
+                Picker("Voice Reply", selection: $appState.voiceReplyChoice) {
+                    ForEach(selectableVoiceChoices) { choice in
+                        Text(choice.displayName).tag(choice)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Voice reply")
+                if appState.voiceReplyChoice != .off {
+                    Button {
+                        DarianTTSPlayer.shared.speak(
+                            "Ready whenever you need me.",
+                            voice: appState.voiceReplyChoice
+                        )
+                    } label: {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.caption)
+                    }
+                    .controlSize(.small)
+                    .help("Preview the \(appState.voiceReplyChoice.displayName) voice")
+                    .accessibilityLabel("Preview voice")
+                }
+            }
+            if appState.voiceReplyChoice == .system {
+                Text("Uses the macOS system voice. Add an Enhanced or Premium voice in System Settings, Accessibility, Spoken Content for a more natural sound.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if appState.voiceReplyChoice != .off && DarianTTSPlayer.helperURL(for: appState.voiceReplyChoice) == nil {
+                Text("The \(appState.voiceReplyChoice.displayName) voice is not bundled in this build, so Benson speaks with the macOS system voice.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// Speech engine pickers (moved off the main view: most people never need to change them).
+    @ViewBuilder
+    private var advVoiceEngineSection: some View {
+        // Selectable voice transcription engine (persisted across launches)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Voice Engine")
+                    .font(.subheadline)
+                    .frame(width: 84, alignment: .leading)
+                Picker("Voice Engine", selection: $appState.sttMode) {
+                    Text(appState.isParakeetInstalled ? "Earlybird + Parakeet ($0)" : "Earlybird (Fast, $0)")
+                        .tag(STTProviderMode.earlybird)
+                    Text("\(appState.parakeetModelChoice.shortName) ($0, Best Offline)")
+                        .tag(STTProviderMode.parakeet)
+                    Text("Apple Speech ($0, Built-in)")
+                        .tag(STTProviderMode.appleLocal)
+                    Text("OpenAI Cloud (Accurate)")
+                        .tag(STTProviderMode.openAI)
+                    Text("Groq Whisper Turbo (Fast Cloud)")
+                        .tag(STTProviderMode.groq)
+                }
+                .labelsHidden()
+            }
+
+            if appState.sttMode == .earlybird || appState.sttMode == .parakeet {
+                let parakeetName = appState.parakeetModelChoice.shortName
+                HStack(spacing: 8) {
+                    Text("Parakeet")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 84, alignment: .leading)
+                    Picker("Parakeet Model", selection: $appState.parakeetModelChoice) {
+                        ForEach(ParakeetModelChoice.allCases) { choice in
+                            Text(choice.displayName).tag(choice)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+                .help("English (v2) is strictly English-only; Multilingual (Ultra) supports 25 languages")
+
+                if appState.isParakeetDownloading {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let fraction = appState.parakeetDownloadFraction {
+                            ProgressView(value: fraction)
+                                .controlSize(.small)
+                                .accessibilityLabel("Voice pack download")
+                        } else {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(appState.parakeetStatusNote.isEmpty
+                             ? "Installing \(parakeetName) (~630 MB)…"
+                             : appState.parakeetStatusNote)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                } else if appState.isParakeetInstalled {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                        Text("\(parakeetName) ready · refines every command on this Mac ($0). Stays loaded for 5 minutes after the session sleeps.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Remove", role: .destructive) {
+                            ParakeetLocalSTT.shared.removeDownloadedModel()
+                        }
+                        .controlSize(.mini)
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                        Text("Recommended: add \(parakeetName) (~630 MB, $0) for ~2.5x better accuracy on casual speech")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Download") {
+                            ParakeetLocalSTT.shared.downloadModel()
+                        }
+                        .controlSize(.mini)
+                    }
+                    if !appState.parakeetStatusNote.isEmpty {
+                        Text(appState.parakeetStatusNote)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if !appState.isEarlybirdAvailable {
+                    Text("Earlybird weights missing · using Apple Speech for live trigger")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            } else if appState.sttMode == .openAI {
+                if !appState.hasOpenAIKey {
+                    Text("Add an OpenAI API key above (reuses the same key for gpt-4o-mini-transcribe).")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("Uses gpt-4o-mini-transcribe (~$0.003/min). Only short command clips are sent.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else if appState.sttMode == .groq {
+                keyRow(
+                    label: "Groq Key",
+                    placeholder: "gsk_... (whisper-large-v3-turbo)",
+                    field: .groqKey,
+                    isSaved: appState.hasGroqKey,
+                    input: $groqKeyInput,
+                    onSave: {
+                        let status = KeychainStore.saveWithStatus(groqKeyInput, for: .groq)
+                        if status == errSecSuccess {
+                            groqKeyInput = ""
+                            appState.refreshKeychainStatus()
+                            groqStatusNote = ""
+                            dismissFocus()
+                        } else {
+                            groqStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                        }
+                    },
+                    onClear: {
+                        KeychainStore.delete(.groq)
+                        appState.refreshKeychainStatus()
+                        groqStatusNote = ""
+                        dismissFocus()
+                    }
+                )
+                if !groqStatusNote.isEmpty {
+                    Text(groqStatusNote)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("Uses Groq whisper-large-v3-turbo (~150-300 ms, ~$0.04/hr). Only short command clips are sent.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Uses built-in on-device Apple Speech Recognition (requires Speech permission).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -859,6 +1255,22 @@ public struct SettingsView: View {
                     }
                     refreshPermissions()
                 }
+                if !appState.permissions.inputMonitoring {
+                    permButton("Shortcuts", ok: false) {
+                        InputInjector.requestInputMonitoringAccess()
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        InputInjector.shared.startHardwareMonitor()
+                        refreshPermissions()
+                    }
+                }
+            }
+            if !appState.permissions.inputMonitoring {
+                Text("Esc twice and push-to-talk need Input Monitoring (or Accessibility). The command bar shortcut and \(appState.abortHotkey == .doubleEscOnly ? "the Stop button" : "the abort key") work without it.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {
@@ -1001,6 +1413,25 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var advModelGroup: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("Exact Effort")
+                    .frame(width: 84, alignment: .leading)
+                Picker("Exact Effort", selection: $appState.reasoningEffort) {
+                    ForEach(ReasoningEffortLevel.allCases) { level in
+                        Text(level.shortLabel).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Exact effort level")
+            }
+            Text(effortNote)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        Divider()
         advCustomEndpointSection
         Divider()
         advHelperKeysSection
@@ -1260,18 +1691,55 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var advVoiceGroup: some View {
+        advVoiceEngineSection
+
+        Divider()
+
         Toggle("Subtle Sound Chimes", isOn: $appState.enableChimes)
 
-        if appState.voiceReplyChoice != .off {
-            Toggle(isOn: $appState.enableTTSBargeIn) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Interrupt While Speaking")
-                    Text("Cut off Benson mid-reply by speaking (echo cancellation)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+        Toggle(isOn: $appState.enableTTSBargeIn) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Interrupt While Speaking (Beta)")
+                Text(bargeInSubtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .disabled(appState.voiceReplyChoice == .off)
+
+        advMicrophoneSection
+
+        Toggle(isOn: $appState.useLocalAddresseeFilter) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Ignore Side Conversation")
+                Text("Follow-ups that read as talk with someone else are dropped on this Mac. No cloud key needed.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        Toggle(isOn: $appState.requireWakeWordDuringMedia) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Wake Word While Media Plays")
+                Text("While another app plays through the speakers, follow-ups need the wake word. This detects playback, not loudness.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        Toggle(isOn: $appState.pauseListeningWhenLocked) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Pause When Locked or Asleep")
+                Text("Stops listening while the Mac is locked or the display is asleep")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        Divider()
 
         HStack(spacing: 8) {
             Toggle(isOn: $appState.useSileroVAD) {
@@ -1378,8 +1846,70 @@ public struct SettingsView: View {
         }
     }
 
+    /// What the barge-in toggle really does: only "stop" or the wake word interrupt, not any speech.
+    private var bargeInSubtitle: String {
+        if appState.voiceReplyChoice == .off {
+            return "Turn on a voice reply first."
+        }
+        if DarianTTSPlayer.resolvedEngine(for: appState.voiceReplyChoice) == .systemVoice {
+            return "Not available with the system voice, which mutes the mic while it speaks."
+        }
+        return "Say \"stop\" or the wake phrase to cut Benson off mid-reply. Keeps the mic open with echo cancellation; other speech does not interrupt."
+    }
+
+    @ViewBuilder
+    private var advMicrophoneSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text("Microphone")
+                    .frame(width: 84, alignment: .leading)
+                Picker("Microphone", selection: $appState.preferredInputDeviceUID) {
+                    Text("System Default").tag("")
+                    ForEach(inputDevices) { device in
+                        Text(device.name).tag(device.uid)
+                    }
+                    // A saved device that is unplugged stays selectable so the choice is not lost.
+                    if !appState.preferredInputDeviceUID.isEmpty,
+                       !inputDevices.contains(where: { $0.uid == appState.preferredInputDeviceUID }) {
+                        Text("Saved device (not connected)").tag(appState.preferredInputDeviceUID)
+                    }
+                }
+                .labelsHidden()
+                .accessibilityLabel("Microphone")
+                Button {
+                    inputDevices = AudioInputDevices.availableInputs()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .controlSize(.small)
+                .help("Refresh the list of microphones")
+                .accessibilityLabel("Refresh microphones")
+            }
+            Toggle(isOn: $appState.preferBuiltInMicWithBluetooth) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Use Built-in Mic with Bluetooth Headphones")
+                    Text("Keeps AirPods in high-quality playback instead of call mode while Benson listens. Leave off if you use Benson away from the Mac or with the lid closed.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var advAutomationGroup: some View {
+        Toggle(isOn: $appState.backgroundModeEnabled) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Background Mode")
+                    .font(.subheadline)
+                Text("Prefer background AX/scripts & restore your mouse cursor after clicks")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
         Toggle(isOn: $appState.preferActiveWindowCrop) {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Crop Screenshots to Active Window")
@@ -1492,6 +2022,45 @@ public struct SettingsView: View {
             }
             .labelsHidden()
         }
+        HStack(spacing: 8) {
+            Text("Status Pill")
+                .frame(width: 84, alignment: .leading)
+            Picker("Status Pill Position", selection: $appState.statusPillPlacement) {
+                ForEach(StatusPillPlacement.allCases) { placement in
+                    Text(placement.displayName).tag(placement)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("Status pill position")
+        }
+        .help("You can also drag the pill to the left, center or right of the top edge")
+
+        Divider()
+
+        HStack {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Diagnostics")
+                    .font(.subheadline)
+                Text(appState.lastTurnTimingSummary.isEmpty
+                     ? "Stage timings, model versions, settings and recent log. No keys, and what was said is reduced to word counts."
+                     : "Last command: \(appState.lastTurnTimingSummary)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button(diagnosticsCopiedNote ? "Copied!" : "Copy Diagnostics") {
+                DiagnosticsReport.copyToClipboard(from: appState)
+                diagnosticsCopiedNote = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    diagnosticsCopiedNote = false
+                }
+            }
+            .controlSize(.small)
+            .help("Copies a report you can paste into a GitHub issue")
+        }
 
         Divider()
 
@@ -1596,6 +2165,7 @@ public struct SettingsView: View {
         }
         .buttonStyle(.plain)
         .help(ok ? "\(title) granted" : "Click to grant \(title)")
+        .accessibilityLabel(ok ? "\(title) permission granted" : "Grant \(title) permission")
     }
 
     private var sileroVADSubtitle: String {
@@ -1877,6 +2447,14 @@ public struct SettingsView: View {
         if axTrusted {
             InputInjector.shared.startHardwareMonitor()
         }
+        let shortcutsWork = InputInjector.tapShortcutsWork(
+            health: InputInjector.shared.eventTapHealth,
+            hasListenAccess: InputInjector.hasInputMonitoringAccess(),
+            hasAccessibility: axTrusted
+        )
+        if appState.permissions.inputMonitoring != shortcutsWork {
+            appState.permissions.inputMonitoring = shortcutsWork
+        }
         appState.refreshMemoryUsage()
     }
 }
@@ -1902,6 +2480,7 @@ private struct PopoverLiveMicRow: View {
             Image(systemName: "mic.fill")
                 .font(.caption)
                 .foregroundStyle(metrics.micLevel > 0.05 ? .green : .secondary)
+                .accessibilityHidden(true)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.08))

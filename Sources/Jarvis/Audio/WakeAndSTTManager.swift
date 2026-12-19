@@ -1204,7 +1204,7 @@ public final class WakeAndSTTManager {
         let awake = isSessionAwake ?? state.isSessionAwake
         let word = wakeWord ?? state.wakeWord
         let isDormant = isRunning && !awake && !isCommandActive && !isCommittingCommand
-        EarlybirdLocalSTT.shared.setDormantWakeBias(phrase: isDormant ? word : nil)
+        EarlybirdLocalSTT.shared.setDormantWakeBias(phrase: isDormant ? Self.wakeBiasPhrase(for: word) : nil)
     }
     private var liveDictationDeclined = false
     private var liveDictatedWords: [String] = []
@@ -1238,22 +1238,39 @@ public final class WakeAndSTTManager {
     /// Short 16 kHz mono WAV clip of the latest open-session command for optional Gemini Decision 2 audio-tonality triage.
     private var lastCommittedWAVData: Data?
 
-    private nonisolated static let stopWords: Set<String> = ["stop", "abort", "halt", "freeze"]
-    /// Distinct confirmation phrases (excludes casual "yes" / "do it" so background speech/videos can't easily trigger).
-    private static let confirmWords: Set<String> = ["confirm", "confirm action", "approve", "approved", "go ahead"]
-    private static let denyWords: Set<String> = ["cancel", "no", "stop", "abort", "never mind", "deny"]
+    /// Parakeet pass started at the pause. Its text seeds the speculative first-turn draft and is
+    /// reused at commit when nothing more was said, so the refine no longer adds a wait after the endpoint.
+    private struct PauseRefine {
+        let id: Int
+        let sessionGen: Int
+        let task: Task<TranscriptionOutcome, Never>
+    }
+    private var pauseRefine: PauseRefine?
+    private var pauseRefineCounter: Int = 0
+    /// Deferred bare wake ("a benson" with nothing after it): the transcript being watched and its timer.
+    private var pendingBareWakeText: String?
+    private var pendingBareWakeTask: Task<Void, Never>?
+    /// Silence already elapsed when the VAD last reported it (feeds the stage timings at commit).
+    private var lastAcousticSilenceMs: Int = 0
+    /// Set once per mic-failure episode so the user is told once, not on every retry.
+    private var hasReportedMicFailure = false
+    /// When Benson itself last rebuilt the audio graph (voice processing on or off).
+    private var lastSelfReconfigureAt: CFAbsoluteTime = 0
+    /// True once the capture engine has been pinned to a non-default input device.
+    private var hasPinnedInputDevice = false
 
-    /// Words that usually indicate the user paused mid-thought to think of the next clause or target
-    /// (including C5 dangling adjectives/modifiers like "find the best... Marvel video").
-    private nonisolated static let trailingContinuationWords: Set<String> = [
-        "about", "and", "or", "to", "for", "with", "the", "a", "an",
-        "in", "on", "of", "that", "which", "saying", "where", "from", "into", "like", "my",
-        "your", "our", "his", "her", "their", "this", "these", "those", "then", "but", "so", "if", "at", "by",
-        "open", "go", "search", "find", "click", "type", "send", "play", "show", "tell", "check",
-        "best", "top", "latest", "newest", "new", "first", "second", "last", "next", "most",
-        "some", "any", "good", "great", "cheapest", "fastest", "nearest",
-        "uh", "um", "umm", "er", "erm", "hmm"
-    ]
+    // Control words (stop, confirm, deny, sleep, filler, continuation) and the wake and endpoint
+    // constants live in `Resources/Shared/voice-lexicon.json`, loaded through `VoiceLexicon.active`
+    // so the macOS and Windows apps share one copy.
+    private nonisolated static var stopWords: Set<String> { VoiceLexicon.active.stopWords }
+    /// Distinct confirmation phrases (excludes casual "yes" / "do it" so background speech/videos can't easily trigger).
+    private nonisolated static var confirmWords: Set<String> { VoiceLexicon.active.confirmWords }
+    private nonisolated static var denyWords: Set<String> { VoiceLexicon.active.denyWords }
+
+    /// Sentence-final words that mean the speaker paused mid-thought ("and", "of", "the", "um", and
+    /// dangling modifiers like "find the best..."). Pronouns ("this", "that") and verbs ("open",
+    /// "play") are deliberately absent: "what is this" and "explain that" are complete commands.
+    private nonisolated static var trailingContinuationWords: Set<String> { VoiceLexicon.active.continuationWords }
 
     /// Known UI text-input target nouns for live streaming dictation ("type in the chat ...").
     private nonisolated static let liveDictationBoxNouns: Set<String> = [
@@ -1348,7 +1365,116 @@ public final class WakeAndSTTManager {
         return clampedCurrent
     }
 
+    /// Pins the capture engine to the microphone chosen in Settings (or the built-in mic while
+    /// Bluetooth headphones are connected). With no override configured this does nothing at all,
+    /// so the engine keeps following the macOS default input exactly as before.
+    private func applyPreferredInputDevice() {
+        let state = AppState.shared
+        let resolution = AudioInputDevices.resolveLive(
+            preferredUID: state.preferredInputDeviceUID,
+            preferBuiltInWithBluetooth: state.preferBuiltInMicWithBluetooth
+        )
+        let targetID: AudioDeviceID
+        let targetUID: String?
+        let targetName: String
+        switch resolution {
+        case .followSystemDefault:
+            guard hasPinnedInputDevice, let defaultID = AudioInputDevices.defaultInputDeviceID() else {
+                AudioInputDevices.activeOverrideUID = nil
+                return
+            }
+            // Previously pinned: hand the engine back to the system default.
+            targetID = defaultID
+            targetUID = nil
+            targetName = "system default"
+        case .use(let device):
+            targetID = device.deviceID
+            targetUID = device.uid
+            targetName = device.name
+        }
+        guard let unit = audioEngine.inputNode.audioUnit else { return }
+        var deviceID = targetID
+        let status = AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &deviceID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        if status == noErr {
+            let changed = AudioInputDevices.activeOverrideUID != targetUID
+            hasPinnedInputDevice = (targetUID != nil)
+            AudioInputDevices.activeOverrideUID = targetUID
+            if changed {
+                AppState.shared.appendLog("Microphone: \(targetName)")
+            }
+        } else {
+            AudioInputDevices.activeOverrideUID = nil
+            AppState.shared.appendLog("Could not switch microphone to \(targetName) (error \(status)); using the system default")
+        }
+    }
+
+    /// Restarts capture so a changed microphone preference takes effect.
+    public func applyInputDevicePreferenceChange() {
+        guard isRunning else { return }
+        stopListening()
+        if AppState.shared.isWakeListeningEnabled {
+            startListening()
+        }
+    }
+
+    /// Tells the user once per episode that the microphone could not start, instead of only logging it.
+    private func reportMicFailure(_ detail: String) {
+        AppState.shared.micFailureNote = detail
+        guard !hasReportedMicFailure else { return }
+        hasReportedMicFailure = true
+        AppState.shared.recordError("Benson can't hear you. \(detail)")
+        SoundCuePlayer.shared.play(.error)
+        AppState.shared.showReply(
+            "Benson can't hear you. \(detail)",
+            autoHideAfter: 10.0,
+            speak: false,
+            actionLabel: "Retry"
+        ) {
+            WakeAndSTTManager.shared.retryMicrophone()
+        }
+    }
+
+    private func clearMicFailure() {
+        hasReportedMicFailure = false
+        if AppState.shared.micFailureNote != nil {
+            AppState.shared.micFailureNote = nil
+        }
+    }
+
+    /// Tears the capture graph down and starts it again (the "Retry" action after a mic failure).
+    public func retryMicrophone() {
+        hasReportedMicFailure = false
+        stopListening()
+        if AppState.shared.isWakeListeningEnabled {
+            startListening()
+        }
+    }
+
+    /// A configuration-change notification that arrives just after Benson's own voice-processing
+    /// toggle is the echo of that toggle, not a real route change. The engine has already been
+    /// rebuilt and restarted by then, so rebuilding it again would cut the spoken reply mid-sentence.
+    nonisolated static let selfReconfigureDebounceSeconds: Double = 1.5
+
+    nonisolated static func shouldIgnoreConfigurationChange(
+        now: CFAbsoluteTime,
+        lastSelfReconfigureAt: CFAbsoluteTime,
+        engineRunning: Bool,
+        isReconfiguring: Bool
+    ) -> Bool {
+        if isReconfiguring { return true }
+        guard engineRunning, lastSelfReconfigureAt > 0 else { return false }
+        return (now - lastSelfReconfigureAt) < selfReconfigureDebounceSeconds
+    }
+
     private func installAudioEngineTapAndStart() -> AVAudioFormat? {
+        applyPreferredInputDevice()
         let inputNode = audioEngine.inputNode
         var format = inputNode.outputFormat(forBus: 0)
         if format.sampleRate <= 0 || format.channelCount == 0 {
@@ -1396,6 +1522,7 @@ public final class WakeAndSTTManager {
         do {
             audioEngine.prepare()
             try audioEngine.start()
+            clearMicFailure()
             return format
         } catch {
             inputNode.removeTap(onBus: 0)
@@ -1408,14 +1535,43 @@ public final class WakeAndSTTManager {
     /// FaceTime/Zoom/Discord call and switching 48 kHz A2DP -> 8 kHz / 16 kHz HFP) with debounced retries so
     /// Jarvis NEVER goes permanently deaf mid-call!
     private func handleAudioConfigurationChange() {
-        guard AppState.shared.isWakeListeningEnabled, !isReconfiguringForAEC else { return }
+        guard AppState.shared.isWakeListeningEnabled else { return }
+        // The notification is delivered asynchronously, after the voice-processing toggle that
+        // caused it has finished, so a boolean "reconfiguring" flag is already false by then.
+        // A timestamp recognises it as our own echo.
+        if Self.shouldIgnoreConfigurationChange(
+            now: CFAbsoluteTimeGetCurrent(),
+            lastSelfReconfigureAt: lastSelfReconfigureAt,
+            engineRunning: audioEngine.isRunning,
+            isReconfiguring: isReconfiguringForAEC
+        ) {
+            return
+        }
         SpeechEnhancerController.shared.resetDelayAndState()
         routeChangeTask?.cancel()
         routeChangeTask = Task { @MainActor [weak self] in
             let retryDelaysMs: [UInt64] = [250, 450, 800, 1200, 1800]
+            var deferredForReply = false
             for (attempt, delayMs) in retryDelaysMs.enumerated() {
                 try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
                 guard !Task.isCancelled, let self, AppState.shared.isWakeListeningEnabled else { return }
+
+                // Never reset the engine while the shared playback node is mid-reply and capture is
+                // still healthy: that would stop the reply and rebuild the mic tap as the user answers.
+                if self.audioEngine.isRunning,
+                   self.ttsPlayerNode.engine === self.audioEngine,
+                   self.ttsPlayerNode.isPlaying {
+                    deferredForReply = true
+                    continue
+                }
+                // Nothing actually changed: the engine is running on the same input format.
+                if self.audioEngine.isRunning, let active = self.activeInputFormat {
+                    let current = self.audioEngine.inputNode.outputFormat(forBus: 0)
+                    if current.sampleRate == active.sampleRate && current.channelCount == active.channelCount {
+                        return
+                    }
+                }
+                deferredForReply = false
 
                 // Rebuild audio graph & converter cleanly without unloading Earlybird weights from RAM
                 self.audioEngine.inputNode.removeTap(onBus: 0)
@@ -1461,8 +1617,19 @@ public final class WakeAndSTTManager {
                 }
             }
             guard let self else { return }
+            if deferredForReply {
+                // The reply was still playing through every attempt: look again once it has had time to end.
+                self.routeChangeTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.routeChangeTask = nil
+                    self.handleAudioConfigurationChange()
+                }
+                return
+            }
             self.isRunning = false
             AppState.shared.appendLog("Audio route change recovery failed; waiting for next audio change")
+            self.reportMicFailure("The microphone could not start. Another app may be holding it, or no input device is connected.")
         }
     }
 
@@ -1677,6 +1844,9 @@ public final class WakeAndSTTManager {
         baselineTextBeforeCapture = ""
         lastProcessedTranscriptLength = 0
         lastCommittedWAVData = nil
+        invalidatePauseRefine()
+        cancelPendingBareWake()
+        lastAcousticSilenceMs = 0
         requestBox.resetVAD()
         requestBox.setEarlybirdFeed(nil)
         EarlybirdLocalSTT.shared.unloadFromMemory()
@@ -1698,6 +1868,7 @@ public final class WakeAndSTTManager {
         audioEngine.stop()
         if voiceProcessingEnabled || ttsGraphConnected {
             isReconfiguringForAEC = true
+            lastSelfReconfigureAt = CFAbsoluteTimeGetCurrent()
             detachSharedTTSPlayerIfNeeded()
             if audioEngine.inputNode.isVoiceProcessingEnabled {
                 try? audioEngine.inputNode.setVoiceProcessingEnabled(false)
@@ -1870,7 +2041,11 @@ public final class WakeAndSTTManager {
                 }
             } else if !voiceProcessingEnabled {
                 isReconfiguringForAEC = true
-                defer { isReconfiguringForAEC = false }
+                lastSelfReconfigureAt = CFAbsoluteTimeGetCurrent()
+                defer {
+                    isReconfiguringForAEC = false
+                    lastSelfReconfigureAt = CFAbsoluteTimeGetCurrent()
+                }
                 do {
                     audioEngine.inputNode.removeTap(onBus: 0)
                     audioEngine.stop()
@@ -1963,7 +2138,11 @@ public final class WakeAndSTTManager {
         guard voiceProcessingEnabled else { return }
         pendingDisableVoiceProcessing = false
         isReconfiguringForAEC = true
-        defer { isReconfiguringForAEC = false }
+        lastSelfReconfigureAt = CFAbsoluteTimeGetCurrent()
+        defer {
+            isReconfiguringForAEC = false
+            lastSelfReconfigureAt = CFAbsoluteTimeGetCurrent()
+        }
         updateVoiceProcessingDucking(active: false)
         audioEngine.inputNode.removeTap(onBus: 0)
         audioEngine.stop()
@@ -2058,6 +2237,7 @@ public final class WakeAndSTTManager {
         activeCloudRefineID = UUID()
         isCommittingCommand = false
         lastCommittedWAVData = nil
+        invalidatePauseRefine()
         if isCommandActive {
             isCommandActive = false
             isSteeringCapture = false
@@ -2154,23 +2334,42 @@ public final class WakeAndSTTManager {
         return await verifier.enrollSinglePhrase(pcm16k: samples, deviceID: deviceUID)
     }
 
-    /// Auto-sleep open-session listening after 60s of true inactivity (loops safely if Jarvis is still working).
+    /// Auto-sleep open-session listening after 60s of true inactivity (loops safely if Benson is still working).
+    /// The window is shorter in Low Power Mode or under thermal pressure, stays open while a reply
+    /// (often a question) is still on screen, and closes with a soft cue instead of silently.
     public func resetOpenSessionIdleTimer() {
         idleSleepTimer?.cancel()
+        let idleSeconds = VoicePowerPolicy.current.openSessionIdleSeconds(
+            base: VoiceLexicon.active.endpoint.openSessionIdleSeconds
+        )
+        AppState.shared.openSessionDeadline = Date().addingTimeInterval(Double(idleSeconds))
         idleSleepTimer = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(idleSeconds) * 1_000_000_000)
                 guard !Task.isCancelled, let self else { return }
                 let state = AppState.shared
                 guard state.isSessionAwake else { return }
-                if (state.phase == .sleeping || state.phase == .error) && !self.isCommandActive && !JarvisOrchestrator.shared.hasRunningTask {
+                let isIdle = (state.phase == .sleeping || state.phase == .error)
+                    && !self.isCommandActive
+                    && !JarvisOrchestrator.shared.hasRunningTask
+                if isIdle && state.replyText == nil {
                     state.isSessionAwake = false
                     if state.phase == .error { state.phase = .sleeping }
-                    state.appendLog("Open session auto-slept after 60s idle")
+                    SoundCuePlayer.shared.play(.sessionClosed)
+                    state.appendLog("Open session auto-slept after \(idleSeconds)s idle")
                     return
                 }
+                state.openSessionDeadline = Date().addingTimeInterval(Double(idleSeconds))
             }
         }
+    }
+
+    /// Ends the open-mic window right away (the visible indicator's click target).
+    public func endOpenSessionNow() {
+        guard AppState.shared.isSessionAwake, !JarvisOrchestrator.shared.hasRunningTask else { return }
+        idleSleepTimer?.cancel()
+        idleSleepTimer = nil
+        onSleepListening?()
     }
 
     private func beginRecognitionSession() {
@@ -2387,6 +2586,8 @@ public final class WakeAndSTTManager {
     private func handleSpeechResumed() {
         resetSmartTurnPauseState(clearAudio: false)
         hasFiredPerceptionWarmup = false
+        lastAcousticSilenceMs = 0
+        invalidatePauseRefine()
         if hasFiredSpeculativeDraft {
             hasFiredSpeculativeDraft = false
             onSpeculativeDraftCancelled?()
@@ -2437,6 +2638,7 @@ public final class WakeAndSTTManager {
 
     private func handleAcousticSilence(silenceMs: Int) {
         guard isCommandActive, !capturedViaPushToTalk, !latestCommandText.isEmpty else { return }
+        lastAcousticSilenceMs = silenceMs
 
         let now = CFAbsoluteTimeGetCurrent()
         let sinceTextMs = Int((now - lastCommandChangedAt) * 1000.0)
@@ -2445,45 +2647,50 @@ public final class WakeAndSTTManager {
 
         // 0. Zero-LLM-cost Turn-1 Perception Warmup (AX + CDP + Screenshot) on a 220 ms pause
         // so Turn 1 has fresh context READY (~0 ms) the instant Earlybird/Parakeet/Apple commits!
+        let endpointCfg = VoiceLexicon.active.endpoint
+        let engineCfg = usingEarlybird ? endpointCfg.earlybird : endpointCfg.apple
         if !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredPerceptionWarmup && !isTrailing,
-           silenceMs >= 220, sinceTextMs >= 120,
+           silenceMs >= endpointCfg.perceptionWarmupMs, sinceTextMs >= 120,
            wordCount >= 3,
            !Self.looksLikeThirdPersonOrHypothetical(latestCommandText) {
             hasFiredPerceptionWarmup = true
             onPerceptionWarmup?(latestCommandText)
         }
 
-        // 1. Skydive-style Draft-and-Cancel (fires when no post-VAD STT refinement will rewrite rare names)
-        if shouldUseSpeculativeDraft(),
-           !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeDraft && !isTrailing,
-           silenceMs >= (usingEarlybird ? 240 : 260), sinceTextMs >= 130,
-           wordCount >= 4,
-           !Self.looksLikeThirdPersonOrHypothetical(latestCommandText) {
-            hasFiredSpeculativeDraft = true
+        // 1. Skydive-style Draft-and-Cancel. Without a post-VAD refiner the live transcript is final,
+        // so the draft starts on it directly. With Parakeet installed the pause audio is refined
+        // first and the draft starts on that text, which is also reused at commit (see `startPauseRefine`).
+        let draftEligible = !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeDraft && !isTrailing
+            && silenceMs >= engineCfg.speculativeDraftMs && sinceTextMs >= 130
+            && wordCount >= 4
+            && !Self.looksLikeThirdPersonOrHypothetical(latestCommandText)
+            && !VoicePowerPolicy.current.isConstrained
+        if draftEligible {
             let fromOpen = !capturedViaWakeWord && !capturedViaManualTrigger && AppState.shared.isSessionAwake
-            onSpeculativeDraftReady?(latestCommandText, fromOpen)
+            if shouldUseSpeculativeDraft() {
+                hasFiredSpeculativeDraft = true
+                onSpeculativeDraftReady?(latestCommandText, fromOpen)
+            } else if shouldUsePauseRefine() {
+                hasFiredSpeculativeDraft = true
+                startPauseRefine(fromOpenSession: fromOpen)
+            }
         }
 
         // 2. Prosodic Acoustic VAD endpointing:
         // - Pure live scroll resets ultra-fast (240 ms) so follow-up "more / up" works back-to-back seamlessly!
         // - Earlybird-29M is already −90 ms ahead -> ultra-snappy 320 ms on complete >=4-word commands!
         // - Generous 2200 ms on trailing connectors/fillers ("and", "of", "uh", "um") so we never cut mid-thought
-        var targetSilenceMs: Int
-        if isLiveScrollingPure && liveScrolledStepCount > 0 {
-            targetSilenceMs = 240
-        } else if isSteeringCapture {
-            targetSilenceMs = isTrailing ? 1800 : (wordCount <= 2 ? 620 : 440)
-        } else if isLiveDictating {
-            targetSilenceMs = usingEarlybird ? 600 : 720
-        } else if isTrailing {
-            targetSilenceMs = 2200
-        } else if wordCount <= 2 {
-            targetSilenceMs = usingEarlybird ? 700 : 820
-        } else if wordCount == 3 {
-            targetSilenceMs = usingEarlybird ? 540 : 680
-        } else {
-            targetSilenceMs = usingEarlybird ? 460 : 480
-        }
+        // Complete, safe instant commands ("open YouTube", "next tab") commit after ~300 ms; other
+        // one or two word fragments keep the longer wait because they are usually unfinished.
+        var targetSilenceMs = VoiceEndpointPolicy.targetSilenceMs(
+            for: latestCommandText,
+            context: VoiceEndpointPolicy.Context(
+                usingEarlybird: usingEarlybird,
+                isSteering: isSteeringCapture,
+                isLiveDictating: isLiveDictating,
+                isPureLiveScroll: isLiveScrollingPure && liveScrolledStepCount > 0
+            )
+        )
 
         // Optional CoreML Smart Turn v3.2 prosodic end-of-turn detector (runs at most once per pause).
         if SmartTurnController.shared.isReadyForInference,
@@ -2521,7 +2728,7 @@ public final class WakeAndSTTManager {
             }
         }
 
-        let minSinceTextMs = (isLiveScrollingPure && liveScrolledStepCount > 0) ? 80 : (usingEarlybird ? 120 : 160)
+        let minSinceTextMs = (isLiveScrollingPure && liveScrolledStepCount > 0) ? 80 : engineCfg.minSinceTextMs
         let smartTurnElapsedMs = (smartTurnTask != nil && smartTurnStartedAt > 0)
             ? Int((now - smartTurnStartedAt) * 1000.0)
             : 0
@@ -2553,6 +2760,126 @@ public final class WakeAndSTTManager {
             // Allow 150 ms for flushed tokens to arrive (aborted automatically if user resumes speaking!)
             resetSilenceCommitTimer(ms: 150)
         }
+    }
+
+    // MARK: - Pause refine (speculative draft with Parakeet installed)
+
+    /// True when the recommended setup (Earlybird or Apple live transcript + Parakeet refine) is active,
+    /// where the draft must wait for refined text because Parakeet may rewrite names.
+    private func shouldUsePauseRefine() -> Bool {
+        let mode = AppState.shared.sttMode
+        guard mode == .earlybird || mode == .parakeet else { return false }
+        return AppState.shared.isParakeetInstalled && ParakeetLocalSTT.isModelDownloaded()
+    }
+
+    /// Runs Parakeet on the audio so far as soon as the speaker pauses. When it returns, the
+    /// speculative draft starts on the refined text; at commit the same result is reused.
+    private func startPauseRefine(fromOpenSession: Bool) {
+        let pcm = requestBox.snapshotCommandAudio()
+        guard pcm.count >= 4_800 else { return }
+        let wakeWord = AppState.shared.wakeWord
+        let wasWake = capturedViaWakeWord
+        let ctx = currentSTTContext(wakeWord: wakeWord)
+        let liveText = latestCommandText
+        let memorySnippet = ctx.memorySnippet
+        let frontmostApp = ctx.frontmostApp
+        let extraTerms = ctx.extraTerms
+        pauseRefine?.task.cancel()
+        pauseRefineCounter &+= 1
+        let id = pauseRefineCounter
+        let gen = sessionGeneration
+        let task = Task<TranscriptionOutcome, Never> {
+            await ParakeetLocalSTT.shared.transcribeOutcome(
+                pcm16k: pcm,
+                wakeWord: wakeWord,
+                capturedViaWakeWord: wasWake,
+                memorySnippet: memorySnippet,
+                frontmostApp: frontmostApp,
+                extraTerms: extraTerms
+            )
+        }
+        pauseRefine = PauseRefine(id: id, sessionGen: gen, task: task)
+        Task { @MainActor [weak self] in
+            let outcome = await task.value
+            // Still the same pause: nothing resumed, nothing committed, nothing replaced this pass.
+            guard let self, let current = self.pauseRefine, current.id == id,
+                  self.isCommandActive, self.sessionGeneration == gen, self.hasFiredSpeculativeDraft else { return }
+            guard case .text(let refined, _) = outcome else { return }
+            let draftText = Self.selectBestRefinedTranscript(apple: liveText, refined: refined).text
+            guard !draftText.isEmpty else { return }
+            self.onSpeculativeDraftReady?(draftText, fromOpenSession)
+        }
+    }
+
+    private func invalidatePauseRefine() {
+        pauseRefine?.task.cancel()
+        pauseRefine = nil
+    }
+
+    /// Hands the pause-time Parakeet pass to the commit path when the utterance has not changed since.
+    private func takePauseRefineForCommit() -> Task<TranscriptionOutcome, Never>? {
+        defer { pauseRefine = nil }
+        guard let current = pauseRefine, current.sessionGen == sessionGeneration, hasFiredSpeculativeDraft else {
+            pauseRefine?.task.cancel()
+            return nil
+        }
+        return current.task
+    }
+
+    // MARK: - Dormant bare wake ("a benson" with nothing after it)
+
+    private func scheduleBareWakeIfQuiet(transcript: String) {
+        let key = Self.normalizeForTimerComparison(transcript)
+        if pendingBareWakeText == key, pendingBareWakeTask != nil { return }
+        pendingBareWakeTask?.cancel()
+        pendingBareWakeText = key
+        let delayMs = UInt64(max(100, VoiceLexicon.active.wake.ambiguousBareWakeDelayMs))
+        let gen = sessionGeneration
+        pendingBareWakeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, let self, self.isRunning, self.sessionGeneration == gen,
+                  self.pendingBareWakeText == key, !self.isCommandActive, !AppState.shared.isSessionAwake else {
+                return
+            }
+            self.pendingBareWakeTask = nil
+            self.pendingBareWakeText = nil
+            AppState.shared.isSessionAwake = true
+            self.resetOpenSessionIdleTimer()
+            self.activateCommandCapture(
+                initialCommand: "",
+                asSteering: false,
+                viaWakeWord: true,
+                manualTrigger: false,
+                baseline: transcript
+            )
+        }
+    }
+
+    private func cancelPendingBareWake() {
+        pendingBareWakeTask?.cancel()
+        pendingBareWakeTask = nil
+        pendingBareWakeText = nil
+    }
+
+    /// Voice ID is enrolled and this capture never used the wake word, a hotkey or push-to-talk:
+    /// nothing may act on it until the speaker has been verified at commit.
+    private var requiresVerificationBeforeLiveActions: Bool {
+        SpeakerVerifierController.shared.isReadyForVerification
+            && !capturedViaWakeWord && !capturedViaManualTrigger && !capturedViaPushToTalk
+    }
+
+    /// Opt-in: while another app plays audio through the speakers and echo cancellation is off,
+    /// follow-ups need the wake word, because the mic cannot tell the user from the media.
+    private func isOpenMicHeldForMedia() -> Bool {
+        let state = AppState.shared
+        guard state.requireWakeWordDuringMedia else {
+            if state.isOpenMicHeldForMedia { state.isOpenMicHeldForMedia = false }
+            return false
+        }
+        let held = !SpeechEnhancerController.shared.isActiveForAudioPath
+            && SystemMediaActivity.isLikelyPlayingThroughSpeakers()
+        if state.isOpenMicHeldForMedia != held { state.isOpenMicHeldForMedia = held }
+        return held
     }
 
     // MARK: - Live Transcript Handling
@@ -2592,32 +2919,34 @@ public final class WakeAndSTTManager {
             }
             if Self.matchesAnyPhrase(in: tailText, phrases: Self.confirmWords) {
                 lastProcessedTranscriptLength = lower.count
+                // With Voice ID enrolled, a spoken approval is only accepted from the enrolled voice,
+                // however short it is. A clip too short to verify must be repeated or clicked.
                 if SpeakerVerifierController.shared.isReadyForVerification {
                     let recentPCM = requestBox.snapshotConfirmationAudio(maxSeconds: 4.0)
-                    let minSamples = Int(SpeakerVerifierController.minimumEnforceDurationSeconds * Double(SpeakerVerifierController.sampleRate))
-                    if recentPCM.count >= minSamples {
-                        let deviceUID = SpeakerVerifierController.currentDefaultInputDeviceUID()
-                        let expectedConfirmation = appState.pendingConfirmation
-                        confirmationVerifyTask?.cancel()
-                        confirmationVerifyTask = Task { @MainActor [weak self] in
-                            let check = await SpeakerVerifierController.shared.verify(pcm16k: recentPCM, deviceID: deviceUID)
-                            guard !Task.isCancelled,
-                                  let self,
-                                  AppState.shared.phase == .confirming,
-                                  AppState.shared.pendingConfirmation == expectedConfirmation else {
-                                return
-                            }
-                            self.confirmationVerifyTask = nil
-                            if !check.accepted {
-                                AppState.shared.appendLog("Speaker ID rejected confirmation (score=\(String(format: "%.2f", check.score ?? 0)))")
-                                self.requestBox.markConfirmationStart()
-                                return
-                            }
-                            self.onConfirmationDecision?(true)
+                    let deviceUID = SpeakerVerifierController.currentDefaultInputDeviceUID()
+                    let expectedConfirmation = appState.pendingConfirmation
+                    confirmationVerifyTask?.cancel()
+                    confirmationVerifyTask = Task { @MainActor [weak self] in
+                        let check = await SpeakerVerifierController.shared.verifyForApproval(pcm16k: recentPCM, deviceID: deviceUID)
+                        guard !Task.isCancelled,
+                              let self,
+                              AppState.shared.phase == .confirming,
+                              AppState.shared.pendingConfirmation == expectedConfirmation else {
+                            return
                         }
-                        beginRecognitionSession()
-                        return
+                        self.confirmationVerifyTask = nil
+                        switch check {
+                        case .accepted, .unavailable:
+                            self.onConfirmationDecision?(true)
+                        case .rejected(let score):
+                            AppState.shared.appendLog("Speaker ID rejected confirmation (score=\(String(format: "%.2f", score)))")
+                            self.requestBox.markConfirmationStart()
+                        case .tooShort:
+                            AppState.shared.appendLog("Voice ID could not verify that approval. Say \"confirm\" again or click Confirm.")
+                        }
                     }
+                    beginRecognitionSession()
+                    return
                 }
                 onConfirmationDecision?(true)
                 beginRecognitionSession()
@@ -2630,7 +2959,7 @@ public final class WakeAndSTTManager {
         // cut Jarvis off mid-sentence ONLY with an explicit "stop" or wake word (never casual 3-word speaker echo!).
         if isTTSBargeInActive && DarianTTSPlayer.shared.isSpeaking && !tailText.isEmpty {
             let bargeStop = Self.isExplicitStopIntent(tailText, wakeWord: appState.wakeWord)
-            let bargeWake = Self.extractAfterWakeWord(in: fullText, wakeWord: appState.wakeWord) != nil
+            let bargeWake = Self.extractAfterWakeWord(in: fullText, wakeWord: appState.wakeWord, requireDirectAddress: true) != nil
             if bargeStop || bargeWake {
                 // Defer AEC teardown and skip VAD/STT stream resets when interrupting TTS with a wake command
                 // (since step 4 hasn't flipped `isCommandActive = true` yet on this transcript tick).
@@ -2695,7 +3024,7 @@ public final class WakeAndSTTManager {
                     lastNormalizedCommand = ""
                     lastCommandChangedAt = CFAbsoluteTimeGetCurrent()
                     SoundCuePlayer.shared.play(.wake)
-                    resetSilenceCommitTimer(ms: 3800)
+                    resetSilenceCommitTimer(ms: UInt64(max(500, VoiceLexicon.active.endpoint.emptyWakeListenMs)))
                     return
                 }
             }
@@ -2731,6 +3060,7 @@ public final class WakeAndSTTManager {
                         if hasSentEndAudioFlush {
                             hasSentEndAudioFlush = false
                         }
+                        invalidatePauseRefine()
                         if hasFiredSpeculativeDraft {
                             hasFiredSpeculativeDraft = false
                             onSpeculativeDraftCancelled?()
@@ -2748,12 +3078,13 @@ public final class WakeAndSTTManager {
                 }
 
                 // Instant 0ms live-partial scrolling ("scroll down ... more ... more ... up") — fires AS you speak!
-                if !isSteeringCapture && !isLiveDictating {
+                if !isSteeringCapture && !isLiveDictating && !requiresVerificationBeforeLiveActions {
                     processLiveScrollPartial(cmd, fullText: fullText)
                 }
 
                 // Skydive-style mid-speech pre-launch for apps/websites (only when multi-word continuation is confident)
                 if !isSteeringCapture && !isLiveDictating && !isLiveScrollingPure && !hasFiredSpeculativeTarget,
+                   !requiresVerificationBeforeLiveActions,
                    Self.isEarlybirdConfidentForSpeculativePreOpen(latestEarlybirdUpdate),
                    let target = Self.extractSpeculativeTarget(from: cmd) {
                     hasFiredSpeculativeTarget = true
@@ -2773,8 +3104,25 @@ public final class WakeAndSTTManager {
             return
         }
 
-        // 4. Wake-word detection ("Jarvis" enters Active Open Session so you don't have to keep repeating it!)
-        if let afterWake = Self.extractAfterWakeWord(in: fullText, wakeWord: appState.wakeWord) {
+        // 4. Wake-word detection (the wake word opens an Active Open Session so it need not be repeated).
+        // While dormant, only direct address wakes Benson ("Benson, open ...", "hey Benson"). A mention
+        // ("the Benson team", "I told Benson", "Detective Benson") never does.
+        let wakeDecision: DormantWakeDecision
+        if appState.isSessionAwake {
+            wakeDecision = Self.extractAfterWakeWord(in: fullText, wakeWord: appState.wakeWord, requireDirectAddress: true)
+                .map { DormantWakeDecision.direct(command: $0) } ?? .none
+        } else {
+            wakeDecision = Self.classifyDormantWake(in: fullText, wakeWord: appState.wakeWord)
+        }
+        if wakeDecision == .ambiguousBare {
+            // "a benson" and nothing more: wake only if no further words arrive.
+            if !Self.looksLikeThirdPersonOrHypothetical(fullText) {
+                scheduleBareWakeIfQuiet(transcript: fullText)
+            }
+            return
+        }
+        cancelPendingBareWake()
+        if case .direct(let afterWake) = wakeDecision {
             if Self.looksLikeThirdPersonOrHypothetical(fullText) {
                 if !appState.isSessionAwake {
                     // Stay dormant — ignore third-person/hypothetical talk mentioning the wake word!
@@ -2818,14 +3166,17 @@ public final class WakeAndSTTManager {
         //      WITHOUT cancelling the running job or requiring you to repeat the wake word!
         let cleanOpenTail = tailText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         let allowShortScrollCue = isInScrollFlow && cleanOpenTail == "up"
+        // "no" and "ok" are two letters: accepted only as answers to a question Benson is showing.
+        let allowShortAnswer = ShortAnswerWindow.isOpenNow && ShortAnswerWindow.isShortAnswer(cleanOpenTail)
         if appState.isSessionAwake,
            !isCommittingCommand,
            cloudRefineTask == nil,
            appState.phase != .confirming,
            !DarianTTSPlayer.shared.isSpeaking,
-           !tailText.isEmpty {
+           !tailText.isEmpty,
+           !isOpenMicHeldForMedia() {
             if appState.phase == .sleeping && !JarvisOrchestrator.shared.hasRunningTask {
-                if tailText.count >= 3 || allowShortScrollCue {
+                if tailText.count >= 3 || allowShortScrollCue || allowShortAnswer {
                     activateCommandCapture(
                         initialCommand: fullText,
                         asSteering: false,
@@ -3019,6 +3370,9 @@ public final class WakeAndSTTManager {
         isSteeringCapture = asSteering
         capturedViaWakeWord = viaWakeWord
         capturedViaManualTrigger = manualTrigger
+        lastAcousticSilenceMs = 0
+        invalidatePauseRefine()
+        cancelPendingBareWake()
         hasFiredSpeculativeTarget = false
         hasFiredSpeculativeDraft = false
         hasFiredPerceptionWarmup = false
@@ -3048,10 +3402,11 @@ public final class WakeAndSTTManager {
 
         if !asSteering, !latestCommandText.isEmpty {
             processLiveDictationPartial(latestCommandText, isFinal: false)
-            if !isLiveDictating {
+            if !isLiveDictating && !requiresVerificationBeforeLiveActions {
                 processLiveScrollPartial(latestCommandText, fullText: baseline.isEmpty ? latestCommandText : baseline)
             }
-            if !isLiveDictating && !isLiveScrollingPure, let target = Self.extractSpeculativeTarget(from: latestCommandText) {
+            if !isLiveDictating && !isLiveScrollingPure, !requiresVerificationBeforeLiveActions,
+               let target = Self.extractSpeculativeTarget(from: latestCommandText) {
                 hasFiredSpeculativeTarget = true
                 onSpeculativeTarget?(target)
             }
@@ -3070,7 +3425,9 @@ public final class WakeAndSTTManager {
             StatusPillController.shared.syncNow(appState: AppState.shared)
         }
 
-        let waitMs: UInt64 = latestCommandText.isEmpty ? 3800 : Self.recommendedSilenceMs(for: latestCommandText)
+        let waitMs: UInt64 = latestCommandText.isEmpty
+            ? UInt64(max(500, VoiceLexicon.active.endpoint.emptyWakeListenMs))
+            : Self.recommendedSilenceMs(for: latestCommandText)
         resetSilenceCommitTimer(ms: waitMs)
     }
 
@@ -3084,8 +3441,14 @@ public final class WakeAndSTTManager {
         }
     }
 
-    private func dispatchFinalText(_ text: String, openSession: Bool, pttMode: PushToTalkMode?) {
+    private func dispatchFinalText(
+        _ text: String,
+        openSession: Bool,
+        pttMode: PushToTalkMode?,
+        sttBackend: String = "live"
+    ) {
         if pttMode == .smartDictation {
+            StageTimingRecorder.shared.discardActiveTurn()
             let cleaned = SmartDictationCleaner.clean(text)
             if !JarvisOrchestrator.shared.hasRunningTask {
                 AppState.shared.phase = .sleeping
@@ -3094,12 +3457,60 @@ public final class WakeAndSTTManager {
             guard !cleaned.isEmpty else { return }
             AppState.shared.appendLog("STT (Smart Dictation): \(cleaned)")
             self.onSmartDictationReady?(cleaned)
-        } else {
-            self.onCommandReady?(text, openSession)
+            return
         }
+        // Local "was that meant for me" check: open-mic speech that never used the wake word and
+        // reads as conversation with someone else is dropped here, with no cloud key involved.
+        if openSession, Self.shouldDropOpenMicCommand(text, filterEnabled: AppState.shared.useLocalAddresseeFilter) {
+            AppState.shared.appendLog("Open mic: ignored side conversation (say \"\(AppState.shared.wakeWord)\" to address Benson)")
+            StageTimingRecorder.shared.discardActiveTurn()
+            resetPhaseToSleepingIfIdle()
+            return
+        }
+        StageTimingRecorder.shared.mark(
+            .sttDone,
+            backend: sttBackend,
+            wordCount: text.split(whereSeparator: { $0.isWhitespace }).count
+        )
+        StageTimingRecorder.shared.mark(.dispatch)
+        AppState.shared.noteHeardCommand(text)
+        ShortAnswerWindow.close()
+        lastOwnCommandHandedOffAt = CFAbsoluteTimeGetCurrent()
+        self.onCommandReady?(text, openSession)
     }
 
+    /// Pure decision for the open-mic command filter (answers to Benson's own question always pass).
+    nonisolated static func shouldDropOpenMicCommand(
+        _ text: String,
+        filterEnabled: Bool,
+        answerWindowOpen: Bool = ShortAnswerWindow.isOpenNow
+    ) -> Bool {
+        guard filterEnabled else { return false }
+        if answerWindowOpen && ShortAnswerWindow.isShortAnswer(text) { return false }
+        return OpenMicAddressee.assess(text) == .sideChatter
+    }
+
+    /// Mid-task steering from the open mic must read as addressed to Benson, because a stray
+    /// sentence from someone else would otherwise halt the running job.
+    private func deliverSteeringNote(_ note: String, fromOpenSession: Bool) {
+        let sinceOwnCommand: Double? = lastOwnCommandHandedOffAt > 0
+            ? CFAbsoluteTimeGetCurrent() - lastOwnCommandHandedOffAt
+            : nil
+        if fromOpenSession, AppState.shared.useLocalAddresseeFilter,
+           !OpenMicAddressee.allowsSteering(note, secondsSinceOwnCommand: sinceOwnCommand) {
+            AppState.shared.appendLog("Mid-task: ignored speech not addressed to Benson (say \"\(AppState.shared.wakeWord)\" to steer)")
+            return
+        }
+        lastOwnCommandHandedOffAt = CFAbsoluteTimeGetCurrent()
+        AppState.shared.noteHeardCommand(note)
+        onSteeringNote?(note, fromOpenSession)
+    }
+
+    /// When the user's last command or accepted steering note was handed to the orchestrator.
+    private var lastOwnCommandHandedOffAt: CFAbsoluteTime = 0
+
     private func resetPhaseToSleepingIfIdle() {
+        StageTimingRecorder.shared.discardActiveTurn()
         if !JarvisOrchestrator.shared.hasRunningTask &&
            (AppState.shared.phase == .listening || AppState.shared.phase == .thinking) {
             AppState.shared.phase = .sleeping
@@ -3193,6 +3604,17 @@ public final class WakeAndSTTManager {
         isSteeringCapture = false
         let cmd = latestCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
         latestCommandText = ""
+        // Stage timings measure from the moment speech actually ended, so the endpoint wait is included.
+        let silenceAtCommitMs: Int = {
+            if wasPTT { return 0 }
+            if lastAcousticSilenceMs > 0 { return lastAcousticSilenceMs }
+            guard lastCommandChangedAt > 0 else { return 0 }
+            return min(4_000, max(0, Int((CFAbsoluteTimeGetCurrent() - lastCommandChangedAt) * 1000.0)))
+        }()
+        lastAcousticSilenceMs = 0
+        // The Parakeet pass started at the pause is reused when nothing more was said since.
+        let prestartedPauseRefine = takePauseRefineForCommit()
+        cancelPendingBareWake()
 
         // Capture PCM & Earlybird state BEFORE resetting recognition session!
         // Grab audio whenever post-VAD STT refinement, Hybrid Earlybird fallback, Gemini Decision 2 triage,
@@ -3228,6 +3650,7 @@ public final class WakeAndSTTManager {
 
         // If instant live-partial scrolling already handled this entire utterance, finish at 0ms ($0, no Parakeet/LLM)!
         if wasPureLiveScroll {
+            prestartedPauseRefine?.cancel()
             if !JarvisOrchestrator.shared.hasRunningTask && AppState.shared.phase == .listening {
                 AppState.shared.phase = .sleeping
             }
@@ -3241,6 +3664,7 @@ public final class WakeAndSTTManager {
 
         // If live streaming dictation handled this utterance, flush the final held word and finish ($0, 0ms LLM!)
         if wasLiveDictating {
+            prestartedPauseRefine?.cancel()
             if let match = Self.parseLiveDictation(from: cmd) {
                 let words = match.body.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                 let diff = Self.liveDictationSuffixWords(committed: liveDictatedWords, updated: words, commitLimit: words.count)
@@ -3265,6 +3689,7 @@ public final class WakeAndSTTManager {
         }
 
         guard !cmd.isEmpty || allowEarlybirdEmptyPTT else {
+            prestartedPauseRefine?.cancel()
             // NEVER overwrite `.thinking`/`.acting`/`.confirming` of a running task when an idle/empty capture expires!
             if !steering && AppState.shared.phase == .listening && !JarvisOrchestrator.shared.hasRunningTask {
                 AppState.shared.phase = .sleeping
@@ -3276,6 +3701,7 @@ public final class WakeAndSTTManager {
 
         // Instant 0ms dormant sleep ("sleep", "go to sleep", "stop listening", "go dormant") — never waits on STT or LLM!
         if !steering && Self.isDirectSleepCommand(cmd, wakeWord: AppState.shared.wakeWord) {
+            prestartedPauseRefine?.cancel()
             lastLiveScrollDirection = nil
             lastLiveScrollAt = 0
             onSleepListening?()
@@ -3285,6 +3711,18 @@ public final class WakeAndSTTManager {
 
         if AppState.shared.isSessionAwake {
             resetOpenSessionIdleTimer()
+        }
+
+        if steering {
+            prestartedPauseRefine?.cancel()
+        } else {
+            let timingSource = wasPTT ? "ptt" : (wasManual ? "manual" : (wasWakeCaptured ? "wake" : "open"))
+            StageTimingRecorder.shared.beginTurn(
+                source: timingSource,
+                wordCount: cmd.split(whereSeparator: { $0.isWhitespace }).count,
+                silenceMsAlreadyElapsed: silenceAtCommitMs
+            )
+            StageTimingRecorder.shared.mark(.commit)
         }
 
         // Reset modern SpeechAnalyzer buffer BEFORE dispatching so stale utterance tails never leak into the next turn
@@ -3297,13 +3735,15 @@ public final class WakeAndSTTManager {
         let speakerDeviceUID = (speakerReady && !pcmSnapshot.isEmpty)
             ? SpeakerVerifierController.currentDefaultInputDeviceUID()
             : "default"
+        // Once Voice ID is enrolled, every open-mic utterance that can be embedded is verified,
+        // short ones included. Push-to-talk and manual triggers are physical, and anyone may say "stop".
         let shouldVerifySpeaker = speakerReady
             && !pcmSnapshot.isEmpty
-            && SpeakerVerifierController.shouldEnforce(
-                speechDurationSeconds: Double(pcmSnapshot.count) / 16_000.0,
+            && SpeakerVerifierController.shouldEnforceOpenMic(
+                clipSeconds: Double(pcmSnapshot.count) / 16_000.0,
                 isPTT: wasPTT,
                 isManual: wasManual,
-                isStopOrScroll: wasPureLiveScroll || Self.isExplicitStopIntent(cmd, wakeWord: wakeWord)
+                isStop: Self.isExplicitStopIntent(cmd, wakeWord: wakeWord)
             )
         let speakerVerifyTask: Task<(accepted: Bool, score: Float?), Never>? = shouldVerifySpeaker
             ? Task { await SpeakerVerifierController.shared.verify(pcm16k: pcmSnapshot, deviceID: speakerDeviceUID) }
@@ -3368,7 +3808,7 @@ public final class WakeAndSTTManager {
                     AppState.shared.appendLog("STT (steer): \(finalNote)")
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.onSteeringNote?(finalNote, fromOpenSession)
+                    self.deliverSteeringNote(finalNote, fromOpenSession: fromOpenSession)
                 }
             } else if let verifyTask = speakerVerifyTask {
                 steeringRefineTask?.cancel()
@@ -3382,13 +3822,13 @@ public final class WakeAndSTTManager {
                     AppState.shared.appendLog("STT (steer): \(cmd)")
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.onSteeringNote?(cmd, fromOpenSession)
+                    self.deliverSteeringNote(cmd, fromOpenSession: fromOpenSession)
                 }
             } else {
                 AppState.shared.appendLog("STT (steer): \(cmd)")
                 lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
-                onSteeringNote?(cmd, fromOpenSession)
+                deliverSteeringNote(cmd, fromOpenSession: fromOpenSession)
             }
         } else if usedEarlybird {
             // Hybrid Earlybird-29M + Confidence-Gated Parakeet:
@@ -3402,6 +3842,8 @@ public final class WakeAndSTTManager {
                 && Self.isTrivialOpenSessionNoise(cmd, wakeWord: wakeWord)
             if isTentativeOpenNoise && cachedMinConf >= 0.90 {
                 speakerVerifyTask?.cancel()
+                prestartedPauseRefine?.cancel()
+                StageTimingRecorder.shared.discardActiveTurn()
                 beginRecognitionSession()
                 resetPhaseToSleepingIfIdle()
                 return
@@ -3466,18 +3908,25 @@ public final class WakeAndSTTManager {
                         return (outcome, choice.mode.shortLabel)
                     }
                 }
-                let speculativeParakeetTask: Task<TranscriptionOutcome, Never>? = cachedWantsParakeet
-                    ? Task {
-                        await ParakeetLocalSTT.shared.transcribeOutcome(
-                            pcm16k: pcmSnapshot,
-                            wakeWord: wakeWord,
-                            capturedViaWakeWord: wasWakeCaptured,
-                            memorySnippet: sttCtx.memorySnippet,
-                            frontmostApp: sttCtx.frontmostApp,
-                            extraTerms: sttCtx.extraTerms
-                        )
-                    }
-                    : nil
+                let speculativeParakeetTask: Task<TranscriptionOutcome, Never>?
+                if cachedWantsParakeet, let prestarted = prestartedPauseRefine {
+                    // Already running (or finished) on this exact utterance since the pause.
+                    speculativeParakeetTask = prestarted
+                } else {
+                    prestartedPauseRefine?.cancel()
+                    speculativeParakeetTask = cachedWantsParakeet
+                        ? Task {
+                            await ParakeetLocalSTT.shared.transcribeOutcome(
+                                pcm16k: pcmSnapshot,
+                                wakeWord: wakeWord,
+                                capturedViaWakeWord: wasWakeCaptured,
+                                memorySnippet: sttCtx.memorySnippet,
+                                frontmostApp: sttCtx.frontmostApp,
+                                extraTerms: sttCtx.extraTerms
+                            )
+                        }
+                        : nil
+                }
                 defer {
                     speculativeCloudTask?.cancel()
                     speculativeParakeetTask?.cancel()
@@ -3636,7 +4085,12 @@ public final class WakeAndSTTManager {
                     }
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.dispatchFinalText(chosen.text, openSession: fromOpenSession, pttMode: activePTTMode)
+                    self.dispatchFinalText(
+                        chosen.text,
+                        openSession: fromOpenSession,
+                        pttMode: activePTTMode,
+                        sttBackend: chosen.usedRefined ? r.label : "Earlybird"
+                    )
                 } else {
                     guard !Task.isCancelled, self.activeCloudRefineID == refineID else { return }
                     let resolvedWordCount = resolvedCmd.split(whereSeparator: { $0.isWhitespace }).count
@@ -3672,7 +4126,7 @@ public final class WakeAndSTTManager {
                     }
                     self.lastCommittedWAVData = wavForDecision
                     adaptSpeakerIfEligible()
-                    self.dispatchFinalText(resolvedCmd, openSession: fromOpenSession, pttMode: activePTTMode)
+                    self.dispatchFinalText(resolvedCmd, openSession: fromOpenSession, pttMode: activePTTMode, sttBackend: "Earlybird")
                 }
             }
         } else if let backend = activeRefinementBackend(forLocalTranscript: cmd), !pcmSnapshot.isEmpty {
@@ -3714,14 +4168,19 @@ public final class WakeAndSTTManager {
                 switch backend {
                 case .parakeet:
                     backendLabel = "Parakeet"
-                    outcome = await ParakeetLocalSTT.shared.transcribeOutcome(
-                        pcm16k: pcmSnapshot,
-                        wakeWord: wakeWord,
-                        capturedViaWakeWord: wasWakeCaptured,
-                        memorySnippet: sttCtx.memorySnippet,
-                        frontmostApp: sttCtx.frontmostApp,
-                        extraTerms: sttCtx.extraTerms
-                    )
+                    if let prestarted = prestartedPauseRefine {
+                        // Already running (or finished) on this exact utterance since the pause.
+                        outcome = await prestarted.value
+                    } else {
+                        outcome = await ParakeetLocalSTT.shared.transcribeOutcome(
+                            pcm16k: pcmSnapshot,
+                            wakeWord: wakeWord,
+                            capturedViaWakeWord: wasWakeCaptured,
+                            memorySnippet: sttCtx.memorySnippet,
+                            frontmostApp: sttCtx.frontmostApp,
+                            extraTerms: sttCtx.extraTerms
+                        )
+                    }
                 case .openAI(let apiKey), .groq(let apiKey):
                     let cloudMode: STTProviderMode
                     if case .groq = backend {
@@ -3783,9 +4242,10 @@ public final class WakeAndSTTManager {
                 self.isCommittingCommand = false
                 self.lastCommittedWAVData = wavForDecision
                 adaptSpeakerIfEligible()
-                self.dispatchFinalText(finalCmd, openSession: fromOpenSession, pttMode: activePTTMode)
+                self.dispatchFinalText(finalCmd, openSession: fromOpenSession, pttMode: activePTTMode, sttBackend: backendLabel)
             }
         } else if let verifyTask = speakerVerifyTask {
+            prestartedPauseRefine?.cancel()
             isCommittingCommand = true
             sessionGeneration += 1
             if !fromOpenSession {
@@ -3819,6 +4279,7 @@ public final class WakeAndSTTManager {
                 self.dispatchFinalText(cmd, openSession: fromOpenSession, pttMode: activePTTMode)
             }
         } else {
+            prestartedPauseRefine?.cancel()
             AppState.shared.appendLog("STT (cmd): \(cmd)")
             lastCommittedWAVData = wavForDecision
             adaptSpeakerIfEligible()
@@ -3917,12 +4378,13 @@ public final class WakeAndSTTManager {
             "full screen", "fullscreen", "go full screen", "exit full screen", "captions on", "captions off", "toggle captions",
             "scroll down", "scroll up", "page down", "page up", "volume up", "volume down", "mute", "mute audio", "unmute", "unmute audio",
             "brightness up", "brightness down", "toggle dark mode", "dark mode on", "dark mode off", "light mode", "take a screenshot",
-            "voice off", "voice pico", "voice nano", "voice clear"
+            "voice off", "voice on", "voice system", "voice pico", "voice nano", "voice clear"
         ]
         if trivialLocal.contains(low) { return true }
 
-        // Also skip Parakeet/OpenAI on crystal-clear single-step open/close commands where Apple Speech
-        // already matched a known app/site cleanly ("open YouTube", "close WhatsApp", "quit Safari") -> ~380 ms flat!
+        // Also skip Parakeet/OpenAI on crystal-clear single-step open/close commands where the live
+        // transcript already matched a known app/site cleanly ("open YouTube", "close WhatsApp", "quit Safari").
+        // The safe ones (open, switch, go to) also commit after `instantCommandMs` of silence; see `VoiceEndpointPolicy`.
         let navPrefixes = [
             "open up ", "open ", "go onto ", "go on ", "go to ", "head to ",
             "navigate to ", "take me to ", "switch to ", "pull up ", "bring up ",
@@ -3948,13 +4410,7 @@ public final class WakeAndSTTManager {
     public nonisolated static func matchesUnambiguousSleepPhrase(in text: String) -> Bool {
         let low = text.lowercased()
         guard !looksLikeThirdPersonOrHypothetical(low) else { return false }
-        let phrases = [
-            "stop listening", "pause listening", "quit listening", "turn off listening",
-            "don't listen", "do not listen", "no more listening",
-            "go to sleep", "go sleep", "sleep now", "sleep mode",
-            "go dormant", "go on standby", "go standby", "mute yourself"
-        ]
-        return phrases.contains { low.contains($0) }
+        return VoiceLexicon.active.sleepPhrases.contains { low.contains($0) }
     }
 
     /// Recognizes explicit sleep / dormant commands (including standalone "sleep" / "jarvis sleep" / "dormant")
@@ -3989,14 +4445,7 @@ public final class WakeAndSTTManager {
             }
         }
 
-        let exactSleepSet: Set<String> = [
-            "stop listening", "pause listening", "quit listening", "turn off listening",
-            "don't listen", "do not listen", "no more listening",
-            "sleep", "go to sleep", "go sleep", "sleep mode",
-            "dormant", "go dormant", "standby", "go standby", "go on standby",
-            "mute yourself", "be quiet"
-        ]
-        if exactSleepSet.contains(low) { return true }
+        if VoiceLexicon.active.sleepExact.contains(low) { return true }
 
         let words = low.split(whereSeparator: { $0.isWhitespace })
         if words.count <= 6 && matchesUnambiguousSleepPhrase(in: low) {
@@ -4553,9 +5002,7 @@ public final class WakeAndSTTManager {
     /// 2500 ms on trailing continuation/filler words ("and", "of", "uh", "um"),
     /// 1100 ms on short 1–3 word clauses, 850 ms on complete sentences.
     public nonisolated static func recommendedSilenceMs(for partialCommand: String) -> UInt64 {
-        if hasTrailingContinuationWord(partialCommand) { return 2500 }
-        let wordCount = partialCommand.split(separator: " ").count
-        return wordCount <= 3 ? 1100 : 850
+        UInt64(max(0, VoiceEndpointPolicy.fallbackSilenceMs(for: partialCommand)))
     }
 
     /// Guard against clipped audio buffers: never let a post-VAD Parakeet/OpenAI pass silently discard
@@ -4580,10 +5027,7 @@ public final class WakeAndSTTManager {
         return (trimmedRefined, true)
     }
 
-    private nonisolated static let trivialOpenNoiseWords: Set<String> = [
-        "um", "umm", "uh", "uhh", "er", "erm", "hm", "hmm", "ah", "oh", "or", "and", "the", "a",
-        "ok", "okay", "yeah", "yep", "yes", "no", "nah", "hey", "hi", "yo", "so", "like", "well", "huh"
-    ]
+    private nonisolated static var trivialOpenNoiseWords: Set<String> { VoiceLexicon.active.fillerWords }
 
     /// Detects small-model ASR silence/noise repetition loops (e.g. `"But I'm not. I'm not. I'm not. I'm not."`)
     /// so Earlybird noise loops never burn LLM turns.
@@ -4617,8 +5061,16 @@ public final class WakeAndSTTManager {
 
     /// Filters tiny 1-word open-mic breath/filler noise, bare wake-word fragments, or ASR hallucination loops
     /// locally at $0 so they never burn an LLM turn or falsely steer an active job.
-    public nonisolated static func isTrivialOpenSessionNoise(_ raw: String, wakeWord: String = "benson") -> Bool {
+    ///
+    /// While one of Benson's own questions is on screen (`allowShortAnswers`), one-word replies such as
+    /// "yes", "no" or "okay" are answers and pass through.
+    public nonisolated static func isTrivialOpenSessionNoise(
+        _ raw: String,
+        wakeWord: String = "benson",
+        allowShortAnswers: Bool = ShortAnswerWindow.isOpenNow
+    ) -> Bool {
         if looksLikeASRHallucinationLoop(raw) { return true }
+        if allowShortAnswers && ShortAnswerWindow.isShortAnswer(raw) { return false }
         let trimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         let cleaned = raw.lowercased().trimmingCharacters(in: trimChars)
         guard !cleaned.isEmpty else { return true }
@@ -4676,15 +5128,8 @@ public final class WakeAndSTTManager {
     /// Unified canonical wake-word variants shared across Apple Speech, Earlybird, and Cloud STT.
     public nonisolated static func wakeWordVariants(for wakeWord: String) -> [String] {
         let base = wakeWord.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if base == "jarvis" {
-            return [
-                "jarvis's", "javis's", "javavis", "jarvish", "jarviss", "jarvice", "charvis",
-                "jarvis", "java's", "jarves", "jarvus", "jarvas", "jarvez", "jervis", "garvis",
-                "gervis", "jovis", "javis", "javas", "chvis", "jarv"
-            ]
-        }
-        if base == "benson" {
-            return ["benson's", "benson", "bensen", "bensin", "bentsen", "bentson"]
+        if let curated = VoiceLexicon.active.wake.variants[base] {
+            return curated
         }
         guard !base.isEmpty else { return [] }
         return [base]
@@ -4694,34 +5139,14 @@ public final class WakeAndSTTManager {
     /// (shared by Earlybird confidence skipping & Cloud/Parakeet transcript cleanup without causing open-air false wakes).
     public nonisolated static func phoneticWakeNearMisses(for wakeWord: String) -> [String] {
         let base = wakeWord.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if base == "jarvis" {
-            return ["drivers", "office", "travis", "davis", "chavis", "jovis"]
-        }
-        if base == "benson" {
-            return [
-                "penson", "vincent", "bensen", "bensin", "bentsen", "bentson", "bensons", "jensen", "hanson",
-                "incent", "enson", "ensen", "inson", "venson", "vinson", "menson", "fenson"
-            ]
-        }
-        return []
+        return VoiceLexicon.active.wake.nearMisses[base] ?? []
     }
 
     // MARK: - Universal Phonetic + Fuzzy Wake-Word Matcher (Works for ANY Custom Name!)
 
-    private nonisolated static let fuzzyBlockedCommonWords: Set<String> = [
-        "the", "and", "for", "that", "this", "with", "from", "your", "have", "will",
-        "what", "when", "where", "there", "their", "about", "never", "every", "other",
-        "another", "either", "neither", "over", "under", "after", "before", "know", "just",
-        "make", "more", "some", "into", "only", "also", "very", "even", "then", "than",
-        "them", "they", "here", "were", "been", "done", "does", "could", "would", "should",
-        "area", "error", "earlier", "service", "nervous", "harvest", "office", "drivers",
-        "travis", "davis", "open", "close", "click", "scroll", "stop", "sleep", "pause",
-        "play", "search", "please", "hello", "okay", "alright", "element", "elevator",
-        "dinner", "owner", "cleaner", "folder", "window", "screen", "button", "message", "pension",
-        "email", "video", "channel", "google", "youtube", "safari", "chrome", "brave", "finder"
-    ]
+    private nonisolated static var fuzzyBlockedCommonWords: Set<String> { VoiceLexicon.active.fuzzyBlockedWords }
 
-    private nonisolated static func normalizeWakeLetters(_ raw: String) -> String {
+    nonisolated static func normalizeWakeLetters(_ raw: String) -> String {
         var s = raw.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         if s.hasSuffix("'s") || s.hasSuffix("’s") {
             s = String(s.dropLast(2))
@@ -4934,7 +5359,7 @@ public final class WakeAndSTTManager {
         return false
     }
 
-    private nonisolated static func tokenizeWithRanges(_ text: String) -> [(text: String, range: Range<String.Index>)] {
+    nonisolated static func tokenizeWithRanges(_ text: String) -> [(text: String, range: Range<String.Index>)] {
         var tokens: [(String, Range<String.Index>)] = []
         var idx = text.startIndex
         while idx < text.endIndex {
@@ -4960,21 +5385,11 @@ public final class WakeAndSTTManager {
         return tokens
     }
 
-    private nonisolated static let wakeVocativeGreetings: Set<String> = [
-        "hey", "hi", "yo", "ok", "okay", "hello"
-    ]
-    private nonisolated static let wakeCoreActionVerbs: Set<String> = [
-        "open", "scroll", "close", "pause", "play", "search", "stop", "sleep", "type", "click", "go",
-        "check", "find", "show", "tell", "write", "send", "make", "create", "navigate", "pull", "bring",
-        "switch", "refresh", "reload", "read", "look", "clear", "undo", "redo", "copy", "paste",
-        "start", "quit", "mute", "unmute", "save", "zoom", "annotate", "circle", "highlight", "draw",
-        "explain", "summarize", "translate", "rewrite", "reply", "message", "please"
-    ]
-    private nonisolated static let wakePoliteModalStarters: Set<String> = [
-        "can", "could", "would"
-    ]
+    private nonisolated static var wakeVocativeGreetings: Set<String> { VoiceLexicon.active.vocativeGreetings }
+    private nonisolated static var wakeCoreActionVerbs: Set<String> { VoiceLexicon.active.coreActionVerbs }
+    private nonisolated static var wakePoliteModalStarters: Set<String> { VoiceLexicon.active.politeModalStarters }
 
-    private nonisolated static func findWakeMatchRanges(
+    nonisolated static func findWakeMatchRanges(
         in transcript: String,
         wakeWord: String,
         includeNearMisses: Bool = false
@@ -5078,6 +5493,11 @@ public final class WakeAndSTTManager {
     public nonisolated static func stripLeadingWakeWord(in transcript: String, wakeWord: String) -> String? {
         let trimmed = transcript.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         guard !trimmed.isEmpty else { return nil }
+        // A wake phrase that itself starts with a greeting ("hey benson") must be matched whole first.
+        if let first = findWakeMatchRanges(in: trimmed, wakeWord: wakeWord).first, first.lowerBound == trimmed.startIndex {
+            return String(trimmed[first.upperBound...])
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        }
         var work = trimmed
         for greeting in ["hey ", "hi ", "ok ", "okay ", "yo "] {
             if work.lowercased().hasPrefix(greeting) {
@@ -5106,12 +5526,7 @@ public final class WakeAndSTTManager {
 
         // Skip matches preceded directly (no punctuation) by a determiner, copula, preposition, or quote verb
         // so noun/self references like "open the Jarvis folder" or "saying Hi, this is Benson" never wipe the command.
-        let nonAddressPrecedingWords: Set<String> = [
-            "the", "a", "an", "my", "our", "this", "that", "about", "of", "for", "from",
-            "is", "am", "im", "i'm", "it's", "that's", "name's", "was", "be",
-            "to", "with", "by", "as", "like", "called", "named", "signed",
-            "say", "saying", "said", "type", "write"
-        ]
+        let nonAddressPrecedingWords = VoiceLexicon.active.nonAddressPrecedingWords
         let trimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         func isPrecededDirectlyByNonAddress(_ range: Range<String.Index>) -> Bool {
             guard range.lowerBound > transcript.startIndex else { return false }
@@ -5142,10 +5557,11 @@ public final class WakeAndSTTManager {
         return trimmedRemainder(after: chosen)
     }
 
-    private static func matchesAnyPhrase(in text: String, phrases: Set<String>) -> Bool {
+    nonisolated static func matchesAnyPhrase(in text: String, phrases: Set<String>) -> Bool {
         let words = Set(text.split { !$0.isLetter }.map(String.init))
         for phrase in phrases {
-            if phrase.contains(" ") {
+            // Multi-word phrases, and words with a hyphen or apostrophe ("vas-y"), match as substrings.
+            if phrase.contains(where: { !$0.isLetter }) {
                 if text.contains(phrase) { return true }
             } else if words.contains(phrase) {
                 return true

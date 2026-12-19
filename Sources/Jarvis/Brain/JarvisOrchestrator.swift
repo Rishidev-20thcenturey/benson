@@ -2336,12 +2336,14 @@ public final class JarvisOrchestrator {
                     llmResult = try await route.client.executePlanStreaming(
                         payload,
                         onActionReady: { step in
+                            StageTimingRecorder.shared.mark(.firstToken)
                             if step.op != "annotate" && step.op != "draw" {
                                 sayGate.block()
                             }
                             streamRunner.yield(step)
                         },
                         onSayDelta: { delta in
+                            StageTimingRecorder.shared.mark(.firstToken)
                             guard let snapshot = sayGate.append(delta) else { return }
                             Task { @MainActor [weak self] in
                                 guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
@@ -2931,12 +2933,14 @@ public final class JarvisOrchestrator {
                             let res = try await client.executePlanStreaming(
                                 payload,
                                 onActionReady: { step in
+                                    StageTimingRecorder.shared.mark(.firstToken)
                                     if step.op != "annotate" && step.op != "draw" {
                                         sayGate.block()
                                     }
                                     specBridge.onStep(step)
                                 },
                                 onSayDelta: { delta in
+                                    StageTimingRecorder.shared.mark(.firstToken)
                                     guard let snapshot = sayGate.append(delta) else { return }
                                     Task { @MainActor [weak self] in
                                         guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
@@ -3071,6 +3075,7 @@ public final class JarvisOrchestrator {
                         llmResult = try await route.client.executePlanStreaming(
                             payload,
                             onActionReady: { step in
+                                StageTimingRecorder.shared.mark(.firstToken)
                                 if step.op != "annotate" && step.op != "draw" {
                                     sayGate.block()
                                 }
@@ -3079,6 +3084,7 @@ public final class JarvisOrchestrator {
                                 }
                             },
                             onSayDelta: { delta in
+                                StageTimingRecorder.shared.mark(.firstToken)
                                 guard let snapshot = sayGate.append(delta) else { return }
                                 Task { @MainActor [weak self] in
                                     guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
@@ -4109,7 +4115,7 @@ public final class JarvisOrchestrator {
                     return ("Can't use \"\(trigger)\" — that trigger is reserved.", nil)
                 }
                 if let saved = JarvisShortcutStore.shared.save(trigger: trigger, action: action, wakeWord: wakeWord) {
-                    return ("Saved shortcut: \"\(saved.trigger)\"", nil)
+                    return ("Saved shortcut: \"\(saved.trigger)\" runs \(saved.action)", nil)
                 }
                 return ("Couldn't save shortcut.", nil)
             case .delete(let trigger):
@@ -4198,9 +4204,17 @@ public final class JarvisOrchestrator {
         case "voice nano", "use nano voice", "set voice to nano", "switch voice to nano":
             state.voiceReplyChoice = .nano
             return ("Voice: Nano", nil)
-        case "voice clear", "use clear voice", "set voice to clear", "switch voice to clear", "voice on", "enable voice", "turn on voice":
+        case "voice clear", "use clear voice", "set voice to clear", "switch voice to clear":
             state.voiceReplyChoice = .clear
             return ("Voice: Clear", nil)
+        case "voice on", "enable voice", "turn on voice", "voice replies on":
+            // Picks a voice that can actually speak: a bundled Darian voice, else the system voice.
+            let best = DarianTTSPlayer.bestAvailableVoice()
+            state.voiceReplyChoice = best
+            return ("Voice: \(best.displayName)", nil)
+        case "voice system", "use system voice", "set voice to system", "switch voice to system":
+            state.voiceReplyChoice = .system
+            return ("Voice: System", nil)
         case "new session", "fresh start", "reset session", "clear session", "forget everything", "clear memory":
             clearSession(showConfirmation: false)
             return ("", nil)

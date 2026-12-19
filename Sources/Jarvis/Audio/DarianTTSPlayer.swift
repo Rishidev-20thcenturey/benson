@@ -3,9 +3,12 @@ import Accelerate
 import Darwin
 import Foundation
 
-/// Selectable local Darian voice models (MIT-licensed standalone C++17 binaries, 24 kHz mono, 0 MB RAM when idle).
+/// Selectable voices for spoken replies: the macOS system voice (always available, zero download)
+/// and the local Darian models (MIT-licensed standalone C++17 binaries, 24 kHz mono, 0 MB RAM when
+/// idle). A Darian choice whose binary is not bundled falls back to the system voice.
 public enum DarianVoiceChoice: String, CaseIterable, Identifiable, Codable, Sendable {
     case off = "off"
+    case system = "system"
     case pico = "pico"
     case nano = "nano"
     case clear = "clear"
@@ -15,6 +18,7 @@ public enum DarianVoiceChoice: String, CaseIterable, Identifiable, Codable, Send
     public var displayName: String {
         switch self {
         case .off: return "Off"
+        case .system: return "System"
         case .pico: return "Pico"
         case .nano: return "Nano"
         case .clear: return "Clear"
@@ -23,12 +27,19 @@ public enum DarianVoiceChoice: String, CaseIterable, Identifiable, Codable, Send
 
     public var helperBinaryName: String? {
         switch self {
-        case .off: return nil
+        case .off, .system: return nil
         case .pico: return "darian-pico"
         case .nano: return "darian-nano"
         case .clear: return "darian-clear"
         }
     }
+}
+
+/// Which engine actually speaks for a selected voice.
+public enum ReplyVoiceEngine: Equatable, Sendable {
+    case silent
+    case systemVoice
+    case darian(DarianVoiceChoice)
 }
 
 /// Bridges `AVAudioPlayerDelegate` completion cleanly without `@MainActor` isolation traps.
@@ -125,8 +136,26 @@ public final class DarianTTSPlayer {
     private var generation: Int = 0
     private var usingBargeInAEC: Bool = false
 
+    // Sentence queue: a reply is spoken sentence by sentence, so speech can start while the rest
+    // of the reply is still streaming in.
+    private let systemVoice = SystemVoiceSpeaker()
+    private var pendingSentences: [String] = []
+    private var queueVoice: DarianVoiceChoice = .off
+    private var isSentenceActive: Bool = false
+    private var speechSessionActive: Bool = false
+    private var replyChunker = StreamingSentenceChunker()
+    private var isStreamingReply: Bool = false
+    private var spokenCharsThisReply: Int = 0
+    private var activeDarianSentence: String?
+    /// Set when the Darian helper produced no audio, so the rest of the reply uses the system voice.
+    private var forceSystemVoiceForReply: Bool = false
+    /// Upper bound on characters spoken per reply, applied at sentence boundaries so a reply is
+    /// never cut mid-sentence.
+    public nonisolated static let maxSpokenCharsPerReply = 600
+
     public var isSpeaking: Bool {
         isStreamPlaying || (player?.isPlaying ?? false) || activeSynthTask != nil
+            || systemVoice.isSpeaking || isSentenceActive || !pendingSentences.isEmpty
     }
 
     private init() {}
@@ -153,32 +182,169 @@ public final class DarianTTSPlayer {
         return nil
     }
 
+    /// True when `voice` can speak with its own engine (the system voice always can).
     public nonisolated static func isInstalled(_ voice: DarianVoiceChoice) -> Bool {
-        voice == .off || helperURL(for: voice) != nil
+        voice == .off || voice == .system || helperURL(for: voice) != nil
     }
 
-    /// Speak a concise reply in the chosen Darian voice (interrupts any prior speech cleanly).
+    /// The engine that will actually speak for `voice`: its Darian binary when bundled, otherwise
+    /// the system voice, so a selected voice is never silent.
+    public nonisolated static func resolvedEngine(
+        for voice: DarianVoiceChoice,
+        isDarianInstalled: (DarianVoiceChoice) -> Bool = { DarianTTSPlayer.helperURL(for: $0) != nil }
+    ) -> ReplyVoiceEngine {
+        switch voice {
+        case .off: return .silent
+        case .system: return .systemVoice
+        case .pico, .nano, .clear: return isDarianInstalled(voice) ? .darian(voice) : .systemVoice
+        }
+    }
+
+    /// The best voice to switch to for "voice on": the first bundled Darian voice, else the system voice.
+    public nonisolated static func bestAvailableVoice(
+        isDarianInstalled: (DarianVoiceChoice) -> Bool = { DarianTTSPlayer.helperURL(for: $0) != nil }
+    ) -> DarianVoiceChoice {
+        for candidate in [DarianVoiceChoice.clear, .nano, .pico] where isDarianInstalled(candidate) {
+            return candidate
+        }
+        return .system
+    }
+
+    /// Splits a reply into cleaned sentences for the speech queue, stopping once the per-reply
+    /// character budget is used up.
+    public nonisolated static func speakableSentences(
+        _ text: String,
+        alreadySpokenChars: Int = 0
+    ) -> [String] {
+        var out: [String] = []
+        var spoken = alreadySpokenChars
+        for raw in StreamingSentenceChunker.splitSentences(text) {
+            guard spoken < maxSpokenCharsPerReply else { break }
+            let cleaned = sanitizeForSpeech(raw)
+            guard !cleaned.isEmpty else { continue }
+            out.append(cleaned)
+            spoken += cleaned.count
+        }
+        return out
+    }
+
+    /// Speak a reply in the chosen voice, sentence by sentence (interrupts any prior speech cleanly).
     public func speak(_ text: String, voice: DarianVoiceChoice) {
         guard voice != .off else { return }
-        let cleaned = Self.sanitizeForSpeech(text)
-        guard !cleaned.isEmpty else { return }
-        guard let binaryURL = Self.helperURL(for: voice) else {
-            AppState.shared.appendLog("Darian \(voice.displayName) binary not installed in Helpers")
+        let sentences = Self.speakableSentences(text)
+        guard !sentences.isEmpty else { return }
+        stop(unmuteImmediately: false)
+        queueVoice = voice
+        spokenCharsThisReply = sentences.reduce(0) { $0 + $1.count }
+        pendingSentences = sentences
+        startNextSentenceIfIdle()
+    }
+
+    /// Feed the reply text so far while it is still streaming. Each newly completed sentence is
+    /// queued for speech right away.
+    public func speakStreamingSnapshot(_ snapshot: String, voice: DarianVoiceChoice) {
+        guard voice != .off else { return }
+        if !isStreamingReply {
+            stop(unmuteImmediately: false)
+            isStreamingReply = true
+            replyChunker.reset()
+            spokenCharsThisReply = 0
+            queueVoice = voice
+        }
+        enqueueRawSentences(replyChunker.feed(snapshot))
+    }
+
+    /// The reply is final: speak whatever has not been spoken yet. Without a stream in progress
+    /// this is the same as `speak`.
+    public func finishStreamingReply(_ finalText: String, voice: DarianVoiceChoice) {
+        guard voice != .off else { return }
+        guard isStreamingReply else {
+            speak(finalText, voice: voice)
             return
         }
+        isStreamingReply = false
+        queueVoice = voice
+        enqueueRawSentences(replyChunker.finish(finalText))
+    }
 
-        stop(unmuteImmediately: false)
-        generation += 1
-        let gen = generation
+    /// Ends a streaming reply without speaking the remainder (the final card was shown silently).
+    public func endStreamingReplySilently() {
+        isStreamingReply = false
+        replyChunker.reset()
+    }
 
-        // C17d: Optional VoiceProcessingIO AEC barge-in (lets user speak over Jarvis),
-        // otherwise hard-mute mic capture so Jarvis never hears its own voice.
-        if AppState.shared.enableTTSBargeIn, WakeAndSTTManager.shared.setTTSBargeInActive(true) {
+    private func enqueueRawSentences(_ raw: [String]) {
+        for sentence in raw {
+            guard spokenCharsThisReply < Self.maxSpokenCharsPerReply else { break }
+            let cleaned = Self.sanitizeForSpeech(sentence)
+            guard !cleaned.isEmpty else { continue }
+            spokenCharsThisReply += cleaned.count
+            pendingSentences.append(cleaned)
+        }
+        startNextSentenceIfIdle()
+    }
+
+    private func startNextSentenceIfIdle() {
+        guard !isSentenceActive, !pendingSentences.isEmpty else { return }
+        let sentence = pendingSentences.removeFirst()
+        let engine: ReplyVoiceEngine = forceSystemVoiceForReply ? .systemVoice : Self.resolvedEngine(for: queueVoice)
+        switch engine {
+        case .silent:
+            pendingSentences.removeAll()
+        case .systemVoice:
+            // The system synthesizer plays outside Benson's audio graph, so echo cancellation has
+            // no reference signal for it: the mic is always gated while it speaks.
+            beginSpeechSession(allowBargeIn: false)
+            isSentenceActive = true
+            let gen = generation
+            systemVoice.speak(sentence) { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.handleSentenceFinished(expectedGen: gen, didPlayAudio: true)
+            }
+        case .darian(let choice):
+            guard let binaryURL = Self.helperURL(for: choice) else {
+                pendingSentences.removeAll()
+                return
+            }
+            beginSpeechSession(allowBargeIn: true)
+            isSentenceActive = true
+            activeDarianSentence = sentence
+            startDarianSentence(sentence, binaryURL: binaryURL)
+        }
+    }
+
+    /// Gates the microphone once per reply (not once per sentence, which would reset the
+    /// recognizer between sentences).
+    private func beginSpeechSession(allowBargeIn: Bool) {
+        unmuteTask?.cancel()
+        unmuteTask = nil
+        guard !speechSessionActive else { return }
+        speechSessionActive = true
+        // C17d: Optional VoiceProcessingIO AEC barge-in (lets the user say "stop" over Benson),
+        // otherwise hard-mute mic capture so Benson never hears its own voice.
+        if allowBargeIn, AppState.shared.enableTTSBargeIn, WakeAndSTTManager.shared.setTTSBargeInActive(true) {
             usingBargeInAEC = true
         } else {
             usingBargeInAEC = false
             WakeAndSTTManager.shared.setOutputSpeechMuted(true)
         }
+    }
+
+    /// A sentence finished playing naturally: continue with the next one, or release the mic.
+    private func handleSentenceFinished(expectedGen: Int, didPlayAudio: Bool) {
+        guard generation == expectedGen else { return }
+        isSentenceActive = false
+        if !pendingSentences.isEmpty {
+            startNextSentenceIfIdle()
+            return
+        }
+        // Keep the mic gated 360 ms after audio finishes so speaker reverb dissipates without self-echo.
+        scheduleUnmute(expectedGen: expectedGen, delayMs: didPlayAudio ? 360 : 0)
+    }
+
+    private func startDarianSentence(_ cleaned: String, binaryURL: URL) {
+        generation += 1
+        let gen = generation
 
         // Prefer WakeAndSTTManager's shared player node when AUVoiceIO AEC is active so echo cancellation
         // receives the exact far-end signal; otherwise stream through a standalone AVAudioEngine (or AVAudioPlayer fallback).
@@ -225,8 +391,16 @@ public final class DarianTTSPlayer {
 
     public func stop(unmuteImmediately: Bool = true, skipEchoTail: Bool = false) {
         let wasAudiblyPlaying = isStreamPlaying || (activePlayerNode?.isPlaying ?? false) || (player?.isPlaying ?? false)
+            || systemVoice.isSpeaking
         generation += 1
         let gen = generation
+        pendingSentences.removeAll()
+        isSentenceActive = false
+        isStreamingReply = false
+        activeDarianSentence = nil
+        forceSystemVoiceForReply = false
+        replyChunker.reset()
+        systemVoice.stop()
         activeSynthTask?.cancel()
         activeSynthTask = nil
         unmuteTask?.cancel()
@@ -429,13 +603,21 @@ public final class DarianTTSPlayer {
         if wasStandalone {
             scheduleStandaloneEngineIdleStop()
         }
-        // Keep mic gated 360ms after audio finishes so speaker reverb dissipates cleanly without self-echo
-        scheduleUnmute(expectedGen: expectedGen, delayMs: didPlayAudio ? 360 : 0)
+        if !didPlayAudio, let failed = activeDarianSentence, !forceSystemVoiceForReply {
+            // The Darian helper produced no audio: say this sentence, and the rest of the reply,
+            // with the system voice so a selected voice is never silent.
+            forceSystemVoiceForReply = true
+            pendingSentences.insert(failed, at: 0)
+            AppState.shared.appendLog("Darian voice produced no audio; using the system voice")
+        }
+        activeDarianSentence = nil
+        handleSentenceFinished(expectedGen: expectedGen, didPlayAudio: didPlayAudio)
     }
 
     private func scheduleUnmute(expectedGen: Int, delayMs: UInt64) {
         unmuteTask?.cancel()
         if delayMs == 0 {
+            speechSessionActive = false
             if usingBargeInAEC {
                 usingBargeInAEC = false
                 _ = WakeAndSTTManager.shared.setTTSBargeInActive(false)
@@ -447,6 +629,7 @@ public final class DarianTTSPlayer {
         unmuteTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             guard !Task.isCancelled, let self, self.generation == expectedGen else { return }
+            self.speechSessionActive = false
             if self.usingBargeInAEC {
                 self.usingBargeInAEC = false
                 _ = WakeAndSTTManager.shared.setTTSBargeInActive(false)

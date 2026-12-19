@@ -730,8 +730,9 @@ final class JarvisTests: XCTestCase {
     }
 
     func testDarianTTSSpeechSanitizerAndWAVHeader() {
-        XCTAssertEqual(DarianVoiceChoice.allCases.map(\.rawValue), ["off", "pico", "nano", "clear"])
+        XCTAssertEqual(DarianVoiceChoice.allCases.map(\.rawValue), ["off", "system", "pico", "nano", "clear"])
         XCTAssertNil(DarianVoiceChoice.off.helperBinaryName)
+        XCTAssertNil(DarianVoiceChoice.system.helperBinaryName)
         XCTAssertEqual(DarianVoiceChoice.pico.helperBinaryName, "darian-pico")
         XCTAssertEqual(DarianVoiceChoice.nano.helperBinaryName, "darian-nano")
         XCTAssertEqual(DarianVoiceChoice.clear.helperBinaryName, "darian-clear")

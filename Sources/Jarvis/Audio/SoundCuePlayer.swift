@@ -14,6 +14,10 @@ public final class SoundCuePlayer {
         case noted
         case sleep
         case tick
+        /// Something failed and Benson stopped (bad key, provider error, mic unavailable).
+        case error
+        /// The open-mic window closed on its own; the wake word is needed again.
+        case sessionClosed
     }
 
     private let engine = AVAudioEngine()
@@ -66,6 +70,10 @@ public final class SoundCuePlayer {
         buffers[.noted] = makeChime(freqs: [783.99], noteStep: 0.045, ringDuration: 0.14, peakGain: 0.62)
         buffers[.sleep] = makeChime(freqs: [659.25, 493.88, 392.0], noteStep: 0.065, ringDuration: 0.24, peakGain: 0.68)
         buffers[.tick] = makeChime(freqs: [1046.5], noteStep: 0.018, ringDuration: 0.045, peakGain: 0.42)
+        // Error: two low notes a minor second apart, distinct from the falling "abort" interval.
+        buffers[.error] = makeChime(freqs: [311.13, 293.66], noteStep: 0.090, ringDuration: 0.24, peakGain: 0.74)
+        // Session closed: one quiet low note, softer than the explicit "sleep" cue.
+        buffers[.sessionClosed] = makeChime(freqs: [440.0, 349.23], noteStep: 0.070, ringDuration: 0.20, peakGain: 0.36)
     }
 
     private func makeChime(

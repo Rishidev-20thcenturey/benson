@@ -31,6 +31,19 @@ public final class OnboardingWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Title of the voice step's main button. Setup always finishes right away with the bundled
+    /// speech engine; the voice pack (when chosen) downloads in the background.
+    public nonisolated static func voiceStepPrimaryTitle(
+        useCloudSTT: Bool,
+        downloadVoicePack: Bool,
+        isParakeetInstalled: Bool,
+        isDownloading: Bool
+    ) -> String {
+        if useCloudSTT || isParakeetInstalled { return "Finish Setup" }
+        if isDownloading { return "Finish Setup (download continues)" }
+        return downloadVoicePack ? "Finish Setup and Download (~632 MB)" : "Finish Setup"
+    }
+
     /// Returns the initial onboarding step to auto-present on launch (`0` = Welcome, `3` = Voice Pack),
     /// or `nil` when onboarding should stay hidden.
     public nonisolated static func autoPresentStep(
@@ -250,15 +263,17 @@ private struct OnboardingRootView: View {
     @State private var localHostInput: String
     @State private var localModelInput: String
     @State private var keyError: String? = nil
+    @State private var isCheckingKey: Bool = false
+    /// Set after a key was rejected once, so a second press continues anyway.
+    @State private var allowContinueDespiteKeyProblem: Bool = false
 
     // Step 3 voice pack
     @State private var useCloudSTT: Bool
     @State private var cloudSTT: OnboardingCloudSTT
     @State private var groqKeyInput: String = ""
-    @State private var isDownloadingPack: Bool = false
-    @State private var downloadFailed: Bool = false
     @State private var downloadError: String? = nil
-    @State private var downloadTask: Task<Void, Never>?
+    /// Download the high-accuracy voice pack in the background after setup (default on).
+    @State private var downloadVoicePack: Bool = true
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var launchAtLoginNote: String? = nil
 
@@ -279,7 +294,7 @@ private struct OnboardingRootView: View {
         let isLocal = CustomOpenAIClient.resolvedEndpointURL(from: savedURL).map(CustomOpenAIClient.isLocalEndpoint) ?? false
         self._localHostInput = State(initialValue: isLocal ? savedURL : "http://localhost:11434/v1")
         let savedModel = appState.customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        self._localModelInput = State(initialValue: isLocal && !savedModel.isEmpty ? savedModel : "qwen2.5vl:7b")
+        self._localModelInput = State(initialValue: isLocal && !savedModel.isEmpty ? savedModel : "qwen3.5:9b")
         let startsCloud = (appState.sttMode == .openAI || appState.sttMode == .groq)
         self._useCloudSTT = State(initialValue: startsCloud)
         self._cloudSTT = State(initialValue: appState.sttMode == .groq ? .groq : .openAI)
@@ -318,12 +333,6 @@ private struct OnboardingRootView: View {
         case .groq:
             return appState.hasGroqKey || groqKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).count >= 6
         }
-    }
-
-    private var requiredModelsInstalled: Bool {
-        let sileroOK = appState.isSileroVADInstalled
-        let parakeetOK = !requiresParakeet || appState.isParakeetInstalled
-        return sileroOK && parakeetOK
     }
 
     private func go(to next: Int) {
@@ -385,7 +394,6 @@ private struct OnboardingRootView: View {
         }
         .onDisappear {
             previewTask?.cancel()
-            downloadTask?.cancel()
         }
         .task(id: step) {
             guard step == 2 else { return }
@@ -567,6 +575,7 @@ private struct OnboardingRootView: View {
                             provider = item
                             apiKeyInput = ""
                             keyError = nil
+                            allowContinueDespiteKeyProblem = false
                         }
                     } label: {
                         Text(item.rawValue)
@@ -594,12 +603,12 @@ private struct OnboardingRootView: View {
                     || localModelInput.lowercased().contains("gemini")
                 VStack(alignment: .leading, spacing: 12) {
                     inputField(label: "Endpoint URL", placeholder: "http://localhost:11434/v1", text: $localHostInput, isSecure: false)
-                    inputField(label: "Model ID", placeholder: "qwen2.5vl:7b", text: $localModelInput, isSecure: false)
+                    inputField(label: "Model ID", placeholder: "qwen3.5:9b", text: $localModelInput, isSecure: false)
                     Text(isGemini
-                         ? "Gemini isn't supported as the main brain yet (different click coordinates than Haiku 5.5)."
+                         ? "Experimental. Gemini uses 0-1000 click coordinates automatically. Benson is tuned best for Claude Haiku 5.5."
                          : "Experimental. No API key needed for localhost (Ollama, LM Studio, MLX). Smaller local models miss clicks more often than Haiku 5.5.")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(isGemini ? Color.orange : p.textTertiary)
+                        .foregroundStyle(p.textTertiary)
                 }
                 .padding(.top, 20)
             } else {
@@ -635,10 +644,10 @@ private struct OnboardingRootView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(p.textPrimary)
-                            if hasKeyOrLocalReady {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(Color.green)
+                            if isCheckingKey {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .accessibilityLabel("Checking key")
                             }
                         }
                         .padding(.horizontal, 12)
@@ -680,9 +689,11 @@ private struct OnboardingRootView: View {
 
             footerNav(
                 backStep: 0,
-                primaryTitle: hasKeyOrLocalReady ? "Continue" : "Skip for now",
-                primaryHighlighted: hasKeyOrLocalReady,
-                primaryDisabled: false,
+                primaryTitle: isCheckingKey
+                    ? "Checking key…"
+                    : (allowContinueDespiteKeyProblem ? "Continue anyway" : (hasKeyOrLocalReady ? "Continue" : "Skip for now")),
+                primaryHighlighted: hasKeyOrLocalReady && !isCheckingKey,
+                primaryDisabled: isCheckingKey,
                 primaryAction: { commitProviderAndContinue() }
             )
         }
@@ -691,30 +702,41 @@ private struct OnboardingRootView: View {
     private func commitProviderAndContinue() {
         keyError = nil
         switch provider {
-        case .anthropic:
+        case .anthropic, .openAI:
+            let account: KeychainStore.Account = (provider == .anthropic) ? .anthropic : .openAI
             let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                let status = KeychainStore.saveWithStatus(trimmed, for: .anthropic)
-                guard status == errSecSuccess else {
-                    keyError = KeychainStore.describeError(status)
-                    return
-                }
-                apiKeyInput = ""
-                appState.refreshKeychainStatus()
+            appState.providerChoice = (provider == .anthropic) ? .anthropic : .openAI
+            guard !trimmed.isEmpty else {
+                go(to: 2)
+                return
             }
-            appState.providerChoice = .anthropic
-        case .openAI:
-            let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                let status = KeychainStore.saveWithStatus(trimmed, for: .openAI)
-                guard status == errSecSuccess else {
-                    keyError = KeychainStore.describeError(status)
-                    return
-                }
+            if allowContinueDespiteKeyProblem {
+                // The user saw the warning and chose to continue with this key.
+                allowContinueDespiteKeyProblem = false
                 apiKeyInput = ""
-                appState.refreshKeychainStatus()
+                go(to: 2)
+                return
             }
-            appState.providerChoice = .openAI
+            let status = KeychainStore.saveWithStatus(trimmed, for: account)
+            guard status == errSecSuccess else {
+                keyError = KeychainStore.describeError(status)
+                return
+            }
+            appState.refreshKeychainStatus()
+            // Check the key now, so a typo shows up here instead of on the first real command.
+            isCheckingKey = true
+            let validatorProvider: APIKeyValidator.Provider = (provider == .anthropic) ? .anthropic : .openAI
+            Task { @MainActor in
+                let result = await APIKeyValidator.validate(provider: validatorProvider, key: trimmed)
+                isCheckingKey = false
+                if result.isProblem {
+                    keyError = result.note
+                    allowContinueDespiteKeyProblem = true
+                } else {
+                    apiKeyInput = ""
+                    go(to: 2)
+                }
+            }
         case .local:
             let url = localHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = localModelInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -727,8 +749,8 @@ private struct OnboardingRootView: View {
             if selectedKeySaved {
                 appState.providerChoice = .custom
             }
+            go(to: 2)
         }
-        go(to: 2)
     }
 
     // MARK: - Step 2: Permissions
@@ -834,231 +856,327 @@ private struct OnboardingRootView: View {
         }
     }
 
-    // MARK: - Step 3: Required Voice Pack
+    // MARK: - Step 3: Voice (finishes right away; the voice pack downloads in the background)
 
     private var voicePackStep: some View {
-        let busy = isDownloadingPack || appState.isSileroVADDownloading || (requiresParakeet && appState.isParakeetDownloading)
-        let primaryTitle: String = {
-            if busy { return "Downloading..." }
-            if requiredModelsInstalled { return "Finish Setup" }
-            if downloadFailed { return "Retry Download" }
-            return useCloudSTT ? "Download & Continue (~2 MB)" : "Download & Continue (~632 MB)"
-        }()
+        let parakeetBusy = appState.isParakeetDownloading
+        let primaryTitle = OnboardingWindowController.voiceStepPrimaryTitle(
+            useCloudSTT: useCloudSTT,
+            downloadVoicePack: downloadVoicePack,
+            isParakeetInstalled: appState.isParakeetInstalled,
+            isDownloading: parakeetBusy
+        )
 
         return VStack(alignment: .leading, spacing: 0) {
             stepHeader(
-                title: "Download voice pack",
-                subtitle: "Required once for accurate speech recognition and noise filtering."
+                title: "Set up your voice",
+                subtitle: "Benson works right away with its built-in speech engine. The voice pack makes it more accurate and downloads in the background."
             )
-            .padding(.top, 22)
+            .padding(.top, 16)
 
-            VStack(spacing: 10) {
-                modelRow(
-                    title: "Smart Speech Detection (Silero VAD)",
-                    detail: "Ignores keyboard clicks and background noise (~2 MB)",
-                    installed: appState.isSileroVADInstalled,
-                    downloading: appState.isSileroVADDownloading || (isDownloadingPack && !appState.isSileroVADInstalled),
-                    failed: downloadFailed && !appState.isSileroVADInstalled
-                )
-
-                if requiresParakeet {
-                    modelRow(
-                        title: appState.parakeetModelChoice.shortName,
-                        detail: parakeetDetailLine,
-                        installed: appState.isParakeetInstalled,
-                        downloading: appState.isParakeetDownloading || (isDownloadingPack && !appState.isParakeetInstalled),
-                        failed: downloadFailed && !appState.isParakeetInstalled
-                    )
-                }
-            }
-            .padding(.top, 22)
-
-            if useCloudSTT {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 3) {
-                        ForEach(OnboardingCloudSTT.allCases) { item in
-                            let selected = cloudSTT == item
-                            Button {
-                                cloudSTT = item
-                                downloadError = nil
-                            } label: {
-                                Text(item.rawValue)
-                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? p.segmentSelectedFg : p.textSecondary)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 28)
-                                    .background(Capsule().fill(selected ? p.segmentSelectedBg : Color.clear))
-                            }
-                            .buttonStyle(.plain)
-                        }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if requiresParakeet {
+                        voicePackRow
+                    } else {
+                        cloudSTTSection
                     }
-                    .padding(3)
-                    .background(Capsule().fill(p.segmentTrack))
 
-                    if cloudSTT == .groq && !appState.hasGroqKey {
-                        inputField(label: "Groq API key", placeholder: "gsk_...", text: $groqKeyInput, isSecure: true)
-                    } else if cloudSTT == .openAI && !appState.hasOpenAIKey {
-                        Text("Add an OpenAI API key in step 1 (or in Settings) to use OpenAI cloud voice.")
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            useCloudSTT.toggle()
+                            downloadError = nil
+                        }
+                    } label: {
+                        Text(useCloudSTT ? "Use on-device speech instead ($0)" : "Use cloud transcription instead (OpenAI / Groq)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(p.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    wakePhraseRow
+
+                    optionalVoiceSafetySection
+
+                    if initialStep == 0 {
+                        launchAtLoginRow
+                    }
+
+                    if let err = downloadError {
+                        Text(err)
                             .font(.system(size: 11.5))
                             .foregroundStyle(Color.orange)
+                            .lineLimit(3)
                     }
                 }
-                .padding(.top, 12)
-            }
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    useCloudSTT.toggle()
-                    downloadFailed = false
-                    downloadError = nil
-                }
-            } label: {
-                Text(useCloudSTT ? "Use offline Parakeet voice pack instead ($0)" : "Use cloud transcription instead (OpenAI / Groq)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(p.textSecondary)
-                    .padding(.top, 10)
-            }
-            .buttonStyle(.plain)
-            .disabled(busy)
-
-            if let err = downloadError {
-                Text(err)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.orange)
-                    .lineLimit(2)
-                    .padding(.top, 8)
-            }
-
-            if initialStep == 0 {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Launch at login")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(p.textPrimary)
-                        Text(launchAtLoginNote ?? "Keep Benson ready in your menu bar")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(launchAtLoginNote == nil ? p.textSecondary : Color.orange)
-                            .lineLimit(2)
-                    }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { launchAtLogin },
-                        set: { enabled in toggleLaunchAtLogin(enabled) }
-                    ))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(p.surface)
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
-                )
                 .padding(.top, 14)
+                .padding(.bottom, 8)
             }
 
-            Spacer()
+            footerNav(
+                backStep: initialStep == 0 ? 2 : nil,
+                primaryTitle: primaryTitle,
+                primaryHighlighted: cloudKeyReady,
+                primaryDisabled: !cloudKeyReady,
+                primaryAction: { finishVoiceSetup() }
+            )
+            .padding(.top, 6)
+        }
+    }
 
-            VStack(spacing: 8) {
-                footerNav(
-                    backStep: initialStep == 0 ? 2 : nil,
-                    backDisabled: busy,
-                    primaryTitle: primaryTitle,
-                    primaryHighlighted: !busy && cloudKeyReady,
-                    primaryDisabled: busy || !cloudKeyReady,
-                    primaryAction: {
-                        if requiredModelsInstalled {
-                            completeVoiceSetup(fallbackOffline: false)
-                        } else {
-                            startVoicePackDownload()
-                        }
-                    }
-                )
+    /// The recommended on-device voice pack, with real download progress.
+    private var voicePackRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Voice pack (\(appState.parakeetModelChoice.shortName))")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Text(parakeetDetailLine)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if appState.isParakeetInstalled {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(Color.green)
+                        .accessibilityLabel("Installed")
+                } else if !appState.isParakeetDownloading {
+                    Toggle("Download the voice pack", isOn: $downloadVoicePack)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .accessibilityLabel("Download the voice pack")
+                }
+            }
+            if appState.isParakeetDownloading {
+                if let fraction = appState.parakeetDownloadFraction {
+                    ProgressView(value: fraction)
+                        .controlSize(.small)
+                        .accessibilityLabel("Voice pack download")
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(p.surface)
+                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
+        )
+        .shadow(color: p.cardShadow, radius: 2, y: 1)
+    }
 
-                if downloadFailed && !busy && !requiredModelsInstalled {
+    private var cloudSTTSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 3) {
+                ForEach(OnboardingCloudSTT.allCases) { item in
+                    let selected = cloudSTT == item
                     Button {
-                        completeVoiceSetup(fallbackOffline: true)
+                        cloudSTT = item
+                        downloadError = nil
                     } label: {
-                        Text("Continue with lighter voice for now")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(p.textTertiary)
-                            .frame(height: 24)
+                        Text(item.rawValue)
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? p.segmentSelectedFg : p.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 28)
+                            .background(Capsule().fill(selected ? p.segmentSelectedBg : Color.clear))
                     }
                     .buttonStyle(.plain)
                 }
             }
+            .padding(3)
+            .background(Capsule().fill(p.segmentTrack))
+
+            if cloudSTT == .groq && !appState.hasGroqKey {
+                inputField(label: "Groq API key", placeholder: "gsk_...", text: $groqKeyInput, isSecure: true)
+            } else if cloudSTT == .openAI && !appState.hasOpenAIKey {
+                Text("Add an OpenAI API key in step 1 (or in Settings) to use OpenAI cloud voice.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.orange)
+            } else {
+                Text("Only short command clips are sent for transcription.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.textTertiary)
+            }
         }
+    }
+
+    /// "Hey Benson" is harder to trigger by accident than the name alone.
+    private var wakePhraseRow: some View {
+        let presets = VoiceLexicon.active.wake.selectablePhrases
+        let current = WakePhraseChoice.from(wakeWord: appState.wakeWord, presets: presets)
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Wake phrase")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.textPrimary)
+                Text("\"Hey Benson\" is harder to trigger by accident")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.textSecondary)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 3) {
+                ForEach(presets, id: \.self) { preset in
+                    let selected = current == .preset(preset)
+                    Button {
+                        appState.wakeWord = preset
+                    } label: {
+                        Text(WakePhraseChoice.displayName(forPreset: preset))
+                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? p.segmentSelectedFg : p.textSecondary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(Capsule().fill(selected ? p.segmentSelectedBg : Color.clear))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(Capsule().fill(p.segmentTrack))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(p.surface)
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
+        )
+    }
+
+    /// Voice ID and echo cancellation are Beta and stay off unless chosen here or in Settings.
+    private var optionalVoiceSafetySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Optional (Beta)")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(p.textSecondary)
+            betaToggleRow(
+                title: "Voice ID",
+                detail: SpeakerVerifierController.isSupportedOnThisOS
+                    ? "Only act on your voice (~8 MB). Record three short phrases in Settings to finish."
+                    : "Only act on your voice. Needs macOS 15 or later.",
+                isOn: Binding(
+                    get: { appState.useSpeakerVerification },
+                    set: { enabled in
+                        appState.useSpeakerVerification = enabled
+                        if enabled && !appState.isSpeakerModelInstalled {
+                            Task { @MainActor in
+                                _ = await SpeakerVerifierController.shared.downloadModelIfNeeded { _ in }
+                                appState.isSpeakerModelInstalled = SpeakerVerifierController.shared.isModelInstalled
+                            }
+                        }
+                    }
+                ),
+                enabled: SpeakerVerifierController.isSupportedOnThisOS
+            )
+            betaToggleRow(
+                title: "Echo cancellation",
+                detail: SystemAudioLoopback.isSupported
+                    ? "Hears you over music or video from the Mac's speakers (~19 MB). macOS asks for audio-capture permission."
+                    : "Hears you over the Mac's speakers. Needs macOS 14.2 or later.",
+                isOn: Binding(
+                    get: { appState.useSpeechEnhancement },
+                    set: { enabled in
+                        appState.useSpeechEnhancement = enabled
+                        if enabled && !appState.isEnhancerModelInstalled {
+                            Task { @MainActor in
+                                _ = await SpeechEnhancerController.shared.downloadModelIfNeeded { _ in }
+                                appState.isEnhancerModelInstalled = SpeechEnhancerController.shared.isModelInstalled
+                            }
+                        }
+                    }
+                ),
+                enabled: SystemAudioLoopback.isSupported
+            )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(p.surface)
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
+        )
+    }
+
+    private func betaToggleRow(title: String, detail: String, isOn: Binding<Bool>, enabled: Bool) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.textPrimary)
+                Text(detail)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Toggle(title, isOn: isOn)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+                .disabled(!enabled)
+                .accessibilityLabel(title)
+        }
+    }
+
+    private var launchAtLoginRow: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Launch at login")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(p.textPrimary)
+                Text(launchAtLoginNote ?? "Keep Benson ready in your menu bar")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(launchAtLoginNote == nil ? p.textSecondary : Color.orange)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Toggle("Launch at login", isOn: Binding(
+                get: { launchAtLogin },
+                set: { enabled in toggleLaunchAtLogin(enabled) }
+            ))
+            .toggleStyle(.switch)
+            .labelsHidden()
+            .controlSize(.small)
+            .accessibilityLabel("Launch at login")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(p.surface)
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
+        )
     }
 
     private var parakeetDetailLine: String {
         if appState.isParakeetInstalled {
-            return "Installed. Runs on Apple Neural Engine ($0 offline)."
+            return "Installed. Runs on the Apple Neural Engine ($0, offline)."
         }
         let note = appState.parakeetStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !note.isEmpty && (appState.isParakeetDownloading || isDownloadingPack) {
+        if appState.isParakeetDownloading {
+            return note.isEmpty ? "Downloading in the background…" : note
+        }
+        if !note.isEmpty {
             return note
         }
-        return "High-accuracy offline transcription (~630 MB once, $0)"
+        return downloadVoicePack
+            ? "About 2.5x more accurate on casual speech (~632 MB once, $0). Downloads in the background after you finish."
+            : "Skipped for now. You can add it any time in Settings."
     }
 
-    private func startVoicePackDownload() {
-        if useCloudSTT && cloudSTT == .groq && !appState.hasGroqKey {
-            let trimmed = groqKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            let status = KeychainStore.saveWithStatus(trimmed, for: .groq)
-            guard status == errSecSuccess else {
-                downloadError = KeychainStore.describeError(status)
-                return
-            }
-            groqKeyInput = ""
-            appState.refreshKeychainStatus()
-        }
-
-        downloadTask?.cancel()
-        downloadFailed = false
-        downloadError = nil
-        isDownloadingPack = true
-        appState.useSileroVAD = true
-        if !useCloudSTT {
-            appState.sttMode = EarlybirdLocalSTT.isAvailableOnDisk() ? .earlybird : .parakeet
-        } else {
-            appState.sttMode = cloudSTT == .groq ? .groq : .openAI
-        }
-
-        if !appState.isSileroVADInstalled && !appState.isSileroVADDownloading {
-            SileroVADController.shared.downloadAndLoad()
-        }
-        if requiresParakeet && !appState.isParakeetInstalled && !appState.isParakeetDownloading {
-            ParakeetLocalSTT.shared.downloadModel()
-        }
-
-        downloadTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            while !Task.isCancelled {
-                let active = appState.isSileroVADDownloading || (requiresParakeet && appState.isParakeetDownloading)
-                if !active { break }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-            guard !Task.isCancelled else { return }
-
-            appState.isSileroVADInstalled = SileroVADController.isModelCachedOnDisk()
-            ParakeetLocalSTT.shared.refreshInstallState()
-            isDownloadingPack = false
-
-            if requiredModelsInstalled {
-                downloadFailed = false
-                downloadError = nil
-                completeVoiceSetup(fallbackOffline: false)
-            } else {
-                downloadFailed = true
-                let note = appState.parakeetStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                downloadError = note.isEmpty ? "Download did not finish. Check your connection and try again." : note
-            }
-        }
-    }
-
-    private func completeVoiceSetup(fallbackOffline: Bool) {
+    /// Finishes setup immediately. The speech-detection model (~2 MB) and, when chosen, the voice
+    /// pack download in the background; Benson uses the bundled engine until they are ready and
+    /// switches over by itself.
+    private func finishVoiceSetup() {
         if useCloudSTT && cloudSTT == .groq && !appState.hasGroqKey {
             let trimmed = groqKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
@@ -1071,19 +1189,21 @@ private struct OnboardingRootView: View {
                 appState.refreshKeychainStatus()
             }
         }
+        downloadError = nil
         appState.useSileroVAD = true
         if useCloudSTT {
             appState.sttMode = cloudSTT == .groq ? .groq : .openAI
         } else {
             appState.sttMode = EarlybirdLocalSTT.isAvailableOnDisk() ? .earlybird : .parakeet
         }
-        if !fallbackOffline {
-            appState.hasCompletedOnboarding = true
-            go(to: 4)
-        } else {
-            appState.hasCompletedOnboarding = true
-            onClose()
+        if !appState.isSileroVADInstalled && !appState.isSileroVADDownloading {
+            SileroVADController.shared.downloadAndLoad()
         }
+        if requiresParakeet && downloadVoicePack && !appState.isParakeetInstalled && !appState.isParakeetDownloading {
+            ParakeetLocalSTT.shared.downloadModel()
+        }
+        appState.hasCompletedOnboarding = true
+        go(to: 4)
     }
 
     private func toggleLaunchAtLogin(_ enabled: Bool) {
@@ -1105,38 +1225,74 @@ private struct OnboardingRootView: View {
 
     private var doneStep: some View {
         VStack(spacing: 0) {
-            Spacer()
-
-            BensonOnboardingOrb(size: 80, isComplete: true, isDark: isDark)
-                .padding(.bottom, 22)
+            BensonOnboardingOrb(size: 62, isComplete: true, isDark: isDark)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
 
             Text("You're all set")
-                .font(.system(size: 25, weight: .semibold))
+                .font(.system(size: 23, weight: .semibold))
                 .tracking(-0.4)
                 .foregroundStyle(p.textPrimary)
 
-            Text("Benson lives in your menu bar.\nTry either of these anytime:")
-                .font(.system(size: 13.5))
+            Text("Benson lives in your menu bar. Things to try:")
+                .font(.system(size: 13))
                 .foregroundStyle(p.textSecondary)
                 .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .padding(.top, 8)
+                .padding(.top, 5)
 
-            VStack(spacing: 10) {
+            VStack(spacing: 7) {
                 tipRow(
                     icon: "waveform",
-                    headline: "\"Benson, open YouTube\"",
+                    headline: "\"\(WakePhraseChoice.displayName(forPreset: appState.wakeWord.lowercased())), open YouTube\"",
                     detail: "Say it once, then keep talking naturally"
                 )
                 tipRow(
+                    icon: "cursorarrow.rays",
+                    headline: "\"What is this?\"",
+                    detail: "Explains what is under your cursor"
+                )
+                tipRow(
+                    icon: "doc.text.magnifyingglass",
+                    headline: "\"Summarize this page\"",
+                    detail: "Reads the screen and answers in a card"
+                )
+                tipRow(
                     icon: "command",
-                    headline: "Option + Space",
+                    headline: appState.notchBarHotkey.displayName,
                     detail: "Type silently from the notch anytime"
                 )
+                tipRow(
+                    icon: "stop.circle",
+                    headline: "To stop Benson",
+                    detail: "Press Esc twice, say \"stop\", or click the square on the pill"
+                )
             }
-            .padding(.top, 26)
+            .padding(.top, 14)
 
-            Spacer()
+            if appState.isParakeetDownloading {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let fraction = appState.parakeetDownloadFraction {
+                        ProgressView(value: fraction)
+                            .controlSize(.small)
+                            .accessibilityLabel("Voice pack download")
+                    }
+                    Text(appState.parakeetStatusNote.isEmpty
+                         ? "The voice pack is downloading in the background."
+                         : "\(appState.parakeetStatusNote). You can start using Benson now.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 10)
+            } else if !appState.parakeetStatusNote.isEmpty && !appState.isParakeetInstalled && requiresParakeet {
+                Text("\(appState.parakeetStatusNote) Benson keeps working with the built-in engine; retry in Settings.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 10)
+            }
+
+            Spacer(minLength: 8)
 
             Button(action: onClose) {
                 Text("Start Using Benson")
@@ -1228,49 +1384,6 @@ private struct OnboardingRootView: View {
                         )
                 }
                 .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(p.surface)
-                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
-        )
-        .shadow(color: p.cardShadow, radius: 2, y: 1)
-    }
-
-    private func modelRow(title: String, detail: String, installed: Bool, downloading: Bool, failed: Bool) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(p.textPrimary)
-                Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(p.textSecondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 8)
-            if installed {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 18))
-                    .foregroundStyle(Color.green)
-            } else if downloading {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 20, height: 20)
-            } else if failed {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 18))
-                    .foregroundStyle(Color.orange)
-            } else {
-                Text("Required")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(p.badgeFg)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(p.badgeBg))
             }
         }
         .padding(.horizontal, 14)
