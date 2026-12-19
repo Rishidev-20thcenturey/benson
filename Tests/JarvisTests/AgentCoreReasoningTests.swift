@@ -278,3 +278,100 @@ final class AgentCoreReasoningTests: XCTestCase {
         XCTAssertTrue(TurnReasoningPolicy.shouldRerunForEscalation(modelChanges: false, effortChanges: false, thinkingChanges: true))
     }
 }
+
+/// Opt-in server-side web search on the Anthropic route.
+final class AgentCoreServerSearchTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        AnthropicClient.resetRuntimeFlagsForTesting()
+    }
+
+    override func tearDown() {
+        AnthropicClient.resetRuntimeFlagsForTesting()
+        super.tearDown()
+    }
+
+    private func payload(search: Bool) -> LLMRequestPayload {
+        var p = LLMRequestPayload(
+            systemPrompt: "sys",
+            messages: [ConversationMessage(role: .user, text: "USER COMMAND: what's the weather in NYC")],
+            tier: .fast,
+            modelID: "claude-haiku-5-5",
+            apiKey: "k"
+        )
+        p.serverWebSearch = search
+        return p
+    }
+
+    func testSearchToolIsOnlyOfferedWhenAskedAndNeverForcesTheBatchTool() throws {
+        let off = AnthropicClient.shared.buildRequestBody(payload(search: false))
+        XCTAssertEqual((off["tools"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((off["tool_choice"] as? [String: Any])?["type"] as? String, "tool")
+
+        let on = AnthropicClient.shared.buildRequestBody(payload(search: true))
+        let tools = try XCTUnwrap(on["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.count, 2)
+        XCTAssertEqual(tools[0]["name"] as? String, "execute_batch", "the cached batch tool stays first")
+        XCTAssertEqual(tools[1]["type"] as? String, "web_search_20250305")
+        XCTAssertEqual(tools[1]["name"] as? String, "web_search")
+        XCTAssertEqual(tools[1]["max_uses"] as? Int, AnthropicClient.serverWebSearchMaxUses)
+        // A forced tool call would make the search tool unreachable.
+        XCTAssertEqual((on["tool_choice"] as? [String: Any])?["type"] as? String, "auto")
+    }
+
+    func testARejectedSearchToolIsDroppedForTheSession() {
+        var tried: Set<String> = []
+        let body = #"{"type":"error","error":{"type":"invalid_request_error","message":"Web search is not enabled for this organization."}}"#
+        guard case .retry(let next) = AnthropicClient.shared.nextFallback(after: body, payload: payload(search: true), options: .init(), tried: &tried) else {
+            return XCTFail("expected a retry without the search tool")
+        }
+        XCTAssertFalse(next.includeServerWebSearch)
+        let retried = AnthropicClient.shared.buildRequestBody(payload(search: true), options: next)
+        XCTAssertEqual((retried["tools"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((retried["tool_choice"] as? [String: Any])?["type"] as? String, "tool")
+
+        AnthropicClient.serverWebSearchDisabled = true
+        let later = AnthropicClient.shared.buildRequestBody(payload(search: true))
+        XCTAssertEqual((later["tools"] as? [[String: Any]])?.count, 1, "later requests skip the failed attempt")
+    }
+
+    func testSearchResponseIsParsedWithoutMixingTheQueryIntoThePlan() throws {
+        // Preamble, search, result, then the batch call: only the batch call is the plan.
+        let withPlan = #"""
+        {"content":[
+          {"type":"text","text":"I'll look that up."},
+          {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"nyc weather"}},
+          {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://example.com","title":"Weather","encrypted_content":"abc"}]},
+          {"type":"tool_use","id":"toolu_1","name":"execute_batch","input":{"ignore":false,"actions":[],"done":true,"need_screenshot":false,"escalate_deep":false,"say":"It is 41 F and cloudy in New York."}}
+        ],"stop_reason":"tool_use","usage":{"input_tokens":6000,"output_tokens":120,"server_tool_use":{"web_search_requests":1}}}
+        """#
+        let parsed = try AnthropicClient.shared.parseMessagesAPIResponseDetailed(Data(withPlan.utf8), modelID: "claude-haiku-5-5")
+        XCTAssertFalse(parsed.repliedWithoutTool)
+        XCTAssertEqual(parsed.plan.say, "It is 41 F and cloudy in New York.")
+        // One search adds its published per-search price to the estimate.
+        let tokensOnly = JarvisPrompts.estimateCostUSD(modelID: "claude-haiku-5-5", uncachedInput: 6000, cachedRead: 0, output: 120)
+        XCTAssertEqual(try XCTUnwrap(parsed.usage).estimatedUSD, tokensOnly + AnthropicClient.serverWebSearchUSDPerSearch, accuracy: 1e-9)
+
+        // A plain-text answer after a search: the preamble before the search is not part of it.
+        let textAnswer = #"""
+        {"content":[
+          {"type":"text","text":"I'll look that up."},
+          {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"nyc weather"}},
+          {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]},
+          {"type":"text","text":"It is 41 F "},
+          {"type":"text","text":"and cloudy."}
+        ],"stop_reason":"end_turn"}
+        """#
+        let text = try AnthropicClient.shared.parseMessagesAPIResponseDetailed(Data(textAnswer.utf8), modelID: "claude-haiku-5-5")
+        XCTAssertTrue(text.repliedWithoutTool)
+        XCTAssertEqual(text.plan.say, "It is 41 F and cloudy.")
+    }
+
+    func testAPausedSearchTurnWithNoPlanIsNotTreatedAsAnAnswer() {
+        let paused = #"{"content":[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"x"}}],"stop_reason":"pause_turn"}"#
+        XCTAssertThrowsError(try AnthropicClient.shared.parseMessagesAPIResponseDetailed(Data(paused.utf8), modelID: "claude-haiku-5-5")) { error in
+            XCTAssertTrue(error is AnthropicClient.ServerSearchPausedError)
+        }
+    }
+}

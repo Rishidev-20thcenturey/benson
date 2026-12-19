@@ -29,6 +29,14 @@ public extension AppState {
         set { setAgentCoreBool(newValue, key: "jarvis.confirmSends") }
     }
 
+    /// Offer Anthropic's server-side web search tool on the Anthropic route: results arrive inside the same
+    /// response instead of costing a second turn. It costs 10 USD per 1,000 searches on top of tokens, sends
+    /// every turn with `tool_choice: auto`, and treats the session as web-tainted. Default OFF.
+    var anthropicServerWebSearch: Bool {
+        get { agentCoreBool("jarvis.anthropicServerWebSearch", default: false) }
+        set { setAgentCoreBool(newValue, key: "jarvis.anthropicServerWebSearch") }
+    }
+
     /// Use GPT-6.1 Terra instead of GPT-6 Luna for screenshot turns on the OpenAI route. Terra is the stronger
     /// vision model and costs about ten times more per token. Default OFF.
     var openAIUseTerraForVision: Bool {
@@ -127,6 +135,11 @@ public struct AgentCoreSettingsRows: View {
             "High-Resolution Screenshots",
             "Experimental: native resolution on Claude models. Sharper small text, bigger uploads; compare timings in the log",
             isOn: $appState.highResScreenshots
+        )
+        row(
+            "Anthropic: Server-Side Web Search",
+            "Experimental: search results arrive in the same reply. $10 per 1,000 searches; local search stays as the fallback",
+            isOn: $appState.anthropicServerWebSearch
         )
         row(
             "OpenAI: Use GPT-6.1 Terra for Screenshots",

@@ -2292,6 +2292,14 @@ public final class JarvisOrchestrator {
                     effectiveEffort: effectiveEffort
                 )
                 let useAutoToolChoice = taskUsesAutoToolChoice
+                // Opt-in server-side web search. Web results reach the model inside the same response as its
+                // actions, so the session is treated as tainted before those actions are judged.
+                let useServerWebSearch = state.anthropicServerWebSearch
+                    && route.label == "Anthropic"
+                    && !AnthropicClient.serverWebSearchDisabled
+                if useServerWebSearch {
+                    sessionWebTainted = true
+                }
                 let payload: LLMRequestPayload = {
                     var p = LLMRequestPayload(
                         systemPrompt: JarvisPrompts.systemPrompt,
@@ -2304,6 +2312,7 @@ public final class JarvisOrchestrator {
                     )
                     p.toolChoiceAuto = useAutoToolChoice
                     p.topLevelEffortToken = baseEffortToken
+                    p.serverWebSearch = useServerWebSearch
                     return p
                 }()
                 preActionHash = ScreenVisionEngine.shared.currentRingHash()
@@ -2862,6 +2871,14 @@ public final class JarvisOrchestrator {
                     effectiveEffort: effectiveEffort
                 )
                 let useAutoToolChoice = taskUsesAutoToolChoice
+                // Opt-in server-side web search. Web results reach the model inside the same response as its
+                // actions, so the session is treated as tainted before those actions are judged.
+                let useServerWebSearch = state.anthropicServerWebSearch
+                    && route.label == "Anthropic"
+                    && !AnthropicClient.serverWebSearchDisabled
+                if useServerWebSearch {
+                    sessionWebTainted = true
+                }
                 let payload: LLMRequestPayload = {
                     var p = LLMRequestPayload(
                         systemPrompt: JarvisPrompts.systemPrompt,
@@ -2874,6 +2891,7 @@ public final class JarvisOrchestrator {
                     )
                     p.toolChoiceAuto = useAutoToolChoice
                     p.topLevelEffortToken = baseEffortToken
+                    p.serverWebSearch = useServerWebSearch
                     return p
                 }()
 
@@ -3145,6 +3163,9 @@ public final class JarvisOrchestrator {
                     outputTokens: usage.outputTokens,
                     estimatedUSD: usage.estimatedUSD
                 )
+            }
+            if llmResult.serverWebSearches > 0 {
+                state.appendLog("Server-side web search: \(llmResult.serverWebSearches) search\(llmResult.serverWebSearches == 1 ? "" : "es") in this turn")
             }
 
             let plan = llmResult.plan

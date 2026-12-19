@@ -542,6 +542,9 @@ public struct LLMRequestPayload: Sendable {
     /// Anthropic only: explicit top-level `output_config.effort`, held constant for the session while
     /// `ConversationMessage.effortMarker` raises or lowers the level per message. Nil keeps the tier mapping.
     public var topLevelEffortToken: String? = nil
+    /// Anthropic only, opt-in: offer the server-side web search tool, whose results arrive inside the same
+    /// response. It needs `tool_choice: auto`, so every request that carries it is sent that way.
+    public var serverWebSearch: Bool = false
 
     public init(
         systemPrompt: String,
@@ -569,6 +572,8 @@ public struct LLMResponseResult: Sendable {
     public let usage: LLMTokenUsage?
     /// True when the model answered in plain text without calling `execute_batch` (possible under `tool_choice: auto`).
     public var repliedWithoutTool: Bool = false
+    /// Server-side web searches the provider ran while producing this response.
+    public var serverWebSearches: Int = 0
 
     public init(
         plan: ModelPlanResponse,

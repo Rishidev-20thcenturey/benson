@@ -30,11 +30,36 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         var perMessageEffort: Bool = true
         /// Use `tool_choice: auto` even if the payload asked for a forced call.
         var forceAutoToolChoice: Bool = false
+        /// Offer the server-side web search tool when the payload asked for it.
+        var includeServerWebSearch: Bool = true
     }
 
     private struct RuntimeFlags {
         var perMessageEffortDisabled = false
+        var serverWebSearchDisabled = false
         var forcedToolChoiceRejectedModels: Set<String> = []
+    }
+
+    /// Basic server-side web search (no dynamic filtering, so no code execution is involved).
+    public static let serverWebSearchToolType = "web_search_20250305"
+    public static let serverWebSearchMaxUses = 3
+    /// Published price: 10 USD per 1,000 searches, on top of tokens.
+    public static let serverWebSearchUSDPerSearch = 0.01
+
+    /// True after the API refused the server-side web search tool once (for example the organization has it
+    /// switched off). Later requests leave it out and the local search action is used instead.
+    public static var serverWebSearchDisabled: Bool {
+        get { runtimeFlags.withLock { $0.serverWebSearchDisabled } }
+        set { runtimeFlags.withLock { $0.serverWebSearchDisabled = newValue } }
+    }
+
+    static func usesServerWebSearch(_ payload: LLMRequestPayload, options: RequestOptions) -> Bool {
+        payload.serverWebSearch && options.includeServerWebSearch && !serverWebSearchDisabled
+    }
+
+    static func bodyRejectsServerWebSearch(_ body: String) -> Bool {
+        let low = body.lowercased()
+        return low.contains("web_search") || low.contains("web search")
     }
 
     /// Learned at runtime from 400 responses so a rejected request shape is never sent twice.
@@ -82,6 +107,11 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         case giveUp
     }
 
+    /// The provider stopped with `pause_turn` during server-side search and no plan was produced.
+    struct ServerSearchPausedError: Error {
+        let message = "Anthropic paused the turn during web search before a plan was produced"
+    }
+
     /// Decides the next request shape after a 400, one change at a time: `auto` tool choice for models that
     /// reject a forced call, then top-level effort instead of per-message effort, then `high` instead of `max`.
     func nextFallback(
@@ -96,6 +126,11 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             tried.insert("auto")
             Self.rememberForcedToolChoiceRejected(payload.modelID)
             next.forceAutoToolChoice = true
+            return .retry(next)
+        }
+        if Self.usesServerWebSearch(payload, options: options), !tried.contains("search"), Self.bodyRejectsServerWebSearch(body) {
+            tried.insert("search")
+            next.includeServerWebSearch = false
             return .retry(next)
         }
         if options.perMessageEffort, Self.usesPerMessageEffort(payload), !tried.contains("perMessage") {
@@ -117,6 +152,9 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     private func noteSuccess(options: RequestOptions, tried: Set<String>) {
         if tried.contains("perMessage"), !options.perMessageEffort {
             Self.perMessageEffortDisabled = true
+        }
+        if tried.contains("search"), !options.includeServerWebSearch {
+            Self.serverWebSearchDisabled = true
         }
     }
 
@@ -144,7 +182,22 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             throw LLMClientError.httpError(status, errText)
         }
 
-        let parsed = try parseMessagesAPIResponseDetailed(finalData, modelID: payload.modelID)
+        let parsed: (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool)
+        do {
+            parsed = try parseMessagesAPIResponseDetailed(finalData, modelID: payload.modelID)
+        } catch let pausedError as ServerSearchPausedError {
+            guard Self.usesServerWebSearch(payload, options: options) else {
+                throw LLMClientError.invalidResponse(pausedError.message)
+            }
+            var withoutSearch = options
+            withoutSearch.includeServerWebSearch = false
+            let (data, status) = try await sendMessagesRequest(payload: payload, options: withoutSearch)
+            guard (200..<300).contains(status) else {
+                let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
+                throw LLMClientError.httpError(status, errText)
+            }
+            parsed = try parseMessagesAPIResponseDetailed(data, modelID: payload.modelID)
+        }
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
@@ -206,6 +259,16 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     continue
                 }
                 throw LLMClientError.httpError(400, errText)
+            } catch let pausedError as ServerSearchPausedError {
+                // A long server-side search paused the turn before the plan was written. Benson keeps no
+                // provider content blocks to resume from, so the turn is redone once without the server tool
+                // (the plan can still search through the local action). Nothing has been executed yet.
+                guard Self.usesServerWebSearch(payload, options: options), !tried.contains("paused") else {
+                    throw LLMClientError.invalidResponse(pausedError.message)
+                }
+                tried.insert("paused")
+                options.includeServerWebSearch = false
+                continue
             }
         }
     }
@@ -260,6 +323,10 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         var ignoreScanner = StreamingIgnoreFlagScanner()
         var toolJSONBuffer = ""
         var activeToolBlockIndex: Int? = nil
+        // Block types by index, so input for a server tool (web search) is never mistaken for the plan.
+        var blockTypes: [Int: String] = [:]
+        var serverSearches = 0
+        var pausedTurn = false
         var textBuffer = ""
         var uncachedIn = 0
         var cacheRead = 0
@@ -285,11 +352,16 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 }
 
             case "content_block_start":
-                if activeToolBlockIndex == nil,
-                   let idx = (event["index"] as? NSNumber)?.intValue,
+                if let idx = (event["index"] as? NSNumber)?.intValue,
                    let block = event["content_block"] as? [String: Any],
-                   (block["type"] as? String) == "tool_use" {
-                    activeToolBlockIndex = idx
+                   let blockType = block["type"] as? String {
+                    blockTypes[idx] = blockType
+                    if blockType == "tool_use", activeToolBlockIndex == nil {
+                        activeToolBlockIndex = idx
+                    } else if blockType == "web_search_tool_result" {
+                        // Text written before the search ("I'll look that up") is not part of the answer.
+                        textBuffer = ""
+                    }
                 }
 
             case "content_block_delta":
@@ -297,7 +369,10 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                    let deltaType = delta["type"] as? String {
                     let blockIdx = (event["index"] as? NSNumber)?.intValue
                     if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
-                        if activeToolBlockIndex == nil || blockIdx == nil || blockIdx == activeToolBlockIndex {
+                        // Only the `execute_batch` call carries the plan. A `server_tool_use` block streams its
+                        // own input (the search query) the same way and must be skipped.
+                        let isPlanBlock = blockIdx.flatMap { blockTypes[$0] }.map { $0 == "tool_use" } ?? true
+                        if isPlanBlock && (activeToolBlockIndex == nil || blockIdx == nil || blockIdx == activeToolBlockIndex) {
                             toolJSONBuffer += partial
                             // Report `ignore` before any action in the same fragment is released.
                             if let ignoreFlag = ignoreScanner.feed(partial) {
@@ -322,9 +397,16 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     if let out = (u["output_tokens"] as? NSNumber)?.intValue {
                         outputTokens = out
                     }
+                    if let serverUse = u["server_tool_use"] as? [String: Any],
+                       let searches = (serverUse["web_search_requests"] as? NSNumber)?.intValue {
+                        serverSearches = searches
+                    }
                 }
                 if let delta = event["delta"] as? [String: Any] {
                     let stopReason = delta["stop_reason"] as? String
+                    if stopReason == "pause_turn" {
+                        pausedTurn = true
+                    }
                     if stopReason == "max_tokens" {
                         throw LLMClientError.invalidResponse("Anthropic response truncated at max_tokens")
                     }
@@ -358,6 +440,11 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             try handleSSEPayload(data)
         }
 
+        // A paused turn with no plan cannot be resumed here: let the caller redo it without server search.
+        if pausedTurn && toolJSONBuffer.isEmpty {
+            throw ServerSearchPausedError()
+        }
+
         // Under `tool_choice: auto` the model may answer in text with no tool call: surface that to the caller
         // instead of treating it as a crash, so the loop can nudge once or accept it as the final reply.
         let plan: ModelPlanResponse
@@ -374,7 +461,6 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         } else {
             throw LLMClientError.invalidResponse("Empty Anthropic streaming response")
         }
-
         let usage: LLMTokenUsage? = sawUsage ? LLMTokenUsage(
             inputTokens: uncachedIn + cacheWrite,
             cachedReadTokens: cacheRead,
@@ -386,7 +472,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 cachedRead: cacheRead,
                 cacheWrite: cacheWrite,
                 output: outputTokens
-            )
+            ) + Double(serverSearches) * Self.serverWebSearchUSDPerSearch
         ) : nil
 
         let elapsed = start.duration(to: clock.now)
@@ -399,6 +485,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             usage: usage
         )
         result.repliedWithoutTool = repliedWithoutTool
+        result.serverWebSearches = serverSearches
         return result
     }
 
@@ -422,6 +509,25 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
+    }
+
+    /// `execute_batch` always comes first so its cached definition is unaffected by the optional search tool.
+    static func toolsArray(offerServerSearch: Bool) -> [[String: Any]] {
+        var tools: [[String: Any]] = [
+            [
+                "name": "execute_batch",
+                "description": "Execute batched macOS/web actions, draw on screen, and reply concisely when done.",
+                "input_schema": JarvisPrompts.executeBatchJSONSchema
+            ]
+        ]
+        if offerServerSearch {
+            tools.append([
+                "type": serverWebSearchToolType,
+                "name": "web_search",
+                "max_uses": serverWebSearchMaxUses
+            ])
+        }
+        return tools
     }
 
     /// Top-level `output_config.effort` for this request. With per-message effort available it is the session's
@@ -493,8 +599,11 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         // Never force the tool on a model that rejects it. `auto` also lets adaptive thinking run, so it is
         // used whenever the turn asked for it and whenever the effort in effect is Medium or higher: a user
         // who configured Medium, High or Max wants the thinking that a forced call would skip.
+        // The server-side web search tool can only be called when the tool is not forced.
+        let offerServerSearch = Self.usesServerWebSearch(payload, options: options)
         let autoToolChoice = options.forceAutoToolChoice
             || payload.toolChoiceAuto
+            || offerServerSearch
             || Self.modelRejectsForcedToolChoice(payload.modelID)
             || TurnReasoningPolicy.effortAllowsThinking(effortInEffect ?? effort)
         let maxTokens = TurnReasoningPolicy.anthropicMaxTokens(
@@ -518,13 +627,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     "cache_control": ["type": "ephemeral", "ttl": "1h"]
                 ]
             ],
-            "tools": [
-                [
-                    "name": "execute_batch",
-                    "description": "Execute batched macOS/web actions, draw on screen, and reply concisely when done.",
-                    "input_schema": JarvisPrompts.executeBatchJSONSchema
-                ]
-            ],
+            "tools": Self.toolsArray(offerServerSearch: offerServerSearch),
             "tool_choice": toolChoice,
             "messages": apiMessages
         ]
@@ -593,15 +696,22 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             }
         }
 
-        // Thinking blocks are skipped: only a tool call or text carries the plan.
-        for block in content {
-            if (block["type"] as? String) == "text",
-               let txt = block["text"] as? String, !txt.isEmpty {
-                if let decoded = try? JarvisPrompts.decodePlan(from: txt) {
-                    return (decoded, usage, false)
-                }
-                return (ModelPlanResponse(say: txt, actions: [], done: true), usage, true)
+        // Thinking blocks are skipped: only a tool call or text carries the plan. With server-side search the
+        // answer is the text after the last search result (text before it is the "I'll look that up" preamble).
+        let lastResultIndex = content.lastIndex { ($0["type"] as? String) == "web_search_tool_result" }
+        let answerBlocks = lastResultIndex.map { Array(content[($0 + 1)...]) } ?? content
+        let answerText = answerBlocks
+            .filter { ($0["type"] as? String) == "text" }
+            .compactMap { $0["text"] as? String }
+            .joined()
+        if !answerText.isEmpty {
+            if let decoded = try? JarvisPrompts.decodePlan(from: answerText) {
+                return (decoded, usage, false)
             }
+            return (ModelPlanResponse(say: answerText, actions: [], done: true), usage, true)
+        }
+        if (root["stop_reason"] as? String) == "pause_turn" {
+            throw ServerSearchPausedError()
         }
 
         if (root["stop_reason"] as? String) == "max_tokens" {
@@ -616,13 +726,14 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         let cacheRead = (u["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0
         let cacheWrite = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue ?? 0
         let output = (u["output_tokens"] as? NSNumber)?.intValue ?? 0
+        let searches = ((u["server_tool_use"] as? [String: Any])?["web_search_requests"] as? NSNumber)?.intValue ?? 0
         let usd = JarvisPrompts.estimateCostUSD(
             modelID: modelID,
             uncachedInput: uncachedIn,
             cachedRead: cacheRead,
             cacheWrite: cacheWrite,
             output: output
-        )
+        ) + Double(searches) * serverWebSearchUSDPerSearch
         return LLMTokenUsage(
             inputTokens: uncachedIn + cacheWrite,
             cachedReadTokens: cacheRead,
