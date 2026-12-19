@@ -115,6 +115,57 @@ final class OpenRouterTests: XCTestCase {
         XCTAssertNil(directReq.value(forHTTPHeaderField: "HTTP-Referer"))
     }
 
+    func testOpenRouterChatUsesReportedCostAndPreservesTokenCounts() throws {
+        let endpoint = try XCTUnwrap(CustomOpenAIClient.resolvedEndpointURL(from: OpenRouterCatalog.baseURL))
+        let model = "vendor/vision"
+        func parse(_ cost: String, url: URL) throws -> LLMTokenUsage {
+            let data = Data("""
+            {"choices":[{"message":{"content":"Ready"}}],
+             "usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":20},
+                      "completion_tokens":10,"cost":\(cost)}}
+            """.utf8)
+            let response = try CustomOpenAIClient.shared.parseChatCompletionsResponse(data, modelID: model, endpointURL: url)
+            return try XCTUnwrap(response.usage)
+        }
+        let usage = try parse("0.0123", url: endpoint)
+        XCTAssertEqual(usage.estimatedUSD, 0.0123, accuracy: 1e-12)
+        XCTAssertEqual(usage.inputTokens, 80)
+        XCTAssertEqual(usage.cachedReadTokens, 20)
+        XCTAssertEqual(usage.outputTokens, 10)
+        XCTAssertEqual(try parse("0", url: endpoint).estimatedUSD, 0)
+        let estimate = JarvisPrompts.estimateCostUSD(modelID: model, uncachedInput: 80, cachedRead: 20, output: 10)
+        for invalid in ["-1", "null", "true", "false", "\"0.01\""] {
+            XCTAssertEqual(try parse(invalid, url: endpoint).estimatedUSD, estimate)
+        }
+        let other = try XCTUnwrap(URL(string: "https://openrouter.ai.example.com/v1/chat/completions"))
+        XCTAssertEqual(try parse("0.0123", url: other).estimatedUSD, estimate)
+        XCTAssertNil(LLMTokenUsage.openRouterCost(in: ["cost": Double.infinity], endpointURL: endpoint))
+    }
+
+    func testOpenRouterMessagesUsesReportedTotalOnlyWhenAvailable() throws {
+        let endpoint = try XCTUnwrap(AnthropicClient.resolvedEndpointURL(from: OpenRouterCatalog.baseURL))
+        let model = "anthropic/claude-haiku-5.5"
+        func parse(extra: String, url: URL?) throws -> LLMTokenUsage {
+            let data = Data("""
+            {"content":[{"type":"text","text":"Ready"}],
+             "usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,
+                      "output_tokens":10\(extra)}}
+            """.utf8)
+            let response = try AnthropicClient.shared.parseMessagesAPIResponseDetailed(data, modelID: model, endpointURL: url)
+            return try XCTUnwrap(response.usage)
+        }
+        let charge = ",\"cost\":0.0012"
+        let usage = try parse(extra: charge, url: endpoint)
+        XCTAssertEqual(usage.estimatedUSD, 0.0012, accuracy: 1e-12)
+        XCTAssertEqual(usage.inputTokens, 105)
+        XCTAssertEqual(usage.cachedReadTokens, 20)
+        XCTAssertEqual(usage.cacheWriteTokens, 5)
+        XCTAssertEqual(usage.outputTokens, 10)
+        let estimate = JarvisPrompts.estimateCostUSD(modelID: model, uncachedInput: 100, cachedRead: 20, cacheWrite: 5, output: 10)
+        XCTAssertEqual(try parse(extra: "", url: endpoint).estimatedUSD, estimate)
+        XCTAssertEqual(try parse(extra: charge, url: nil).estimatedUSD, estimate)
+    }
+
     func testCustomOpenAIClientSendsBensonAttributionHeaders() throws {
         let endpoint = try XCTUnwrap(CustomOpenAIClient.resolvedEndpointURL(from: OpenRouterCatalog.baseURL))
         let payload = LLMRequestPayload(
