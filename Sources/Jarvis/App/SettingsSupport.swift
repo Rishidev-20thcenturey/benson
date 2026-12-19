@@ -65,6 +65,79 @@ public enum WakePhraseChoice: Hashable, Sendable {
     }
 }
 
+/// The process's own memory use as the kernel accounts it. `footprint` is the number Activity
+/// Monitor shows as "Memory" and the one macOS uses for memory pressure; the graphics and neural
+/// figures are the parts of it tagged as GPU surfaces and Neural Engine buffers.
+public struct ProcessMemorySnapshot: Sendable, Equatable {
+    public var footprintBytes: UInt64
+    public var footprintPeakBytes: UInt64
+    public var residentBytes: UInt64
+    public var compressedBytes: UInt64
+    public var graphicsBytes: UInt64
+    public var neuralBytes: UInt64
+
+    public init(
+        footprintBytes: UInt64,
+        footprintPeakBytes: UInt64,
+        residentBytes: UInt64,
+        compressedBytes: UInt64,
+        graphicsBytes: UInt64,
+        neuralBytes: UInt64
+    ) {
+        self.footprintBytes = footprintBytes
+        self.footprintPeakBytes = footprintPeakBytes
+        self.residentBytes = residentBytes
+        self.compressedBytes = compressedBytes
+        self.graphicsBytes = graphicsBytes
+        self.neuralBytes = neuralBytes
+    }
+
+    /// Reads the current figures, or nil if the kernel refuses.
+    public static func current() -> ProcessMemorySnapshot? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return nil }
+        // Older kernels fill only part of the struct; a field past `count` stays unknown (0).
+        let filledBytes = Int(count) * MemoryLayout<integer_t>.size
+        func ledger(_ key: KeyPath<task_vm_info_data_t, Int64>) -> UInt64 {
+            guard let offset = MemoryLayout<task_vm_info_data_t>.offset(of: key),
+                  offset + MemoryLayout<Int64>.size <= filledBytes else { return 0 }
+            return UInt64(max(0, info[keyPath: key]))
+        }
+        return ProcessMemorySnapshot(
+            footprintBytes: info.phys_footprint,
+            footprintPeakBytes: ledger(\.ledger_phys_footprint_peak),
+            residentBytes: info.resident_size,
+            compressedBytes: info.compressed,
+            graphicsBytes: ledger(\.ledger_tag_graphics_footprint),
+            neuralBytes: ledger(\.ledger_tag_neural_footprint)
+        )
+    }
+
+    /// Megabytes with one decimal, e.g. "412.3 MB".
+    public static func megabytes(_ bytes: UInt64) -> String {
+        String(format: "%.1f MB", Double(bytes) / 1_048_576.0)
+    }
+
+    /// Rows for the "Memory" section of Copy Diagnostics.
+    public var diagnosticsRows: [(String, String)] {
+        var rows: [(String, String)] = [("footprint", Self.megabytes(footprintBytes))]
+        if footprintPeakBytes > 0 {
+            rows.append(("footprint peak since launch", Self.megabytes(footprintPeakBytes)))
+        }
+        rows.append(("resident", Self.megabytes(residentBytes)))
+        rows.append(("compressed", Self.megabytes(compressedBytes)))
+        rows.append(("graphics (in footprint)", Self.megabytes(graphicsBytes)))
+        rows.append(("neural engine (in footprint)", Self.megabytes(neuralBytes)))
+        return rows
+    }
+}
+
 /// Builds the text behind "Copy Diagnostics": stage timings, model versions, non-secret settings
 /// and the recent log. It is meant to be pasted into a public issue, so it never includes API
 /// keys, and what was said or replied is reduced to word counts.
@@ -109,6 +182,8 @@ public enum DiagnosticsReport {
         public var timings: [VoiceTurnTiming]
         public var lastError: String?
         public var recentLog: [String]
+        /// Process memory at the moment of copying, plus what Benson was doing then.
+        public var memory: [(String, String)]
 
         public init(
             appVersion: String,
@@ -119,7 +194,8 @@ public enum DiagnosticsReport {
             permissions: [(String, String)],
             timings: [VoiceTurnTiming],
             lastError: String?,
-            recentLog: [String]
+            recentLog: [String],
+            memory: [(String, String)] = []
         ) {
             self.appVersion = appVersion
             self.build = build
@@ -130,6 +206,7 @@ public enum DiagnosticsReport {
             self.timings = timings
             self.lastError = lastError
             self.recentLog = recentLog
+            self.memory = memory
         }
     }
 
@@ -151,6 +228,7 @@ public enum DiagnosticsReport {
         }
         section("Settings", snapshot.settings)
         section("Models", snapshot.models)
+        section("Memory", snapshot.memory)
         section("Permissions", snapshot.permissions)
 
         out.append("Stage timings (ms after end of speech):")
@@ -285,6 +363,15 @@ public enum DiagnosticsReport {
             ("event tap", InputInjector.shared.eventTapHealth.rawValue),
             ("microphone failure", state.micFailureNote == nil ? "none" : "yes")
         ]
+        // What was on screen and loaded at the moment of copying, so two reports can be compared.
+        var memory: [(String, String)] = ProcessMemorySnapshot.current()?.diagnosticsRows
+            ?? [("footprint", "unavailable")]
+        memory.append(("phase", state.phase.rawValue))
+        memory.append(("session awake", onOff(state.isSessionAwake)))
+        memory.append(("parakeet in RAM", onOff(state.isParakeetLoadedInRAM)))
+        memory.append(("reply card", onOff(!(state.replyText?.isEmpty ?? true))))
+        memory.append(("drawings", "\(state.drawings.count)"))
+        memory.append(("background preview", onOff(state.backgroundPiPThumbnail != nil)))
         return Snapshot(
             appVersion: version,
             build: build,
@@ -294,7 +381,8 @@ public enum DiagnosticsReport {
             permissions: permissions,
             timings: StageTimingRecorder.shared.recent(),
             lastError: state.lastErrorSummary,
-            recentLog: state.recentLog
+            recentLog: state.recentLog,
+            memory: memory
         )
     }
 
