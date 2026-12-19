@@ -1767,6 +1767,11 @@ private struct TypewriterReplyCardView: View {
             }
             lastFullText = fullText
             didCopy = false
+            // Reduce Motion: show the whole reply at once instead of the typewriter reveal.
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                revealedCount = total
+                return
+            }
             // Start cleanly with first 2 chars so card opens with substance, then stream at ~200 chars/sec (2 chars / 10ms)
             revealedCount = min(total, 2)
             while revealedCount < total {

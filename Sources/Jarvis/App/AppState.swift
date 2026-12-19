@@ -510,11 +510,26 @@ public final class AppState: ObservableObject {
     /// C16a: Deterministic single-line status narration shown inside the top pill (0 extra tokens).
     @Published public var liveStatusText: String = "" {
         didSet {
-            if liveStatusText != oldValue, phase == .acting, !liveStatusText.isEmpty,
+            guard liveStatusText != oldValue else { return }
+            if phase == .acting, !liveStatusText.isEmpty,
                liveStatusText != "Noted", liveStatusText != "Thinking" {
                 StageTimingRecorder.shared.mark(.firstAction)
             }
+            // "Opening" gets the known app or site the command named, once. Every other verb is shown bare.
+            if liveStatusText == "Opening", !pendingPillTarget.isEmpty {
+                liveStatusTarget = pendingPillTarget
+                pendingPillTarget = ""
+            } else if !liveStatusTarget.isEmpty {
+                liveStatusTarget = ""
+            }
         }
+    }
+    /// Known app or site named by the current command, waiting for the first "Opening" step.
+    private var pendingPillTarget: String = ""
+
+    /// Looks for a known app or site in a user command, for the pill's "Opening YouTube".
+    public func notePillTargetCandidate(fromCommand command: String) {
+        pendingPillTarget = StatusPillController.knownTarget(inCommand: command) ?? ""
     }
     /// Optional known target for the pill's verb ("YouTube" in "Opening YouTube"). Only ever an app
     /// or site name Benson resolved itself, never transcript or on-screen text.

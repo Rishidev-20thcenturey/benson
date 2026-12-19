@@ -105,6 +105,7 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     private var isTargetVisible: Bool = false
     private var presentTask: Task<Void, Never>?
     private var hideTask: Task<Void, Never>?
+    private var placeholderIndex: Int = 0
     private static let maxHistoryCount = 30
 
     private override init() {
@@ -119,6 +120,9 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     public func recordCommandHistory(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // Every user-initiated command passes through here, so this is where the pill learns which
+        // known app or site the command names ("Opening YouTube").
+        AppState.shared.notePillTargetCandidate(fromCommand: trimmed)
         if commandHistory.last != trimmed {
             commandHistory.append(trimmed)
             if commandHistory.count > Self.maxHistoryCount {
@@ -248,6 +252,9 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
         viewModel.notchHeight = notchTop
         viewModel.topBleed = topBleed
         viewModel.isSteeringMode = JarvisOrchestrator.shared.hasRunningTask
+        // A different example each time the bar opens, so people discover what they can ask.
+        viewModel.placeholder = ThingsToTry.placeholder(forIndex: placeholderIndex)
+        placeholderIndex += 1
         viewModel.inputText = ""
         historyIndex = nil
         draftBeforeHistory = ""
@@ -348,6 +355,12 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
         if wasSteering {
             JarvisOrchestrator.shared.injectSteeringNote(cmd)
         } else {
+            // Typed turns are timed from the moment Return was pressed.
+            StageTimingRecorder.shared.beginTurn(
+                source: "typed",
+                wordCount: cmd.split(whereSeparator: { $0.isWhitespace }).count
+            )
+            StageTimingRecorder.shared.mark(.dispatch)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 90_000_000)
                 JarvisOrchestrator.shared.handleUserCommand(cmd)
@@ -366,6 +379,7 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
 @MainActor
 private final class NotchBarViewModel: ObservableObject {
     @Published var inputText: String = ""
+    @Published var placeholder: String = "Ask Benson anything…"
     @Published var notchHeight: CGFloat = 0
     @Published var topBleed: CGFloat = 0
     @Published var focusTrigger: Int = 0
@@ -410,7 +424,8 @@ private struct NotchCommandBarView: View {
                             : Color(red: 0.35, green: 0.78, blue: 1.0)
                     )
 
-                TextField(viewModel.isSteeringMode ? "Steer Benson…" : "Ask Benson anything…", text: $viewModel.inputText)
+                TextField(viewModel.isSteeringMode ? "Steer Benson…" : viewModel.placeholder, text: $viewModel.inputText)
+                    .accessibilityLabel(viewModel.isSteeringMode ? "Steer Benson" : "Command for Benson")
                     .textFieldStyle(.plain)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Color.white)
@@ -436,6 +451,7 @@ private struct NotchCommandBarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Switch to voice listening")
+                .accessibilityLabel("Switch to voice")
 
                 Button {
                     onSubmit(viewModel.inputText)
@@ -453,6 +469,7 @@ private struct NotchCommandBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Send command")
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 12)

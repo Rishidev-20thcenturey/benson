@@ -79,7 +79,9 @@ public final class GuideModeController: ObservableObject {
         }
     }
 
-    public func stop(completed: Bool = false) {
+    /// `dismissedByUser` is the guide's own "Done" button: the user is finished, so it gets the
+    /// done chime instead of the failure one, without claiming every step was completed.
+    public func stop(completed: Bool = false, dismissedByUser: Bool = false) {
         dHashMonitorTask?.cancel()
         dHashMonitorTask = nil
         let wasActive = !activeSteps.isEmpty
@@ -87,11 +89,16 @@ public final class GuideModeController: ObservableObject {
         currentStepIndex = 0
         StatusPillController.shared.syncNow(appState: AppState.shared)
         if wasActive {
-            SoundCuePlayer.shared.play(completed ? .done : .abort)
+            SoundCuePlayer.shared.play(Self.endCue(completed: completed, dismissedByUser: dismissedByUser))
             if completed {
                 AppState.shared.showReply("All guide steps complete.", autoHideAfter: 2.8)
             }
         }
+    }
+
+    /// The chime for ending a guide: done when finished or dismissed with "Done", abort when cancelled.
+    public nonisolated static func endCue(completed: Bool, dismissedByUser: Bool) -> SoundCuePlayer.Cue {
+        (completed || dismissedByUser) ? .done : .abort
     }
 
     /// Called by `InputInjector.shared.onUserClickObserved` whenever the user clicks anywhere on screen.
