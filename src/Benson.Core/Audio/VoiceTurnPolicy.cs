@@ -1109,7 +1109,7 @@ public static class OpenMicAddressee
     private static readonly string[] ChatterOpeners =
     [
         "i think", "i thought", "i know", "i knew", "i don't", "i dont", "i didn't", "i didnt",
-        "i was", "i am", "i'm", "im ", "i've", "i had", "i have", "i guess", "i mean", "i told",
+        "i was", "i am", "i'm", "im ", "i've", "i had", "i have", "i guess", "i mean ", "i told",
         "i said", "i just", "i can't", "i cant", "i could", "i would", "i'll", "i feel", "i love",
         "i hate", "i saw", "i heard", "i went", "i got", "i never", "i always", "i really",
         "we ", "we're", "we've", "we'll", "he ", "he's", "she ", "she's", "they ", "they're",
@@ -1199,11 +1199,14 @@ public static class OpenMicAddressee
         {
             var afterCorr = string.Join(' ', tokens.Skip(corrIdx)) + " ";
             if (IsSteeringActionStarter(tokens[corrIdx])
-                || RequestLeads.Any(lead => afterCorr.StartsWith(lead + " ", StringComparison.Ordinal)))
+                || RequestLeads.Any(lead => afterCorr.StartsWith(lead + " ", StringComparison.Ordinal))
+                || afterCorr.StartsWith("i meant ", StringComparison.Ordinal)
+                || afterCorr.StartsWith("i mean ", StringComparison.Ordinal))
             {
                 return Verdict.Addressed;
             }
         }
+        if (rest.StartsWith("i meant ", StringComparison.Ordinal)) return Verdict.Addressed;
 
         foreach (var lead in RequestLeads)
         {
@@ -1276,6 +1279,44 @@ public static class OpenMicAddressee
         }
 
         return Verdict.Unclear;
+    }
+
+    /// <summary>
+    /// True when a live open-mic partial clearly reads as addressed to Benson so the status pill
+    /// can expand from the small mic icon into the glowing Listening orb right away, without
+    /// falsely flashing on side conversation or video audio.
+    /// </summary>
+    public static bool ShouldShowListeningOrb(
+        string raw,
+        bool? shortAnswerWindowOpen = null,
+        VoiceLexicon.Resolved? lexicon = null)
+    {
+        var lex = lexicon ?? VoiceLexicon.Active;
+        if (WakeWordMatcher.LooksLikeThirdPersonOrHypothetical(raw)) return false;
+        bool answerOpen = shortAnswerWindowOpen ?? ShortAnswerWindow.IsOpenNow;
+        if (answerOpen && ShortAnswerWindow.IsShortAnswer(raw, lex)) return true;
+        if (VoiceEndpointPolicy.IsCompleteInstantCommand(raw, lex)) return true;
+
+        var tokens = Words(raw);
+        if (tokens.Count < 2) return false;
+
+        int idx = 0;
+        while (idx < tokens.Count - 1 && lex.LeadInWords.Contains(tokens[idx]))
+        {
+            idx++;
+        }
+        var first = tokens[idx];
+        var next = idx + 1 < tokens.Count ? tokens[idx + 1] : null;
+        if ((first is "right" or "double") && next != "click") return false;
+        if (first == "full" && next != "screen") return false;
+        if ((first is "dark" or "light") && next != "mode") return false;
+        if (first == "page" && next is not ("up" or "down")) return false;
+        if (first is "new" or "next" or "previous")
+        {
+            if (next is not ("tab" or "window" or "track" or "page" or "chat" or "note" or "email" or "message" or "song" or "video"))
+                return false;
+        }
+        return Assess(raw, lex) == Verdict.Addressed;
     }
 
     /// <summary>

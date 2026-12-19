@@ -823,12 +823,12 @@ public sealed class SafetyGate
                                 IgnoresGlobalToggle: true);
                         }
                         return new SafetyRisk(
-                            $"Link to a site you did not ask for, opened after reading web content. It opens in {(int)AutoProceedCountdownSeconds} seconds unless you cancel.",
+                            "Link to a site you did not ask for, opened after reading web content.",
                             $"Open {uri.Host}",
                             Truncate(uri.AbsoluteUri, 100),
                             AllowSessionRemember: false,
                             FullPayload: uri.AbsoluteUri,
-                            AutoProceedSeconds: AutoProceedCountdownSeconds,
+                            AutoProceedSeconds: null,
                             IgnoresGlobalToggle: true);
                     }
                 }
@@ -1244,18 +1244,16 @@ public sealed class SafetyGate
 
         var title = (outbound.WindowTitle ?? string.Empty).Trim();
         var place = title.Length == 0 ? app : $"{app}: {Truncate(title, 44)}";
-        // Web-tainted sessions NEVER use a 3s auto-proceed countdown; always require explicit confirmation.
-        double? autoProceed = webTainted ? null : AutoProceedCountdownSeconds;
         string reason = webTainted
             ? "Sending this message after viewing web or message content requires explicit confirmation."
-            : $"Sends this message. It goes out in {(int)AutoProceedCountdownSeconds} seconds unless you cancel.";
+            : "Sends this message. Confirm before sending.";
         return new SafetyRisk(
             reason,
             $"Send in {place}",
             Truncate(typed, 280),
             AllowSessionRemember: false,
             FullPayload: $"{trigger}|{typed}",
-            AutoProceedSeconds: autoProceed,
+            AutoProceedSeconds: null,
             IgnoresGlobalToggle: outbound.ConfirmSends || webTainted);
     }
 
@@ -1661,9 +1659,8 @@ public sealed class SafetyGate
             risk.Preview,
             risk.TargetRect,
             IsSessionAllowable(risk),
-            risk.AutoProceedSeconds);
-        bool proceedsOnTimeout = risk.AutoProceedSeconds.HasValue;
-        var effectiveTimeout = timeout ?? TimeSpan.FromSeconds(risk.AutoProceedSeconds ?? ConfirmationTimeoutSeconds);
+            AutoProceedSeconds: null);
+        // Never auto-confirm on a timer. Production calls (timeout == null) wait until the user explicitly confirms or cancels.
         TaskCompletionSource<bool> tcs;
         CancellationTokenSource timeoutCts;
         TaskCompletionSource<bool>? replacedTcs;
@@ -1676,7 +1673,7 @@ public sealed class SafetyGate
             _activeSetPending = setPending;
             tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _confirmationTcs = tcs;
-            timeoutCts = new CancellationTokenSource(effectiveTimeout);
+            timeoutCts = timeout.HasValue ? new CancellationTokenSource(timeout.Value) : new CancellationTokenSource();
             _timeoutCts = timeoutCts;
         }
         try { replacedCts?.Cancel(); } catch (ObjectDisposedException) { }
@@ -1685,11 +1682,10 @@ public sealed class SafetyGate
         setPhase(JarvisPhase.Confirming);
         setPending(pending);
         playConfirmCue();
-        if (!risk.AutoProceedSeconds.HasValue)
-            speakPrompt($"Please confirm: {risk.Summary}");
+        speakPrompt($"Please confirm: {risk.Summary}");
 
         bool approved;
-        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, proceedsOnTimeout, false, setPending, stopTts)))
+        using (timeoutCts.Token.Register(() => ResolveIfCurrent(tcs, approved: false, allowSession: false, setPending, stopTts)))
         {
             approved = await tcs.Task.ConfigureAwait(false);
         }

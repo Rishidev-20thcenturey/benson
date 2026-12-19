@@ -1613,6 +1613,17 @@ public sealed class WakeAndSttController : IDisposable
                     bool contentChanged = !string.Equals(normalized, _lastNormalizedCommand, StringComparison.Ordinal);
                     _latestCommandText = cmd;
 
+                    if (!_isSteeringCapture &&
+                        !_capturedViaWakeWord &&
+                        !_capturedViaManualTrigger &&
+                        _appState.Phase == JarvisPhase.Sleeping &&
+                        !_hasRunningTask() &&
+                        !VoiceTurnPolicy.IsTrivialOpenSessionNoise(cmd, wakeWord, lexicon: lex) &&
+                        OpenMicAddressee.ShouldShowListeningOrb(cmd, lexicon: lex))
+                    {
+                        setListeningPhase = true;
+                    }
+
                     if (contentChanged)
                     {
                         _lastNormalizedCommand = normalized;
@@ -1852,14 +1863,25 @@ public sealed class WakeAndSttController : IDisposable
             });
         }
 
-        if (!asSteering && (viaWakeWord || manualTrigger))
+        if (!asSteering)
         {
-            bool hide = viaWakeWord;
-            events.Add(() =>
+            if (viaWakeWord || manualTrigger)
             {
-                if (hide) _appState.HideReply();
-                _appState.Phase = JarvisPhase.Listening;
-            });
+                bool hide = viaWakeWord;
+                events.Add(() =>
+                {
+                    if (hide) _appState.HideReply();
+                    _appState.Phase = JarvisPhase.Listening;
+                });
+            }
+            else if (_latestCommandText.Length > 0 &&
+                     _appState.Phase == JarvisPhase.Sleeping &&
+                     !_hasRunningTask() &&
+                     !VoiceTurnPolicy.IsTrivialOpenSessionNoise(_latestCommandText, _appState.WakeWord) &&
+                     OpenMicAddressee.ShouldShowListeningOrb(_latestCommandText))
+            {
+                events.Add(() => _appState.Phase = JarvisPhase.Listening);
+            }
         }
 
         var lex = VoiceLexicon.Active;
@@ -2209,7 +2231,10 @@ public sealed class WakeAndSttController : IDisposable
 
             _earlybird.SuppressUpdatesForCurrentGeneration();
             if (fireWarmup) PerceptionWarmupRequested?.Invoke(cmd);
-            if (!fromOpenSession) _appState.Phase = JarvisPhase.Thinking;
+            bool promoteOpenThinking = fromOpenSession &&
+                !isTentativeOpenNoise &&
+                !VoiceTurnPolicy.ShouldDropOpenMicCommand(cmd, filterEnabled: _appState.SnapshotSettings().UseLocalAddresseeFilter);
+            if (!fromOpenSession || promoteOpenThinking) _appState.Phase = JarvisPhase.Thinking;
 
             string? cloudPrompt = _appState.SttMode.IsCloud()
                 ? CurrentSttContext(wakeWord).CloudPrompt
@@ -2417,7 +2442,9 @@ public sealed class WakeAndSttController : IDisposable
             }
 
             if (fireWarmup) PerceptionWarmupRequested?.Invoke(cmd);
-            if (!fromOpenSession) _appState.Phase = JarvisPhase.Thinking;
+            bool promoteOpenThinking = fromOpenSession &&
+                !VoiceTurnPolicy.ShouldDropOpenMicCommand(cmd, filterEnabled: _appState.SnapshotSettings().UseLocalAddresseeFilter);
+            if (!fromOpenSession || promoteOpenThinking) _appState.Phase = JarvisPhase.Thinking;
 
             var chosenBackend = backend.Value;
             string? cloudPrompt = !chosenBackend.IsParakeet

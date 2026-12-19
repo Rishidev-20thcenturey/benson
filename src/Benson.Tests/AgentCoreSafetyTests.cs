@@ -8,7 +8,7 @@ namespace Benson.Tests;
 public sealed class AgentCoreSafetyTests
 {
     [Test]
-    public void ConfirmSends_UntaintedReturnCtrlEnterAndSendButton_UseCountdownAndIgnoreGlobalToggle()
+    public void ConfirmSends_UntaintedReturnCtrlEnterAndSendButton_RequireExplicitConfirmationAndIgnoreGlobalToggle()
     {
         var outbound = new SafetyOutboundContext(
             RecentTypedText: "See you at 5pm",
@@ -22,7 +22,7 @@ public sealed class AgentCoreSafetyTests
             outbound: outbound);
         Assert.That(returnRisk, Is.Not.Null);
         Assert.That(returnRisk!.HardBlocked, Is.False);
-        Assert.That(returnRisk.AutoProceedSeconds, Is.EqualTo(SafetyGate.AutoProceedCountdownSeconds));
+        Assert.That(returnRisk.AutoProceedSeconds, Is.Null);
         Assert.That(returnRisk.IgnoresGlobalToggle, Is.True);
         // Audit fix: turning off general confirmation toggle NEVER disables ConfirmSends.
         Assert.That(SafetyGate.ShouldAsk(returnRisk, confirmationsEnabled: false), Is.True);
@@ -37,7 +37,7 @@ public sealed class AgentCoreSafetyTests
                 ConfirmSends: true,
                 BrowserUrl: "https://mail.google.com/mail/u/0/#inbox"));
         Assert.That(ctrlEnterRisk, Is.Not.Null);
-        Assert.That(ctrlEnterRisk!.AutoProceedSeconds, Is.EqualTo(3.0));
+        Assert.That(ctrlEnterRisk!.AutoProceedSeconds, Is.Null);
         Assert.That(ctrlEnterRisk.IgnoresGlobalToggle, Is.True);
 
         // Shift+Enter inserts a newline and does not trigger send confirmation.
@@ -48,14 +48,14 @@ public sealed class AgentCoreSafetyTests
             outbound: outbound);
         Assert.That(shiftEnter, Is.Null);
 
-        // Send button click in messaging app uses 3s countdown when untainted and ignores global toggle.
+        // Send button click in messaging app requires explicit confirmation (no countdown) and ignores global toggle.
         var sendButton = SafetyGate.EvaluateRisk(
             new ActionStep { Op = "press", Target = "Send" },
             frontmostApp: "Slack",
             webTainted: false,
             outbound: outbound);
         Assert.That(sendButton, Is.Not.Null);
-        Assert.That(sendButton!.AutoProceedSeconds, Is.EqualTo(3.0));
+        Assert.That(sendButton!.AutoProceedSeconds, Is.Null);
         Assert.That(sendButton.IgnoresGlobalToggle, Is.True);
         Assert.That(SafetyGate.ShouldAsk(sendButton, confirmationsEnabled: false), Is.True);
     }
@@ -141,12 +141,12 @@ public sealed class AgentCoreSafetyTests
         Assert.That(encodedSubdomain!.AutoProceedSeconds, Is.Null);
         Assert.That(encodedSubdomain.IgnoresGlobalToggle, Is.True);
 
-        // Any unrequested root host ('/') is guarded with 3s countdown and IgnoresGlobalToggle = true.
+        // Any unrequested root host ('/') requires explicit confirmation (no auto-proceed) and IgnoresGlobalToggle = true.
         var unrequestedRoot = SafetyGate.EvaluateRisk(
             new ActionStep { Op = "open_url", Url = "https://evil.com/" },
             webTainted: true);
         Assert.That(unrequestedRoot, Is.Not.Null);
-        Assert.That(unrequestedRoot!.AutoProceedSeconds, Is.EqualTo(3.0));
+        Assert.That(unrequestedRoot!.AutoProceedSeconds, Is.Null);
         Assert.That(unrequestedRoot.IgnoresGlobalToggle, Is.True);
 
         // Explicitly allowed host passes freely.
@@ -247,16 +247,16 @@ public sealed class AgentCoreSafetyTests
     }
 
     [Test]
-    public async Task RequestVerbalConfirmationAsync_HonorsAutoProceedAndIgnoresGlobalToggle()
+    public async Task RequestVerbalConfirmationAsync_NeverAutoConfirmsAndWaitsForExplicitVerdict()
     {
         var gate = new SafetyGate();
         var spoken = new List<string>();
         PendingConfirmation? seenPending = null;
 
-        // Auto-proceed countdown proceeds on timeout without speaking "Please confirm:".
-        var countdownRisk = new SafetyRisk("Send message", "Send in Slack", "Hello", AutoProceedSeconds: 0.05, IgnoresGlobalToggle: true);
-        bool approved = await gate.RequestVerbalConfirmationAsync(
-            countdownRisk,
+        // Even if AutoProceedSeconds is set on a risk, confirmation NEVER auto-proceeds and always speaks.
+        var noAutoRisk = new SafetyRisk("Send message", "Send in Slack", "Hello", AutoProceedSeconds: 0.05, IgnoresGlobalToggle: true);
+        bool approvedOnTimeout = await gate.RequestVerbalConfirmationAsync(
+            noAutoRisk,
             requireVoiceConfirmation: false,
             setPending: p => { if (p is not null) seenPending = p; },
             setPhase: _ => { },
@@ -267,14 +267,14 @@ public sealed class AgentCoreSafetyTests
             log: _ => { },
             timeout: TimeSpan.FromMilliseconds(50));
 
-        Assert.That(approved, Is.True);
+        Assert.That(approvedOnTimeout, Is.False);
         Assert.That(seenPending, Is.Not.Null);
-        Assert.That(seenPending!.AutoProceedSeconds, Is.EqualTo(0.05));
-        Assert.That(spoken, Is.Empty);
+        Assert.That(seenPending!.AutoProceedSeconds, Is.Null);
+        Assert.That(spoken, Has.Count.EqualTo(1));
 
-        // Explicit confirmation (AutoProceedSeconds == null) denies on timeout and still asks even if global toggle is false when IgnoresGlobalToggle == true.
+        // Production path (timeout == null) stays open until ResolveConfirmation is explicitly called.
         var explicitRisk = new SafetyRisk("Tainted send", "Send in Slack", "Secret", AutoProceedSeconds: null, IgnoresGlobalToggle: true);
-        bool taintedApproved = await gate.RequestVerbalConfirmationAsync(
+        var waitTask = gate.RequestVerbalConfirmationAsync(
             explicitRisk,
             requireVoiceConfirmation: false,
             setPending: _ => { },
@@ -283,10 +283,12 @@ public sealed class AgentCoreSafetyTests
             playConfirmCue: () => { },
             speakPrompt: s => spoken.Add(s),
             stopTts: () => { },
-            log: _ => { },
-            timeout: TimeSpan.FromMilliseconds(50));
+            log: _ => { });
 
-        Assert.That(taintedApproved, Is.False);
-        Assert.That(spoken, Has.Count.EqualTo(1));
+        await Task.Delay(40);
+        Assert.That(waitTask.IsCompleted, Is.False);
+        gate.ResolveConfirmation(approved: true, allowSession: false);
+        Assert.That(await waitTask, Is.True);
+        Assert.That(spoken, Has.Count.EqualTo(2));
     }
 }

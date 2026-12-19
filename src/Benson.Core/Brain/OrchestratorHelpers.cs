@@ -27,10 +27,16 @@ public static class OrchestratorHelpers
         "ms-teams", "teams", "microsoft teams", "outlook", "olk", "vivaldi", "opera"
     };
 
+    public static readonly HashSet<string> InfoGatheringOps = new(StringComparer.Ordinal)
+    {
+        "web_search", "fetch_url", "read_text", "find_files", "read_file",
+        "screen_history", "cdp_eval", "shell", "applescript", "mcp_call"
+    };
+
     public static readonly HashSet<string> ObserveRequiredOps = new(StringComparer.Ordinal)
     {
         "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom",
-        "read_text", "find_files", "read_file"
+        "screen_history", "read_text", "find_files", "read_file"
     };
 
     public static readonly HashSet<string> UntrustedContentApps = new(StringComparer.OrdinalIgnoreCase)
@@ -210,6 +216,25 @@ public static class OrchestratorHelpers
         return 1024;
     }
 
+    private static readonly string[] TrivialActionAckPrefixes =
+    [
+        "done", "ok", "okay", "sure", "got it", "here you go",
+        "opening ", "opened ", "clicking ", "clicked ", "scrolling ", "scrolled ",
+        "typing ", "typed ", "closing ", "closed ", "switching ", "switched ",
+        "navigating ", "navigated ", "searching ", "i've ", "i have ", "i just ",
+        "i'll ", "i will ", "let me ", "you're on ", "you are on ", "you're now ",
+        "you are now ", "now on ", "it's open", "that's open", "that is open"
+    ];
+
+    public static bool IsTrivialActionAcknowledgement(string? text)
+    {
+        var trimmed = (text ?? string.Empty).Trim();
+        if (trimmed.Length == 0) return true;
+        if (trimmed.Length >= 60) return false;
+        var low = trimmed.ToLowerInvariant();
+        return TrivialActionAckPrefixes.Any(p => low.StartsWith(p, StringComparison.Ordinal));
+    }
+
     /// <summary>
     /// Strict anti-flicker gate for live streamed <c>say</c> deltas: waits for &gt;= 28 chars
     /// (or &gt;= 12 chars containing <c>?</c>) and suppresses short action acknowledgement prefixes.
@@ -221,16 +246,7 @@ public static class OrchestratorHelpers
             return trimmed.Length >= 12 && trimmed.Contains('?');
         if (trimmed.Length >= 60 || trimmed.Contains('?'))
             return true;
-        var low = trimmed.ToLowerInvariant();
-        string[] trivialPrefixes =
-        [
-            "done", "ok", "okay", "sure", "got it", "here you go",
-            "opening ", "opened ", "clicking ", "clicked ", "scrolling ", "scrolled ",
-            "typing ", "typed ", "closing ", "closed ", "switching ", "switched ",
-            "navigating ", "navigated ", "searching ", "i've ", "i have ", "i just ",
-            "i'll ", "i will ", "let me "
-        ];
-        return !trivialPrefixes.Any(p => low.StartsWith(p, StringComparison.Ordinal));
+        return !IsTrivialActionAcknowledgement(trimmed);
     }
 
     private sealed class OcrColumnCluster
@@ -508,14 +524,43 @@ public static class OrchestratorHelpers
         return best;
     }
 
-    public static bool ShouldDisplayReply(string text, bool actionsRan, bool hasDrawings)
+    public static bool CommandAsksForAnswer(string? command)
+    {
+        var low = (command ?? string.Empty).Replace('\u2019', '\'').Trim().ToLowerInvariant();
+        if (low.Length == 0) return false;
+        var padded = " " + low + " ";
+        string[] infoPhrases =
+        [
+            " what ", " what's ", " whats ", " who ", " who's ", " whos ",
+            " when ", " when's ", " where ", " where's ", " why ", " how ",
+            " which ", " tell me", " explain", " summarize", " summarise",
+            " read ", " check if", " check whether", " check my", " check the",
+            " is there", " are there", " do you know", " do you see",
+            " can you see", " can you tell", " can you read", " can you hear",
+            " find out", " list ", " count ", " translate", " define ", " compare ",
+            " recommend"
+        ];
+        return infoPhrases.Any(p => padded.Contains(p, StringComparison.Ordinal));
+    }
+
+    public static bool ShouldDisplayReply(
+        string text,
+        bool actionsRan,
+        bool hasDrawings,
+        bool taskChangedSomething = false,
+        bool taskRanInfoTool = false,
+        string? userCommand = null)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        if (!actionsRan || hasDrawings) return true;
+        if (hasDrawings) return true;
         if (LooksLikeClarificationOrWait(text)) return true;
         var low = text.ToLowerInvariant();
         string[] errorCues = ["couldn't", "could not", "unable", "failed", "error", "need ", "please ", "which ", "sorry", "not found", "password", "blocked"];
-        return errorCues.Any(c => low.Contains(c, StringComparison.Ordinal));
+        if (errorCues.Any(c => low.Contains(c, StringComparison.Ordinal))) return true;
+        if (actionsRan)
+            return CommandAsksForAnswer(userCommand) && !IsTrivialActionAcknowledgement(text);
+        if (taskChangedSomething && !taskRanInfoTool && !CommandAsksForAnswer(userCommand)) return false;
+        return true;
     }
 
     public static bool ShouldForceObserveNext(
@@ -779,7 +824,8 @@ public static class OrchestratorHelpers
         ModelCoordinateSpace coordinateSpace = ModelCoordinateSpace.Pixels,
         string? pinnedGoal = null,
         string? extraTrustedNote = null,
-        string? ocrTargetsBlock = null)
+        string? ocrTargetsBlock = null,
+        ScreenFilmstrip? filmstrip = null)
     {
         var parts = new List<string>();
         if (command is not null)
@@ -879,6 +925,10 @@ public static class OrchestratorHelpers
                 shotLine += $" [Privacy Shield locally redacted {frame.RedactedCount} sensitive box(es).]";
             parts.Add(shotLine);
         }
+        if (filmstrip is not null)
+        {
+            parts.Add(ScreenHistoryPolicy.TurnPromptNote(filmstrip));
+        }
 
         return string.Join("\n\n", parts);
     }
@@ -933,7 +983,7 @@ public static class OrchestratorHelpers
         "type_text" or "ax_set_value" or "replace_selection" or "key" or "hotkey" => "Typing",
         "scroll" => "Scrolling",
         "web_search" => "Searching",
-        "fetch_url" or "cdp_eval" or "zoom" or "read_text" or "find_files" or "read_file" => "Reading",
+        "fetch_url" or "cdp_eval" or "zoom" or "screen_history" or "read_text" or "find_files" or "read_file" => "Reading",
         "wait_ms" or "wait_for" => "Waiting",
         _ => "Working"
     };

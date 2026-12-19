@@ -47,7 +47,8 @@ public sealed class HudOverlayManager : IDisposable
     private PendingConfirmation? _lastPending;
     private Guid? _lastGuideStepId;
     private string _lastGuideProgress = string.Empty;
-    private RectD _lastSampledReplyRect = RectD.Empty;
+    private bool _hasLockedReplySurface;
+    private string _lockedReplyBaseText = string.Empty;
     private IntPtr _lastForegroundHwnd;
     private bool _disposed;
 
@@ -280,7 +281,8 @@ public sealed class HudOverlayManager : IDisposable
         if (string.IsNullOrWhiteSpace(replyText) || _overlays.Count == 0)
         {
             _replyCard.Reset();
-            _lastSampledReplyRect = RectD.Empty;
+            _hasLockedReplySurface = false;
+            _lockedReplyBaseText = string.Empty;
             _appState.SetReplyHoverPaused(false);
             if (_replyWindow.IsVisible) _replyWindow.Hide();
             return;
@@ -323,13 +325,41 @@ public sealed class HudOverlayManager : IDisposable
         }
         var screen = target ?? _overlays.FirstOrDefault(o => o.Screen.IsPrimary)?.Screen ?? _overlays[0].Screen;
 
-        _replyCard.SetText(replyText!, useLightSurface, isStreaming);
+        var currentReply = replyText!;
+        bool isContinuation = !string.IsNullOrEmpty(_lockedReplyBaseText)
+                              && (currentReply.StartsWith(_lockedReplyBaseText, StringComparison.Ordinal)
+                                  || _lockedReplyBaseText.StartsWith(currentReply, StringComparison.Ordinal));
+        if (!isContinuation)
+            _hasLockedReplySurface = false;
+        _lockedReplyBaseText = currentReply;
+
+        _replyCard.SetText(currentReply, useLightSurface, isStreaming);
         _replyCard.Root.Measure(new Wpf.Size(MaxReplyCardWidth, MaxReplyCardHeight));
         double cardW = Math.Clamp(_replyCard.Root.DesiredSize.Width, 64.0, MaxReplyCardWidth);
         double cardH = Math.Clamp(_replyCard.Root.DesiredSize.Height, 36.0, MaxReplyCardHeight);
 
         var (localLeft, localTop) = ClampedReplyTopLeft(screen, drawings, anchor, avoidRect, cardW, cardH, statusActive && screen.IsPrimary, hasPip && screen.IsPrimary);
         double scale = screen.DpiScale;
+        var cardPhys = new RectD(
+            screen.PhysicalBounds.X + localLeft * scale,
+            screen.PhysicalBounds.Y + localTop * scale,
+            cardW * scale,
+            cardH * scale);
+
+        // Lock dark/light surface polarity ONCE before showing the reply so a visible card never flips mid-display.
+        if (!_hasLockedReplySurface)
+        {
+            _hasLockedReplySurface = true;
+            _appState.RefreshReplySurfaceLuminance(cardPhys);
+            bool lockedLight = _appState.ReplyUseLightSurface;
+            if (lockedLight != useLightSurface)
+            {
+                useLightSurface = lockedLight;
+                _lastReplyLight = lockedLight;
+                _replyCard.SetText(currentReply, useLightSurface, isStreaming);
+            }
+        }
+
         var winPhys = new RectD(
             screen.PhysicalBounds.X + (localLeft - ReplyShadowPad) * scale,
             screen.PhysicalBounds.Y + (localTop - ReplyShadowPad) * scale,
@@ -349,25 +379,6 @@ public sealed class HudOverlayManager : IDisposable
         else
         {
             WpfHelpers.SetWindowPhysicalBounds(_replyWindow, winPhys);
-        }
-
-        var cardPhys = new RectD(
-            screen.PhysicalBounds.X + localLeft * scale,
-            screen.PhysicalBounds.Y + localTop * scale,
-            cardW * scale,
-            cardH * scale);
-        bool rectMoved = _lastSampledReplyRect.IsEmpty
-                         || Math.Abs(cardPhys.MidX - _lastSampledReplyRect.MidX) > 16.0 * scale
-                         || Math.Abs(cardPhys.MidY - _lastSampledReplyRect.MidY) > 16.0 * scale
-                         || Math.Abs(cardPhys.Width - _lastSampledReplyRect.Width) > 32.0 * scale
-                         || Math.Abs(cardPhys.Height - _lastSampledReplyRect.Height) > 32.0 * scale;
-        if (rectMoved)
-        {
-            _lastSampledReplyRect = cardPhys;
-            _ = Task.Run(() =>
-            {
-                if (!_disposed) _appState.RefreshReplySurfaceLuminance(cardPhys);
-            });
         }
     }
 
@@ -444,7 +455,7 @@ public sealed class HudOverlayManager : IDisposable
         double minX = waLeft + sidePad;
         double maxX = Math.Max(minX, waRight - sidePad - cardW);
         double maxY = Math.Max(waTop + 16.0, waBottom - 16.0 - cardH);
-        double pillSafeTop = Math.Min(maxY, waTop + (statusActive ? (hasPip ? 248.0 : 112.0) : 20.0));
+        double pillSafeTop = Math.Min(maxY, waTop + (statusActive ? (hasPip ? 236.0 : 86.0) : 16.0));
         double pillLeft = screen.DipBounds.Width * 0.5 - 200.0;
         double pillRight = screen.DipBounds.Width * 0.5 + 200.0;
 
@@ -1233,6 +1244,7 @@ public sealed class HudOverlayManager : IDisposable
         private string _fullText = string.Empty;
         private bool _useLight;
         private int _revealed;
+        private bool _isHovered;
 
         public TypewriterReplyCard(WpfThreading.Dispatcher dispatcher, Action<bool> onHoverChanged, Action onDismiss)
         {
@@ -1348,11 +1360,13 @@ public sealed class HudOverlayManager : IDisposable
             Root.MaxHeight = MaxReplyCardHeight;
             Root.MouseEnter += (_, _) =>
             {
+                _isHovered = true;
                 _actionsPill.Visibility = Wpf.Visibility.Visible;
                 onHoverChanged(true);
             };
             Root.MouseLeave += (_, _) =>
             {
+                _isHovered = false;
                 _actionsPill.Visibility = Wpf.Visibility.Collapsed;
                 onHoverChanged(false);
             };
@@ -1370,6 +1384,8 @@ public sealed class HudOverlayManager : IDisposable
                 }
                 _revealed = Math.Min(_fullText.Length, _revealed + 2);
                 ApplyVisibleSlice();
+                if (!_isHovered && _scrollViewer.ScrollableHeight > 0)
+                    _scrollViewer.ScrollToEnd();
                 if (_revealed >= _fullText.Length)
                     _timer.Stop();
             };
@@ -1377,19 +1393,12 @@ public sealed class HudOverlayManager : IDisposable
 
         public void SetText(string fullText, bool useLightSurface, bool isStreaming)
         {
+            _ = isStreaming;
             string prevText = _fullText;
             bool textChanged = !string.Equals(fullText, prevText, StringComparison.Ordinal);
             bool surfaceChanged = useLightSurface != _useLight;
             if (!textChanged && !surfaceChanged)
-            {
-                if (isStreaming && _revealed < fullText.Length)
-                {
-                    _timer.Stop();
-                    _revealed = fullText.Length;
-                    ApplyVisibleSlice();
-                }
                 return;
-            }
 
             _fullText = fullText;
             _useLight = useLightSurface;
@@ -1415,29 +1424,21 @@ public sealed class HudOverlayManager : IDisposable
 
             if (textChanged)
             {
-                bool isContinuation = isStreaming ||
-                    (!string.IsNullOrEmpty(prevText) &&
-                     (fullText.StartsWith(prevText, StringComparison.Ordinal) ||
-                      prevText.StartsWith(fullText, StringComparison.Ordinal)));
+                bool isContinuation = !string.IsNullOrEmpty(prevText) &&
+                    (fullText.StartsWith(prevText, StringComparison.Ordinal) ||
+                     prevText.StartsWith(fullText, StringComparison.Ordinal));
 
                 if (isContinuation)
                 {
-                    _timer.Stop();
-                    _revealed = fullText.Length;
+                    _revealed = Math.Min(Math.Max(_revealed, Math.Min(fullText.Length, 2)), fullText.Length);
                     ApplyVisibleSlice();
-                    if (string.IsNullOrEmpty(prevText))
+                    if (_revealed < fullText.Length)
                     {
-                        _scrollViewer.ScrollToTop();
-                        Root.Opacity = 0;
-                        Root.BeginAnimation(Wpf.UIElement.OpacityProperty,
-                            new WpfAnim.DoubleAnimation(0, 1, new Wpf.Duration(TimeSpan.FromMilliseconds(160)))
-                            {
-                                EasingFunction = new WpfAnim.CubicEase { EasingMode = WpfAnim.EasingMode.EaseOut }
-                            });
+                        if (!_timer.IsEnabled) _timer.Start();
                     }
-                    else if (isStreaming)
+                    else
                     {
-                        _scrollViewer.ScrollToEnd();
+                        _timer.Stop();
                     }
                 }
                 else

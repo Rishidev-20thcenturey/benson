@@ -1,4 +1,5 @@
 using Benson.Core.Models;
+using Benson.Core.Vision;
 
 namespace Benson.Core.Abstractions;
 
@@ -150,6 +151,14 @@ public interface IScreenVisionEngine : IDisposable
         Task.FromResult<IReadOnlyList<OcrTextTarget>>(Array.Empty<OcrTextTarget>());
     short[] SnapshotSystemAudio16k(int? lastSeconds = null);
     void PurgeSystemAudio();
+    void ClearScreenHistory() { }
+    int ScreenHistoryCount => 0;
+    Task<ScreenFilmstrip?> BuildRecentScreenFilmstripAsync(
+        double windowSeconds = ScreenHistoryPolicy.MaxAgeSeconds,
+        bool privacyShieldEnabled = true,
+        IReadOnlySet<string>? excludedAppNames = null,
+        CancellationToken ct = default) =>
+        Task.FromResult<ScreenFilmstrip?>(null);
 }
 
 public interface IScreenRecorderEngine

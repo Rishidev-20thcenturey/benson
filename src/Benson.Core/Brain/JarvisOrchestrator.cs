@@ -1328,6 +1328,7 @@ public sealed class JarvisOrchestrator : IDisposable
         bool lastClickRoiUnchanged = false;
         int roiUnchangedDoneRetries = 0;
         RectD? requestedZoomRect = null;
+        int? requestedScreenHistorySeconds = null;
         List<string> previousResults = [];
         List<string> recentSignatures = [];
         bool isMultiPart = !VoiceCommandParsers.IsSingleStepCommand(command);
@@ -1336,6 +1337,7 @@ public sealed class JarvisOrchestrator : IDisposable
         bool finishedWithOutcome = false;
         bool anyActionsExecutedInTask = false;
         bool taskChangedSomething = false;
+        bool taskRanInfoTool = false;
         string? lastUnsentSay = null;
         string? extraTrustedNoteForNextTurn = null;
         var pendingCompletionCheck = CompletionCheckMode.None;
@@ -1440,7 +1442,8 @@ public sealed class JarvisOrchestrator : IDisposable
             string currentEffortToken = turnEffort.ToString();
             bool wasDeepEscalatedThisTurn = escalateDeep;
 
-            if (turn == 1 && matchingDraft is not null && liveSteering.Count == 0 && matchingDraft.CoordSpace == route.CoordSpace)
+            if (turn == 1 && matchingDraft is not null && liveSteering.Count == 0 && matchingDraft.CoordSpace == route.CoordSpace &&
+                !ScreenHistoryPolicy.ShouldAutoAttachFilmstripOnTurn1(command))
             {
                 desktop = matchingDraft.Desktop;
                 activeFrame = matchingDraft.Frame;
@@ -1492,6 +1495,15 @@ public sealed class JarvisOrchestrator : IDisposable
                 front = _ax.GetFrontmostApp();
                 var excluded = _state.ExcludedAppNameSet();
                 var cursor = _input.CurrentMouseLocation();
+                int? explicitHistorySecs = requestedScreenHistorySeconds;
+                requestedScreenHistorySeconds = null;
+                bool autoHistoryTurn1 = turn == 1 &&
+                                        requestedZoomRect is null &&
+                                        string.IsNullOrEmpty(preOpenedNote) &&
+                                        ScreenHistoryPolicy.ShouldAutoAttachFilmstripOnTurn1(command);
+                double? requestedFilmstripSecs = explicitHistorySecs is { } hs
+                    ? ScreenHistoryPolicy.ClampedWindowSeconds(hs)
+                    : (autoHistoryTurn1 ? ScreenHistoryPolicy.MaxAgeSeconds : null);
                 int axCap = (forceScreenshot || turn >= 2) ? 28 : 90;
                 bool isVisualApp = OrchestratorHelpers.VisualFirstApps.Contains(front.AppName) ||
                                    OrchestratorHelpers.VisualFirstApps.Contains(front.ProcessName);
@@ -1500,7 +1512,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     pureNonVisual: false,
                     everyTurn: _state.ScreenshotEveryTurn,
                     appIsVisual: isVisualApp,
-                    forced: forceScreenshot || turn >= 2 || requestedZoomRect is not null || commandWantsVision);
+                    forced: forceScreenshot || turn >= 2 || requestedZoomRect is not null || requestedFilmstripSecs is not null || commandWantsVision);
 
                 if (turn == 1 && useVision && pendingScrollSettle)
                 {
@@ -1528,16 +1540,32 @@ public sealed class JarvisOrchestrator : IDisposable
                 Task<AccessibilitySnapshot> axTask = Task.Run(() => _ax.CaptureFrontmostSnapshot(axCap, 9, excluded), ct);
                 Task<string?> cdpTask = FetchCdpIfEnabledAsync(front.AppName, front.ProcessName, ct);
                 PointD? retryMarker = (unchangedStreak >= 2 || lastClickRoiUnchanged) ? lastClickLogical : null;
-                Task<CapturedFrame?> frameTask = useVision
-                    ? CaptureFrameSafeAsync(front.Pid, cursor, excluded, null, requestedZoomRect, retryMarker, shotMaxWidth, ct, jpegQuality)
-                    : Task.FromResult<CapturedFrame?>(null);
+                RectD? zoomRectForTurn = requestedZoomRect;
                 requestedZoomRect = null;
+                Task<(CapturedFrame? Frame, ScreenFilmstrip? Filmstrip)> visualTask = Task.Run(async () =>
+                {
+                    if (requestedFilmstripSecs is { } fSecs)
+                    {
+                        var built = await _vision.BuildRecentScreenFilmstripAsync(
+                            fSecs,
+                            _state.EnablePrivacyShield,
+                            excluded,
+                            ct).ConfigureAwait(false);
+                        if (built is not null)
+                            return ((CapturedFrame?)null, (ScreenFilmstrip?)built);
+                    }
+                    var shot = useVision
+                        ? await CaptureFrameSafeAsync(front.Pid, cursor, excluded, null, zoomRectForTurn, retryMarker, shotMaxWidth, ct, jpegQuality).ConfigureAwait(false)
+                        : null;
+                    return (shot, (ScreenFilmstrip?)null);
+                }, ct);
 
-                await Task.WhenAll(triageTask, axTask, cdpTask, frameTask).ConfigureAwait(false);
+                await Task.WhenAll(triageTask, axTask, cdpTask, visualTask).ConfigureAwait(false);
                 var triage = triageTask.Result;
                 desktop = axTask.Result;
                 var cdpInfo = cdpTask.Result;
-                activeFrame = frameTask.Result;
+                var (capturedFrameRes, activeFilmstrip) = visualTask.Result;
+                activeFrame = activeFilmstrip is null ? capturedFrameRes : null;
                 turnBrowserUrl = ExtractBrowserUrlFromCdp(cdpInfo);
                 if (cdpInfo is not null)
                 {
@@ -1550,7 +1578,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     if (triage.IsLikelySideChatter) { _state.AppendLog("Triage: side chatter ignored."); return; }
                 }
 
-                if (activeFrame is null && desktop.Nodes.Count < 4 && !desktop.IsPrivacyBlocked)
+                if (activeFilmstrip is null && activeFrame is null && desktop.Nodes.Count < 4 && !desktop.IsPrivacyBlocked)
                 {
                     if (turn == 1 && pendingScrollSettle)
                     {
@@ -1582,7 +1610,13 @@ public sealed class JarvisOrchestrator : IDisposable
                         ocrTargetsBlock = TargetResolver.FormatOcrTargets(turnOcrTargets, activeFrame, route.CoordSpace);
                 }
 
-                if (activeFrame is not null)
+                if (activeFilmstrip is not null)
+                {
+                    _state.LastRedactionCount = activeFilmstrip.RedactedCount;
+                    int kb = Math.Max(1, (activeFilmstrip.JpegData.Length + 512) / 1024);
+                    _state.AppendLog($"Filmstrip attached: {activeFilmstrip.FrameCount} frames / {Math.Max(1, (int)Math.Round(activeFilmstrip.SpanSeconds))}s, {(int)activeFilmstrip.EncodedSize.Width}x{(int)activeFilmstrip.EncodedSize.Height}, {kb} KB ({activeFilmstrip.StitchMs}ms)");
+                }
+                else if (activeFrame is not null)
                 {
                     _state.LastRedactionCount = activeFrame.RedactedCount;
                     var ring = _vision.CurrentRingHash();
@@ -1649,11 +1683,12 @@ public sealed class JarvisOrchestrator : IDisposable
                     coordinateSpace: route.CoordSpace,
                     pinnedGoal: turn >= 2 ? activeUserCommand : null,
                     extraTrustedNote: extraTrustedNoteForTurn,
-                    ocrTargetsBlock: ocrTargetsBlock);
+                    ocrTargetsBlock: ocrTargetsBlock,
+                    filmstrip: activeFilmstrip);
 
                 turnTier = (escalateDeep && _state.UseDeepEscalation)
                     ? ModelTier.Deep
-                    : (activeFrame is not null ? ModelTier.Vision : ModelTier.Fast);
+                    : ((activeFrame is not null || activeFilmstrip is not null) ? ModelTier.Vision : ModelTier.Fast);
                 bool stuckNow = IdleTurnPolicy.CountsAsStuck(repetitionRecovery, observeStall, unchangedStreak, consecutiveFailedTurns);
                 if ((repetitionRecovery && !observeStall) || (stuckNow && !wasStuckTurn))
                     recoveryBumpCount++;
@@ -1685,11 +1720,13 @@ public sealed class JarvisOrchestrator : IDisposable
                     currentEffortToken = turnEffort.ToString();
                 }
 
-                string? imageBase64 = activeFrame is not null ? Convert.ToBase64String(activeFrame.JpegData) : null;
+                byte[]? attachedJpeg = activeFilmstrip?.JpegData ?? activeFrame?.JpegData;
+                SizeD? attachedSize = activeFilmstrip?.EncodedSize ?? activeFrame?.EncodedSize;
+                string? imageBase64 = attachedJpeg is not null ? Convert.ToBase64String(attachedJpeg) : null;
                 List<ConversationMessage> messagesSnapshot;
                 lock (_lock)
                 {
-                    _sessionMessages.Add(new ConversationMessage(ConversationRole.User, turnText, imageBase64: imageBase64, imageWidth: (int?)activeFrame?.EncodedSize.Width, imageHeight: (int?)activeFrame?.EncodedSize.Height));
+                    _sessionMessages.Add(new ConversationMessage(ConversationRole.User, turnText, imageBase64: imageBase64, imageWidth: (int?)attachedSize?.Width, imageHeight: (int?)attachedSize?.Height));
                     if (route.PrimaryClient is AnthropicClient &&
                         TurnReasoningPolicy.SupportsPerMessageEffort(turnModelId) &&
                         !AnthropicClient.PerMessageEffortDisabled)
@@ -1727,7 +1764,8 @@ public sealed class JarvisOrchestrator : IDisposable
                 var capturedBrowserUrl = turnBrowserUrl;
                 var streamDesktop = desktop;
                 var actionGate = new OpenMicActionGate(open: !ignoreCouldBeHonored);
-                var sayGate = new OpenMicSayGate(open: !ignoreCouldBeHonored && !OrchestratorHelpers.LooksLikeAnnotateCommand(activeUserCommand));
+                bool suppressActionTurnSay = taskChangedSomething && !taskRanInfoTool && !OrchestratorHelpers.CommandAsksForAnswer(activeUserCommand);
+                var sayGate = new OpenMicSayGate(open: !ignoreCouldBeHonored && !OrchestratorHelpers.LooksLikeAnnotateCommand(activeUserCommand) && !suppressActionTurnSay);
                 using var consumerCts = CreateLinkedCtsOrThrowCanceled(ct);
                 var consumerToken = consumerCts.Token;
                 bool streamAborted = false;
@@ -1825,6 +1863,7 @@ public sealed class JarvisOrchestrator : IDisposable
                             anyActionsExecutedInTask = true;
                             lock (_lock) _taskExecutedAnyAction = true;
                             if (res.Ok && IsScreenMutatingOp(resolvedStep.Op)) taskChangedSomething = true;
+                            if (OrchestratorHelpers.InfoGatheringOps.Contains(resolvedStep.Op)) taskRanInfoTool = true;
                             if (res.RequeriedAx)
                             {
                                 streamRequeriedAx = true;
@@ -1839,6 +1878,7 @@ public sealed class JarvisOrchestrator : IDisposable
                             if (res.ReusedTab) streamReusedTab = true;
                             if (res.LastClickLogical is { } lc) { lastClickLogical = lc; lastActionLogical = lc; }
                             if (res.ZoomRect is { } zr) requestedZoomRect = zr;
+                            if (res.ScreenHistorySeconds is { } hs) requestedScreenHistorySeconds = hs;
                             if (res.AbortedPipeline)
                             {
                                 streamHaltedForRisk = true;
@@ -1963,6 +2003,7 @@ public sealed class JarvisOrchestrator : IDisposable
 
             if (llmResult.ServerWebSearches > 0)
             {
+                taskRanInfoTool = true;
                 lock (_lock) _sessionWebTainted = true;
             }
 
@@ -2071,16 +2112,31 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (!string.IsNullOrWhiteSpace(plan.Say))
                 {
                     var trimmedSay = plan.Say.Trim();
-                    PointD? anchor = drawings.Count > 0 ? new PointD(drawings[0].X, drawings[0].Y) : null;
-                    double hideAfter = OrchestratorHelpers.LooksLikeClarificationOrWait(trimmedSay) ? 20.0 : 6.0;
-                    MarkMemoReplyShown(memoMsg, trimmedSay, actionsMemo);
-                    NoteReplyDisplayed(trimmedSay);
-                    lastUnsentSay = null;
-                    _state.AppendLog($"Jarvis: {trimmedSay}");
-                    var avoid = anchor is null
-                        ? ResolveCurrentReplyAvoidRect(lastActionLogical, activeFrame?.LogicalBounds is { IsEmpty: false } b ? new SizeD(b.Width, b.Height) : new SizeD(1920, 1080))
-                        : null;
-                    _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor, avoidRect: avoid);
+                    if (OrchestratorHelpers.ShouldDisplayReply(
+                            trimmedSay,
+                            actionsRan: false,
+                            hasDrawings: drawings.Count > 0,
+                            taskChangedSomething: taskChangedSomething,
+                            taskRanInfoTool: taskRanInfoTool,
+                            userCommand: activeUserCommand))
+                    {
+                        PointD? anchor = drawings.Count > 0 ? new PointD(drawings[0].X, drawings[0].Y) : null;
+                        double hideAfter = OrchestratorHelpers.LooksLikeClarificationOrWait(trimmedSay) ? 20.0 : 6.0;
+                        MarkMemoReplyShown(memoMsg, trimmedSay, actionsMemo);
+                        NoteReplyDisplayed(trimmedSay);
+                        lastUnsentSay = null;
+                        _state.AppendLog($"Jarvis: {trimmedSay}");
+                        var avoid = anchor is null
+                            ? ResolveCurrentReplyAvoidRect(lastActionLogical, activeFrame?.LogicalBounds is { IsEmpty: false } b ? new SizeD(b.Width, b.Height) : new SizeD(1920, 1080))
+                            : null;
+                        _state.ShowReply(trimmedSay, hideAfter, speak: true, anchor: anchor, avoidRect: avoid);
+                    }
+                    else
+                    {
+                        _state.AppendLog($"Jarvis (hidden): {OrchestratorHelpers.TrimDrawingLabel(trimmedSay, 120)}");
+                        if (didStreamSay || _state.IsReplyStreaming)
+                            _state.HideReply();
+                    }
                 }
                 else if (didStreamSay || _state.IsReplyStreaming)
                 {
@@ -2257,6 +2313,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     anyActionsExecutedInTask = true;
                     lock (_lock) _taskExecutedAnyAction = true;
                     if (res.Ok && IsScreenMutatingOp(resolvedStep.Op)) taskChangedSomething = true;
+                    if (OrchestratorHelpers.InfoGatheringOps.Contains(resolvedStep.Op)) taskRanInfoTool = true;
                     if (res.RequeriedAx)
                     {
                         batchRequeriedAx = true;
@@ -2271,6 +2328,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     if (res.ReusedTab) reusedTab = true;
                     if (res.LastClickLogical is { } lc) { lastClickLogical = lc; lastActionLogical = lc; }
                     if (res.ZoomRect is { } zr) requestedZoomRect = zr;
+                    if (res.ScreenHistorySeconds is { } hs) requestedScreenHistorySeconds = hs;
 
                     if (!res.Ok)
                     {
@@ -2391,7 +2449,13 @@ public sealed class JarvisOrchestrator : IDisposable
             if (!mustObserve && plan.Done)
             {
                 if (!string.IsNullOrWhiteSpace(plan.Say) &&
-                    OrchestratorHelpers.ShouldDisplayReply(plan.Say, plan.Actions.Count > 0, drawings.Count > 0))
+                    OrchestratorHelpers.ShouldDisplayReply(
+                        plan.Say,
+                        plan.Actions.Count > 0,
+                        drawings.Count > 0,
+                        taskChangedSomething,
+                        taskRanInfoTool,
+                        activeUserCommand))
                 {
                     var trimmedSay = plan.Say.Trim();
                     PointD? anchor = drawings.Count > 0 ? new PointD(drawings[0].X, drawings[0].Y) : null;
@@ -2497,6 +2561,7 @@ public sealed class JarvisOrchestrator : IDisposable
         bool ReusedTab = false,
         PointD? LastClickLogical = null,
         RectD? ZoomRect = null,
+        int? ScreenHistorySeconds = null,
         bool AbortedPipeline = false,
         bool RoiUnchanged = false,
         bool WaitedForRoi = false,
@@ -3197,6 +3262,11 @@ public sealed class JarvisOrchestrator : IDisposable
                 var w = Math.Clamp(rawW, 200, 1200);
                 var h = Math.Clamp(rawH, 160, 900);
                 return new(true, $"Zooming near ({(int)pt.X},{(int)pt.Y})", ZoomRect: new RectD(pt.X - w / 2, pt.Y - h / 2, w, h));
+            }
+            case "screen_history":
+            {
+                int secs = (int)ScreenHistoryPolicy.ClampedWindowSeconds(step.Seconds);
+                return new(true, $"Attaching recent {secs}s screen filmstrip", ScreenHistorySeconds: secs);
             }
             case "type_text":
             {

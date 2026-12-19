@@ -243,6 +243,9 @@ public static class CoreEnumExtensions
     public static bool IsCloud(this STTProviderMode mode) =>
         mode is STTProviderMode.OpenAI or STTProviderMode.Groq;
 
+    public static bool RequiresParakeet(this STTProviderMode mode) =>
+        mode is STTProviderMode.Earlybird or STTProviderMode.Parakeet;
+
     public static bool UsesEarlybirdTriggerWhenAvailable(this STTProviderMode mode) =>
         mode != STTProviderMode.WindowsLocal;
 

@@ -311,14 +311,20 @@ public sealed class SttAccuracyTests
         Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: false, isSileroVadInstalled: true), Is.True);
         Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: false), Is.True);
         Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: true), Is.False);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Earlybird, isParakeetInstalled: true, isSileroVadInstalled: false, useSileroVad: false), Is.False);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.Parakeet, isParakeetInstalled: false, isSileroVadInstalled: true), Is.True);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.WindowsLocal, isParakeetInstalled: false, isSileroVadInstalled: true), Is.False);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.WindowsLocal, isParakeetInstalled: false, isSileroVadInstalled: false), Is.True);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.WindowsLocal, isParakeetInstalled: false, isSileroVadInstalled: false, useSileroVad: false), Is.False);
         Assert.That(AppState.NeedsVoicePack(STTProviderMode.Groq, isParakeetInstalled: false, isSileroVadInstalled: true), Is.False);
         Assert.That(AppState.NeedsVoicePack(STTProviderMode.OpenAI, isParakeetInstalled: false, isSileroVadInstalled: false), Is.True);
+        Assert.That(AppState.NeedsVoicePack(STTProviderMode.OpenAI, isParakeetInstalled: false, isSileroVadInstalled: false, useSileroVad: false), Is.False);
 
         Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: true, needsVoicePack: true), Is.EqualTo(0));
         Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: false, needsVoicePack: true), Is.EqualTo(2));
         Assert.That(AppState.AutoPresentOnboardingStep(false, needsProvider: false, needsVoicePack: false), Is.Null);
-        Assert.That(AppState.AutoPresentOnboardingStep(true, needsProvider: true, needsVoicePack: false), Is.Null);
-        Assert.That(AppState.AutoPresentOnboardingStep(true, needsProvider: false, needsVoicePack: true), Is.EqualTo(2));
+        Assert.That(AppState.AutoPresentOnboardingStep(true, needsProvider: true, needsVoicePack: true), Is.Null);
+        Assert.That(AppState.AutoPresentOnboardingStep(true, needsProvider: false, needsVoicePack: true), Is.Null);
     }
 
     [Test]

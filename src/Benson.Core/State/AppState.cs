@@ -422,8 +422,6 @@ public sealed class AppState : INotifyPropertyChanged
 
     /// <summary>
     /// Returns true when required default voice-pack models are still missing for the chosen STT mode.
-    /// Offline modes require both Silero VAD (~2 MB) and Parakeet; cloud STT only requires Silero VAD.
-    /// </summary>
     /// <summary>
     /// Picks the best default Parakeet model without forcing existing v3 upgraders to re-download.
     /// </summary>
@@ -442,16 +440,30 @@ public sealed class AppState : INotifyPropertyChanged
         return ParakeetModelChoice.EnglishV2;
     }
 
-    public static bool NeedsVoicePack(STTProviderMode sttMode, bool isParakeetInstalled, bool isSileroVadInstalled) =>
-        sttMode.IsCloud() ? !isSileroVadInstalled : (!isParakeetInstalled || !isSileroVadInstalled);
+    /// <summary>
+    /// Returns true when required voice-pack downloads are still missing for the active STT and VAD settings.
+    /// Earlybird and Parakeet require Parakeet; Windows Speech and cloud modes do not.
+    /// Silero VAD is only required when Smart Speech Detection (<paramref name="useSileroVad"/>) is enabled.
+    /// </summary>
+    public static bool NeedsVoicePack(
+        STTProviderMode sttMode,
+        bool isParakeetInstalled,
+        bool isSileroVadInstalled,
+        bool useSileroVad = true)
+    {
+        bool needsSilero = useSileroVad && !isSileroVadInstalled;
+        bool needsParakeet = sttMode.RequiresParakeet() && !isParakeetInstalled;
+        return needsSilero || needsParakeet;
+    }
 
     /// <summary>
     /// Returns the onboarding step to open automatically on launch (0 = welcome, 2 = voice pack), or null.
-    /// Updaters who already finished onboarding still see Step 2 if their required voice pack is missing.
+    /// Never reopens onboarding once <paramref name="hasCompletedOnboarding"/> is true.
     /// </summary>
     public static int? AutoPresentOnboardingStep(bool hasCompletedOnboarding, bool needsProvider, bool needsVoicePack)
     {
-        if (!hasCompletedOnboarding && needsProvider) return 0;
+        if (hasCompletedOnboarding) return null;
+        if (needsProvider) return 0;
         if (needsVoicePack) return 2;
         return null;
     }
@@ -786,18 +798,8 @@ public sealed class AppState : INotifyPropertyChanged
         if (clean.Length == 0) return;
 
         bool invitesAnswer = ShortAnswerWindow.ReplyInvitesAnswer(clean);
+        // Keep every reply card as one unified text block (what was heard stays in the log and tooltip).
         string display = clean;
-        if (isError &&
-            !string.IsNullOrWhiteSpace(_lastHeardCommand) &&
-            !display.Contains("Heard:", StringComparison.OrdinalIgnoreCase))
-        {
-            var heard = PrivacyRedactor.RedactText(_lastHeardCommand).Trim();
-            if (heard.Length > 0)
-            {
-                if (heard.Length > 100) heard = heard[..100] + "...";
-                display = $"{display}\nHeard: \"{heard}\"";
-            }
-        }
 
         if (isError)
         {

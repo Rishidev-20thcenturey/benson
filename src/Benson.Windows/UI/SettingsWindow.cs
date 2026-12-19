@@ -790,7 +790,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
                 {
                     _localVoiceStatusText.Text = sttMode == STTProviderMode.Parakeet
                         ? $"Download {pkName} ({pkSize}, $0 offline)"
-                        : $"Earlybird-29M Ready \u00B7 {pkName} ({pkSize}) optional";
+                        : $"Earlybird-29M Ready \u00B7 Download {pkName} ({pkSize}, $0 offline) for full accuracy";
                     _localVoiceStatusText.Foreground = sttMode == STTProviderMode.Parakeet
                         ? WpfHelpers.AccentAmberBrush
                         : WpfHelpers.AccentBlueBrush;

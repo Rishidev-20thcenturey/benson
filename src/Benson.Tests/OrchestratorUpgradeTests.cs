@@ -280,7 +280,8 @@ public sealed class OrchestratorUpgradeTests
 
         Assert.That(state.ErrorPillLabel, Is.EqualTo("Key rejected"));
         Assert.That(state.IsReplyError, Is.True);
-        Assert.That(state.ReplyText, Does.Contain("Heard: \"open my notes\""));
+        Assert.That(state.ReplyText, Is.EqualTo("Your OpenRouter API key was rejected."));
+        Assert.That(state.ReplyText, Does.Not.Contain("Heard:"));
 
         state.HideReply();
         Assert.That(state.ErrorPillLabel, Is.Null);
@@ -342,6 +343,91 @@ public sealed class OrchestratorUpgradeTests
         var spotifyMatch = BrowserUrlHelpers.SelectBestStoreAppAumid(storeItems, "spotify", "Spotify");
         Assert.That(spotifyMatch?.Aumid, Is.EqualTo("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
         Assert.That(BrowserUrlHelpers.SelectBestStoreAppAumid(storeItems, "Fake Bad", "Fake Bad"), Is.Null);
+
+        // Multi-turn UI actions finishing with actions:[] suppress redundant status chatter while keeping answers.
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "You're on X now, on your home feed.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Great. Can you take me to X?"),
+            Is.False);
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "Yes, I can hear you loud and clear.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: false,
+                taskRanInfoTool: false,
+                userCommand: "Can you hear me alright?"),
+            Is.True);
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "The Pro plan is $29/month.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Scroll down and tell me what the price is"),
+            Is.True);
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "Found Resume.pdf in Documents.",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: true,
+                userCommand: "Find my resume"),
+            Is.True);
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "YouTube is open. What would you like me to search for?",
+                actionsRan: false,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Take me to YouTube"),
+            Is.True);
+        Assert.That(OrchestratorHelpers.ShouldPublishStreamingSay("You're on X now, on your home feed."), Is.False);
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "This video offers 2160p60 4K, 1440p60 HD, 1080p60 HD, and 720p60.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Check which resolutions there are for the Youtube video."),
+            Is.True);
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "Opening settings.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Check which resolutions there are for the Youtube video."),
+            Is.False);
+        Assert.That(
+            OrchestratorHelpers.ShouldDisplayReply(
+                "Opening BandLab.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Open BandLab"),
+            Is.False);
+
+        // STT merged navigation verb + domain ("Openchess.com" -> "chess.com") must be allowed without false confirm.
+        Assert.That(BrowserUrlHelpers.ExtractHosts("Openchess.com"), Does.Contain("chess.com"));
+        Assert.That(BrowserUrlHelpers.ExtractHosts("openyoutube.com"), Does.Contain("youtube.com"));
+        Assert.That(BrowserUrlHelpers.ExtractHosts("openx.com"), Does.Contain("x.com"));
+        Assert.That(BrowserUrlHelpers.ExtractHosts("visitgithub.com"), Does.Contain("github.com"));
+        Assert.That(BrowserUrlHelpers.ExtractHosts("openyoutube"), Does.Contain("youtube.com"));
+        var openAiHosts = BrowserUrlHelpers.ExtractHosts("open openai.com");
+        Assert.That(openAiHosts, Does.Contain("openai.com"));
+        Assert.That(openAiHosts, Does.Not.Contain("ai.com"));
     }
 
     private sealed class StubAccessibilityEngine : IAccessibilityEngine

@@ -65,6 +65,9 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
     private long _invalidationGen;
     private (List<CoreOcrLine> Lines, ulong DHash, RectD Bounds, ulong RawFrameSeq, long CapturedTickMs, bool PrivacyShieldEnabled, string ExcludedKey)? _ocrCache;
     private (List<CoreOcrLine> Lines, ulong DHash, RectD Bounds, long CapturedTickMs)? _lastFrameOcrCache;
+    private List<ScreenHistoryKeyframe> _historyRing = [];
+    private double? _lastHistoryRecordedSec;
+    private ulong? _lastHistoryDHash;
 
     // RAM-only circular buffer for optional system audio loopback (16 kHz mono Int16).
     private WasapiLoopbackCapture? _loopback;
@@ -91,6 +94,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                 _excludedApps = new HashSet<string>(excludedAppNames, StringComparer.OrdinalIgnoreCase);
                 _minValidTickMs = Environment.TickCount64 + 1;
                 ClearCachedFramesLocked();
+                ClearScreenHistoryLocked();
             }
             if (_liveCts is null || _liveCts.IsCancellationRequested)
             {
@@ -119,6 +123,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
             _liveCts = null;
             _liveTask = null;
             ClearCachedFramesLocked();
+            ClearScreenHistoryLocked();
         }
         if (cts is not null)
         {
@@ -154,8 +159,35 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                 : new HashSet<string>(excludedAppNames, StringComparer.OrdinalIgnoreCase);
             _minValidTickMs = Environment.TickCount64 + 1;
             ClearCachedFramesLocked();
+            ClearScreenHistoryLocked();
         }
     }
+
+    public void ClearScreenHistory()
+    {
+        lock (_lock)
+        {
+            ClearScreenHistoryLocked();
+        }
+    }
+
+    public int ScreenHistoryCount
+    {
+        get
+        {
+            lock (_lock) return _historyRing.Count;
+        }
+    }
+
+    private void ClearScreenHistoryLocked()
+    {
+        _historyRing.Clear();
+        _lastHistoryRecordedSec = null;
+        _lastHistoryDHash = null;
+    }
+
+    private static double NowMonotonicSeconds() =>
+        Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
     private void ClearCachedFramesLocked()
     {
@@ -1169,6 +1201,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                         byte[] bgra = CopyBitmapToBgra(bmp, reuse, out int w, out int h, out int stride);
                         ulong hash = VisionMath.ComputeDHashBgra(bgra, w, h, stride);
                         long now = Environment.TickCount64;
+                        double nowSec = NowMonotonicSeconds();
+                        bool shouldRecordHistory = false;
                         lock (_lock)
                         {
                             if (captureStartTick >= _minValidTickMs &&
@@ -1185,6 +1219,27 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                                 _latestCapturedTickMs = now;
                                 _latestPrivacyShieldEnabled = true;
                                 _latestExcludedKey = excludedKey;
+                                if (ScreenHistoryPolicy.ShouldRecordKeyframe(_lastHistoryRecordedSec, _lastHistoryDHash, nowSec, hash))
+                                {
+                                    _lastHistoryRecordedSec = nowSec;
+                                    _lastHistoryDHash = hash;
+                                    shouldRecordHistory = true;
+                                }
+                            }
+                        }
+                        if (shouldRecordHistory)
+                        {
+                            var keyframe = EncodeHistoryKeyframe(bmp, nowSec, hash, excludedKey);
+                            if (keyframe is not null)
+                            {
+                                lock (_lock)
+                                {
+                                    if (!_disposed && string.Equals(excludedKey, ComputeExcludedKey(_excludedApps), StringComparison.Ordinal))
+                                    {
+                                        _historyRing.Add(keyframe);
+                                        _historyRing = ScreenHistoryPolicy.PruneKeyframes(_historyRing, nowSec);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1698,6 +1753,227 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         path.CloseFigure();
         return path;
+    }
+
+    public async Task<ScreenFilmstrip?> BuildRecentScreenFilmstripAsync(
+        double windowSeconds = ScreenHistoryPolicy.MaxAgeSeconds,
+        bool privacyShieldEnabled = true,
+        IReadOnlySet<string>? excludedAppNames = null,
+        CancellationToken ct = default)
+    {
+        double nowSec = NowMonotonicSeconds();
+        var effectiveExcluded = excludedAppNames ?? GetExcludedSnapshot();
+        string expectedKey = ComputeExcludedKey(effectiveExcluded);
+
+        List<ScreenHistoryKeyframe> candidates;
+        byte[]? liveBgra = null;
+        int liveW = 0;
+        int liveH = 0;
+        ulong liveHash = 0;
+        long liveCapturedTick = 0;
+
+        lock (_lock)
+        {
+            _historyRing = ScreenHistoryPolicy.PruneKeyframes(_historyRing, nowSec);
+            candidates = _historyRing
+                .Where(k => string.Equals(k.ExcludedAppsKey, expectedKey, StringComparison.Ordinal))
+                .ToList();
+            if (_latestWidth > 0 && _latestHeight > 0 &&
+                string.Equals(_latestExcludedKey, expectedKey, StringComparison.Ordinal))
+            {
+                liveBgra = _latestFrame.Share();
+                liveW = _latestWidth;
+                liveH = _latestHeight;
+                liveHash = _latestDHash;
+                liveCapturedTick = _latestCapturedTickMs;
+            }
+        }
+
+        if (liveBgra is not null && liveW > 0 && liveH > 0)
+        {
+            double liveAgeSec = Math.Max(0.0, (Environment.TickCount64 - liveCapturedTick) / 1000.0);
+            double newestTs = candidates.Count > 0 ? candidates[^1].CapturedAtSeconds : 0.0;
+            ulong newestHash = candidates.Count > 0 ? candidates[^1].DHash : 0UL;
+            bool liveIsFresher = liveAgeSec <= 1.5 && ((nowSec - newestTs) >= 0.25 || (candidates.Count == 1 && liveHash != newestHash));
+            if (liveIsFresher)
+            {
+                using var liveBmp = CreateBitmapFromBgra(liveBgra, liveW, liveH);
+                var liveKf = EncodeHistoryKeyframe(liveBmp, nowSec, liveHash, expectedKey);
+                if (liveKf is not null)
+                {
+                    candidates.Add(liveKf);
+                    candidates = ScreenHistoryPolicy.PruneKeyframes(candidates, nowSec);
+                }
+            }
+        }
+
+        return await StitchFilmstripAsync(
+            candidates,
+            nowSec,
+            windowSeconds,
+            privacyShieldEnabled,
+            ct).ConfigureAwait(false);
+    }
+
+    private static ScreenHistoryKeyframe? EncodeHistoryKeyframe(
+        Drawing.Bitmap source,
+        double capturedAtSec,
+        ulong dHash,
+        string excludedKey)
+    {
+        try
+        {
+            int srcW = source.Width;
+            int srcH = source.Height;
+            if (srcW <= 0 || srcH <= 0) return null;
+
+            Drawing.Bitmap target = source;
+            Drawing.Bitmap? resized = null;
+            try
+            {
+                if (srcW > ScreenHistoryPolicy.KeyframeMaxWidth)
+                {
+                    double scale = (double)ScreenHistoryPolicy.KeyframeMaxWidth / srcW;
+                    int tw = Math.Max(160, (int)Math.Round(srcW * scale));
+                    int th = Math.Max(90, (int)Math.Round(srcH * scale));
+                    resized = ResizeBitmap(source, tw, th);
+                    target = resized;
+                }
+                byte[] jpeg = EncodeJpeg(target, ScreenHistoryPolicy.KeyframeJpegQuality);
+                return new ScreenHistoryKeyframe(capturedAtSec, dHash, jpeg, target.Width, target.Height, excludedKey);
+            }
+            finally
+            {
+                resized?.Dispose();
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<ScreenFilmstrip?> StitchFilmstripAsync(
+        IReadOnlyList<ScreenHistoryKeyframe> keyframes,
+        double nowSec,
+        double windowSeconds,
+        bool privacyShieldEnabled,
+        CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        var timestamps = new double[keyframes.Count];
+        var hashes = new ulong[keyframes.Count];
+        for (int i = 0; i < keyframes.Count; i++)
+        {
+            timestamps[i] = keyframes[i].CapturedAtSeconds;
+            hashes[i] = keyframes[i].DHash;
+        }
+        var picks = ScreenHistoryPolicy.SelectFilmstripEntries(timestamps, hashes, nowSec, windowSeconds);
+        if (picks.Count < 2) return null;
+
+        var decoded = new List<(Drawing.Bitmap Bitmap, string Label, double Timestamp)>(picks.Count);
+        try
+        {
+            foreach (var (index, label) in picks)
+            {
+                ct.ThrowIfCancellationRequested();
+                var kf = keyframes[index];
+                if (kf.JpegData.Length == 0) continue;
+                try
+                {
+                    using var ms = new MemoryStream(kf.JpegData, writable: false);
+                    using var img = new Drawing.Bitmap(ms);
+                    var copy = new Drawing.Bitmap(img);
+                    decoded.Add((copy, label, kf.CapturedAtSeconds));
+                }
+                catch { }
+            }
+            if (decoded.Count < 2) return null;
+
+            var layout = ScreenHistoryPolicy.ComputeGridLayout(decoded.Count, decoded[0].Bitmap.Width, decoded[0].Bitmap.Height);
+            if (layout is null) return null;
+
+            int canvasW = (int)layout.CanvasSize.Width;
+            int canvasH = (int)layout.CanvasSize.Height;
+            using var canvas = new Drawing.Bitmap(canvasW, canvasH, Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Drawing.Graphics.FromImage(canvas))
+            {
+                g.Clear(MaskColor);
+                g.InterpolationMode = Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = Drawing2D.SmoothingMode.AntiAlias;
+                g.CompositingQuality = Drawing2D.CompositingQuality.HighQuality;
+
+                using var tilePen = new Drawing.Pen(Drawing.Color.FromArgb(36, 255, 255, 255), 1.0f);
+                using var badgeFill = new Drawing.SolidBrush(Drawing.Color.FromArgb(224, 10, 10, 15));
+                using var badgeStroke = new Drawing.Pen(Drawing.Color.FromArgb(62, 255, 255, 255), 0.9f);
+                using var textBrush = new Drawing.SolidBrush(Drawing.Color.White);
+                using var font = new Drawing.Font("Segoe UI", 9.0f, Drawing.FontStyle.Bold, Drawing.GraphicsUnit.Point);
+                using var fmt = new Drawing.StringFormat
+                {
+                    Alignment = Drawing.StringAlignment.Center,
+                    LineAlignment = Drawing.StringAlignment.Center
+                };
+
+                foreach (var tile in layout.Tiles)
+                {
+                    var entry = decoded[tile.Index];
+                    var r = new Drawing.RectangleF((float)tile.Rect.X, (float)tile.Rect.Y, (float)tile.Rect.Width, (float)tile.Rect.Height);
+                    g.DrawImage(entry.Bitmap, r);
+                    g.DrawRectangle(tilePen, r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f);
+
+                    var measured = g.MeasureString(entry.Label, font);
+                    float pillW = MathF.Max(32f, MathF.Ceiling(measured.Width) + 10f);
+                    float pillH = 20f;
+                    var pillRect = new Drawing.RectangleF(r.X + 6f, r.Y + 6f, pillW, pillH);
+                    using var pillPath = CreateRoundedRect(pillRect, 6f);
+                    g.FillPath(badgeFill, pillPath);
+                    g.DrawPath(badgeStroke, pillPath);
+                    g.DrawString(entry.Label, font, textBrush, pillRect, fmt);
+                }
+            }
+
+            int redactedCount = 0;
+            if (privacyShieldEnabled && !ct.IsCancellationRequested)
+            {
+                byte[] bgra = CopyBitmapToBgra(canvas, out int cw, out int ch, out _);
+                var lines = await RunOcrAsync(bgra, cw, ch, ct).ConfigureAwait(false);
+                if (lines is { Count: > 0 })
+                {
+                    var secretBoxes = PrivacyRedactor.ComputeSecretRedactionBoxes(lines, cw, ch);
+                    if (secretBoxes.Count > 0)
+                    {
+                        using var g = Drawing.Graphics.FromImage(canvas);
+                        g.CompositingMode = Drawing2D.CompositingMode.SourceCopy;
+                        g.SmoothingMode = Drawing2D.SmoothingMode.None;
+                        using var brush = new Drawing.SolidBrush(MaskColor);
+                        foreach (var box in secretBoxes)
+                        {
+                            g.FillRectangle(brush, (float)box.X, (float)box.Y, (float)Math.Max(1, box.Width), (float)Math.Max(1, box.Height));
+                        }
+                        redactedCount = secretBoxes.Count;
+                    }
+                }
+            }
+
+            byte[] jpeg = EncodeJpeg(canvas, ScreenHistoryPolicy.FilmstripJpegQuality);
+            double span = Math.Max(1.0, decoded[^1].Timestamp - decoded[0].Timestamp);
+            var labels = decoded.Select(d => d.Label).ToList();
+            return new ScreenFilmstrip(
+                jpeg,
+                new SizeD(canvasW, canvasH),
+                decoded.Count,
+                span,
+                labels,
+                redactedCount,
+                (int)sw.ElapsedMilliseconds);
+        }
+        finally
+        {
+            foreach (var item in decoded)
+            {
+                try { item.Bitmap.Dispose(); } catch { }
+            }
+        }
     }
 
     public void Dispose()

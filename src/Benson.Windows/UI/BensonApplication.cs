@@ -353,7 +353,11 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { LocalScheduler.Shared.CheckDueItemsNow(); } catch { }
 
         bool needsProvider = !_state.HasUsablePrimaryProvider;
-        bool needsVoicePack = AppState.NeedsVoicePack(_state.SttMode, _state.IsParakeetInstalled, _state.IsSileroVadInstalled);
+        bool needsVoicePack = AppState.NeedsVoicePack(
+            _state.SttMode,
+            _state.IsParakeetInstalled,
+            _state.IsSileroVadInstalled,
+            _state.UseSileroVad);
         int? onboardingStep = AppState.AutoPresentOnboardingStep(_state.HasCompletedOnboarding, needsProvider, needsVoicePack);
         if (!_state.HasCompletedOnboarding && !needsProvider && !needsVoicePack)
         {
@@ -794,15 +798,6 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         catch { }
     }
 
-    private void StartBackgroundVoicePackDownload()
-    {
-        if (_disposed) return;
-        if (_state.UseSileroVad && !_silero.IsModelCachedOnDisk && !_state.IsSileroVadDownloading)
-            _ = DownloadSileroVadAsync();
-        if (!_state.SttMode.IsCloud() && !_parakeet.IsModelDownloaded && !_state.IsParakeetDownloading)
-            _ = DownloadParakeetAsync();
-    }
-
     private void OnAppStatePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         switch (e.PropertyName)
@@ -1155,16 +1150,10 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 onDownloadParakeet: DownloadParakeetAsync,
                 onDownloadSileroVad: DownloadSileroVadAsync,
                 onRefreshPermissions: RefreshPermissionsAndMemory,
-                startStep: startStep,
-                onStartBackgroundVoiceDownload: StartBackgroundVoicePackDownload);
+                startStep: startStep);
             win.Closed += (_, _) =>
             {
                 if (ReferenceEquals(_onboarding, win)) _onboarding = null;
-                if (!_disposed && (win.BackgroundVoiceDownloadRequested ||
-                    (_state.HasCompletedOnboarding && AppState.NeedsVoicePack(_state.SttMode, _state.IsParakeetInstalled, _state.IsSileroVadInstalled))))
-                {
-                    StartBackgroundVoicePackDownload();
-                }
             };
             _onboarding = win;
             win.Show();

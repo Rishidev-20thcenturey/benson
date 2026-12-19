@@ -39,7 +39,6 @@ internal sealed class OnboardingWindow : Wpf.Window
     private readonly Func<Task> _onDownloadParakeet;
     private readonly Func<Task> _onDownloadSileroVad;
     private readonly Action _onRefreshPermissions;
-    private readonly Action? _onStartBackgroundVoiceDownload;
     private readonly int _initialStep;
 
     private readonly WpfControls.StackPanel _dotsPanel;
@@ -59,6 +58,7 @@ internal sealed class OnboardingWindow : Wpf.Window
     private CancellationTokenSource? _validationCts;
 
     private bool _useCloudStt;
+    private bool _voiceModeEditedByUser;
     private STTProviderMode _cloudStt;
     private string _pendingGroqKey = string.Empty;
     private bool _isDownloading;
@@ -86,23 +86,19 @@ internal sealed class OnboardingWindow : Wpf.Window
     private WpfControls.TextBlock? _micStatusText;
     private readonly List<WpfControls.Button> _parakeetChoiceBtns = [];
 
-    public bool BackgroundVoiceDownloadRequested { get; private set; }
-
     public OnboardingWindow(
         AppState state,
         ISecretStore secrets,
         Func<Task> onDownloadParakeet,
         Func<Task> onDownloadSileroVad,
         Action onRefreshPermissions,
-        int startStep = 0,
-        Action? onStartBackgroundVoiceDownload = null)
+        int startStep = 0)
     {
         _state = state;
         _secrets = secrets;
         _onDownloadParakeet = onDownloadParakeet;
         _onDownloadSileroVad = onDownloadSileroVad;
         _onRefreshPermissions = onRefreshPermissions;
-        _onStartBackgroundVoiceDownload = onStartBackgroundVoiceDownload;
         _initialStep = Math.Clamp(startStep, 0, 2);
         _step = _initialStep;
 
@@ -737,7 +733,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         var stack = new WpfControls.StackPanel { Margin = new Wpf.Thickness(0, 12, 0, 0) };
         stack.Children.Add(MakeStepHeader(
             "Voice & microphone",
-            "Benson downloads the voice pack in the background so you can start right away."));
+            "Benson uses a one-time offline voice pack (Silero VAD + Parakeet, $0) for fast, accurate speech recognition."));
 
         var sileroRow = MakeModelRow(
             "Smart Speech Detection (Silero VAD)",
@@ -747,7 +743,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         sileroRow.Margin = new Wpf.Thickness(0, 14, 0, 0);
         stack.Children.Add(sileroRow);
 
-        if (!_useCloudStt)
+        if (RequiresParakeet())
         {
             var pkChoice = _state.ParakeetModelChoice;
             var pkRow = MakeModelRow(
@@ -790,6 +786,18 @@ internal sealed class OnboardingWindow : Wpf.Window
             pkSegWrap.Margin = new Wpf.Thickness(0, 8, 0, 0);
             stack.Children.Add(pkSegWrap);
         }
+        else if (!_useCloudStt)
+        {
+            var winSpeechRow = MakeModelRow(
+                "Windows Speech",
+                "Active in Settings (no Parakeet download needed)",
+                out var winBadge,
+                out _);
+            winBadge.Text = "\u2713 Ready";
+            winBadge.Foreground = WpfHelpers.AccentGreenBrush;
+            winSpeechRow.Margin = new Wpf.Thickness(0, 8, 0, 0);
+            stack.Children.Add(winSpeechRow);
+        }
         else
         {
             var seg = new WpfControls.Grid();
@@ -802,7 +810,7 @@ internal sealed class OnboardingWindow : Wpf.Window
                 bool active = _cloudStt == mode;
                 var b = WpfHelpers.MakeModernButton(
                     content: label,
-                    onClick: () => { _cloudStt = mode; _downloadError = null; RenderStep(); },
+                    onClick: () => { _voiceModeEditedByUser = true; _cloudStt = mode; _downloadError = null; RenderStep(); },
                     cornerRadius: 14,
                     padding: new Wpf.Thickness(0, 4, 0, 4),
                     background: active ? SegmentActiveBrush : WpfHelpers.TransparentBrush,
@@ -850,12 +858,14 @@ internal sealed class OnboardingWindow : Wpf.Window
         }
 
         _voiceModeToggleBtn = WpfHelpers.MakeModernButton(
-            content: _useCloudStt
-                ? "Use offline Parakeet voice pack instead ($0)"
-                : "Use cloud transcription instead (OpenAI / Groq)",
+            content: RequiresParakeet()
+                ? "Use cloud transcription instead (OpenAI / Groq)"
+                : "Use offline Parakeet voice pack instead ($0)",
             onClick: () =>
             {
-                _useCloudStt = !_useCloudStt;
+                bool switchToCloud = RequiresParakeet();
+                _voiceModeEditedByUser = true;
+                _useCloudStt = switchToCloud;
                 _downloadFailed = false;
                 _downloadError = null;
                 RenderStep();
@@ -950,9 +960,20 @@ internal sealed class OnboardingWindow : Wpf.Window
         return grid;
     }
 
+    private STTProviderMode EffectiveSttMode()
+    {
+        if (!_voiceModeEditedByUser) return _state.SttMode;
+        if (_useCloudStt) return _cloudStt;
+        return EarlybirdLocalStt.IsAvailableOnDisk() ? STTProviderMode.Earlybird : STTProviderMode.Parakeet;
+    }
+
+    private bool RequiresParakeet() => EffectiveSttMode().RequiresParakeet();
+
+    private bool RequiresSilero() => _state.UseSileroVad;
+
     private bool IsCloudKeyReady()
     {
-        if (!_useCloudStt) return true;
+        if (!EffectiveSttMode().IsCloud()) return true;
         return _cloudStt == STTProviderMode.OpenAI
             ? _state.HasOpenAIKey
             : (_state.HasGroqKey || _pendingGroqKey.Trim().Length >= 6);
@@ -960,22 +981,29 @@ internal sealed class OnboardingWindow : Wpf.Window
 
     private bool AreRequiredModelsInstalled() =>
         !AppState.NeedsVoicePack(
-            _useCloudStt ? _cloudStt : STTProviderMode.Earlybird,
+            EffectiveSttMode(),
             _state.IsParakeetInstalled,
-            _state.IsSileroVadInstalled);
+            _state.IsSileroVadInstalled,
+            _state.UseSileroVad);
 
     private void RefreshVoiceStepVisuals()
     {
-        bool busy = _isDownloading || _state.IsSileroVadDownloading || (!_useCloudStt && _state.IsParakeetDownloading);
+        bool needsSilero = RequiresSilero();
+        bool needsParakeet = RequiresParakeet();
+        bool busy = _isDownloading
+            || (needsSilero && _state.IsSileroVadDownloading)
+            || (needsParakeet && _state.IsParakeetDownloading);
         bool ready = AreRequiredModelsInstalled();
         bool keyOk = IsCloudKeyReady();
 
         if (_sileroBadge is not null)
         {
-            (_sileroBadge.Text, _sileroBadge.Foreground) = _state.IsSileroVadInstalled
-                ? ("\u2713 Ready", WpfHelpers.AccentGreenBrush)
-                : (busy ? "Downloading\u2026" : (_downloadFailed ? "Failed" : "Required"),
-                   _downloadFailed && !busy ? WpfHelpers.AccentAmberBrush : WpfHelpers.TextSecondaryBrush);
+            (_sileroBadge.Text, _sileroBadge.Foreground) = !needsSilero
+                ? ("Off in Settings", WpfHelpers.TextSecondaryBrush)
+                : _state.IsSileroVadInstalled
+                    ? ("\u2713 Ready", WpfHelpers.AccentGreenBrush)
+                    : (busy ? "Downloading\u2026" : (_downloadFailed ? "Failed" : "Required"),
+                       _downloadFailed && !busy ? WpfHelpers.AccentAmberBrush : WpfHelpers.TextSecondaryBrush);
         }
 
         if (_parakeetBadge is not null)
@@ -1052,51 +1080,10 @@ internal sealed class OnboardingWindow : Wpf.Window
         _ = DownloadVoicePackAsync();
     }
 
-    private bool SaveVoicePreferencesAndMarkCompleted()
-    {
-        if (_useCloudStt && _cloudStt == STTProviderMode.Groq && !_state.HasGroqKey)
-        {
-            string trimmed = _pendingGroqKey.Trim();
-            if (trimmed.Length > 0)
-            {
-                if (!_secrets.Save(trimmed, SecretAccount.Groq))
-                {
-                    _downloadError = "Could not save Groq API key to Windows Credential Manager.";
-                    RefreshVoiceStepVisuals();
-                    return false;
-                }
-                _pendingGroqKey = string.Empty;
-                _state.RefreshSecretStatus();
-            }
-        }
-
-        _state.UseSileroVad = true;
-        _state.SttMode = _useCloudStt
-            ? _cloudStt
-            : (EarlybirdLocalStt.IsAvailableOnDisk() ? STTProviderMode.Earlybird : STTProviderMode.Parakeet);
-        _state.HasCompletedOnboarding = true;
-        return true;
-    }
-
-    private async Task StartVoicePackDownloadFireAndForgetAsync()
-    {
-        try
-        {
-            var tasks = new List<Task>(2);
-            if (!_state.IsSileroVadInstalled) tasks.Add(_onDownloadSileroVad());
-            if (!_useCloudStt && !_state.IsParakeetInstalled) tasks.Add(_onDownloadParakeet());
-            if (tasks.Count > 0) await Task.WhenAll(tasks).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Status note in Settings surfaces any background download error.
-        }
-    }
-
     private async Task DownloadVoicePackAsync()
     {
         if (_isDownloading) return;
-        if (_useCloudStt && _cloudStt == STTProviderMode.Groq && !_state.HasGroqKey)
+        if (EffectiveSttMode() == STTProviderMode.Groq && !_state.HasGroqKey)
         {
             string trimmed = _pendingGroqKey.Trim();
             if (!_secrets.Save(trimmed, SecretAccount.Groq))
@@ -1112,17 +1099,17 @@ internal sealed class OnboardingWindow : Wpf.Window
         _isDownloading = true;
         _downloadFailed = false;
         _downloadError = null;
-        _state.UseSileroVad = true;
-        _state.SttMode = _useCloudStt
-            ? _cloudStt
-            : (EarlybirdLocalStt.IsAvailableOnDisk() ? STTProviderMode.Earlybird : STTProviderMode.Parakeet);
+        if (_voiceModeEditedByUser)
+        {
+            _state.SttMode = EffectiveSttMode();
+        }
         RefreshVoiceStepVisuals();
 
         try
         {
             var tasks = new List<Task>(2);
-            if (!_state.IsSileroVadInstalled) tasks.Add(_onDownloadSileroVad());
-            if (!_useCloudStt && !_state.IsParakeetInstalled) tasks.Add(_onDownloadParakeet());
+            if (RequiresSilero() && !_state.IsSileroVadInstalled) tasks.Add(_onDownloadSileroVad());
+            if (RequiresParakeet() && !_state.IsParakeetInstalled) tasks.Add(_onDownloadParakeet());
             if (tasks.Count > 0) await Task.WhenAll(tasks);
         }
         catch (Exception ex)
@@ -1146,7 +1133,7 @@ internal sealed class OnboardingWindow : Wpf.Window
             _downloadFailed = true;
             if (string.IsNullOrWhiteSpace(_downloadError))
             {
-                _downloadError = !string.IsNullOrWhiteSpace(_state.ParakeetStatusNote) && !_useCloudStt
+                _downloadError = !string.IsNullOrWhiteSpace(_state.ParakeetStatusNote) && RequiresParakeet()
                     ? _state.ParakeetStatusNote
                     : "Download did not finish. Check your connection and try again.";
             }
@@ -1156,7 +1143,7 @@ internal sealed class OnboardingWindow : Wpf.Window
 
     private void CompleteVoiceSetup(bool fallbackOffline)
     {
-        if (_useCloudStt && _cloudStt == STTProviderMode.Groq && !_state.HasGroqKey)
+        if (EffectiveSttMode() == STTProviderMode.Groq && !_state.HasGroqKey)
         {
             string trimmed = _pendingGroqKey.Trim();
             if (trimmed.Length > 0)
@@ -1171,10 +1158,10 @@ internal sealed class OnboardingWindow : Wpf.Window
                 _state.RefreshSecretStatus();
             }
         }
-        _state.UseSileroVad = true;
-        _state.SttMode = _useCloudStt
-            ? _cloudStt
-            : (EarlybirdLocalStt.IsAvailableOnDisk() ? STTProviderMode.Earlybird : STTProviderMode.Parakeet);
+        if (_voiceModeEditedByUser)
+        {
+            _state.SttMode = EffectiveSttMode();
+        }
         _state.HasCompletedOnboarding = true;
         if (fallbackOffline) Close();
         else GoTo(3);
@@ -1217,34 +1204,6 @@ internal sealed class OnboardingWindow : Wpf.Window
         tip2.Margin = new Wpf.Thickness(0, 10, 0, 0);
         center.Children.Add(tip1);
         center.Children.Add(tip2);
-        if (BackgroundVoiceDownloadRequested || _state.IsParakeetDownloading || _state.IsSileroVadDownloading)
-        {
-            var dlStack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
-            dlStack.Children.Add(new WpfControls.TextBlock
-            {
-                Text = "Downloading voice pack in the background...",
-                FontSize = 11.5,
-                Foreground = WpfHelpers.TextSecondaryBrush
-            });
-            dlStack.Children.Add(new WpfControls.ProgressBar
-            {
-                Height = 4,
-                IsIndeterminate = true,
-                Foreground = WpfHelpers.AccentBlueBrush,
-                Background = WpfHelpers.HexBrush("#22FFFFFF"),
-                BorderThickness = new Wpf.Thickness(0),
-                Margin = new Wpf.Thickness(0, 6, 0, 0)
-            });
-            var dlCard = WpfHelpers.MakeRoundedBorder(
-                dlStack,
-                cornerRadius: 10,
-                background: CardBrush,
-                borderBrush: CardBorderBrush,
-                borderThickness: 0.8,
-                padding: new Wpf.Thickness(12, 8, 12, 8));
-            dlCard.Margin = new Wpf.Thickness(0, 10, 0, 0);
-            center.Children.Add(dlCard);
-        }
         WpfControls.Grid.SetRow(center, 0);
         grid.Children.Add(center);
 

@@ -38,7 +38,6 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
     private readonly Action? _onResumeFromPause;
 
     private readonly WpfThreading.DispatcherTimer _hideDebounceTimer;
-    private readonly WpfThreading.DispatcherTimer _openMicTimer;
 
     // Visual containers
     private readonly WpfControls.StackPanel _rootStack;
@@ -60,8 +59,6 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
     private readonly WpfControls.Button _dismissErrorButton;
 
     private readonly WpfControls.Border _openMicPill;
-    private readonly WpfControls.Border _openMicProgressFill;
-    private const double OpenMicBarMaxWidth = 148.0;
 
     private readonly WpfControls.Border _guidePill;
     private readonly WpfControls.TextBlock _guideStepText;
@@ -136,8 +133,8 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         // 2. Narrating status pill (active, paused with Resume/Stop, or error with dismiss X)
         (_statusPill, _recDot, _statusText, _resumeButton, _stopButton, _dismissErrorButton) = BuildStatusPill();
 
-        // 2b. Dimmed open-mic indicator pill with draining countdown bar
-        (_openMicPill, _openMicProgressFill) = BuildOpenMicPill();
+        // 2b. Compact pure-black open-mic indicator pill
+        _openMicPill = BuildOpenMicPill();
 
         // 3. Guide mode pill
         (_guidePill, _guideStepText) = BuildGuidePill();
@@ -177,17 +174,10 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             if (_disposed) return;
             if (!IsActiveState())
             {
-                _openMicTimer.Stop();
                 SetOrbAnimating(false);
                 if (IsVisible) Hide();
             }
         };
-
-        _openMicTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Normal, Dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(100)
-        };
-        _openMicTimer.Tick += (_, _) => UpdateOpenMicCountdownBar();
 
         _appState.PropertyChanged += OnAppStatePropertyChanged;
         _guide.StateChanged += OnGuideStateChanged;
@@ -213,7 +203,6 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         void DoHide()
         {
             _hideDebounceTimer.Stop();
-            _openMicTimer.Stop();
             _dodgeDepth = 0;
             _lastConfirmation = null;
             WpfHelpers.ApplyOverlayWindowStyles(this, clickThrough: false, noActivate: true);
@@ -375,7 +364,6 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         if (!IsActiveState())
         {
             _lastConfirmation = null;
-            _openMicTimer.Stop();
             if (IsVisible && !_hideDebounceTimer.IsEnabled)
                 _hideDebounceTimer.Start();
             else if (!IsVisible)
@@ -447,18 +435,8 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             _pointerEmblem.Visibility = showWave ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
         }
 
-        // Open-mic dimmed indicator
-        if (isOpenMicOnly)
-        {
-            _openMicPill.Visibility = Wpf.Visibility.Visible;
-            UpdateOpenMicCountdownBar();
-            if (!_openMicTimer.IsEnabled) _openMicTimer.Start();
-        }
-        else
-        {
-            _openMicPill.Visibility = Wpf.Visibility.Collapsed;
-            _openMicTimer.Stop();
-        }
+        // Open-mic indicator
+        _openMicPill.Visibility = isOpenMicOnly ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
 
         // Undo chip
         if (isUndoChipOnly)
@@ -614,23 +592,6 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         double targetTop = primary.Y + 6.0;
         if (Math.Abs(Left - targetLeft) > 0.5) Left = targetLeft;
         if (Math.Abs(Top - targetTop) > 0.5) Top = targetTop;
-    }
-
-    private void UpdateOpenMicCountdownBar()
-    {
-        if (_disposed || _openMicPill.Visibility != Wpf.Visibility.Visible)
-        {
-            _openMicTimer.Stop();
-            return;
-        }
-
-        double fraction = 1.0;
-        if (_appState.OpenSessionDeadline is { } deadline && _appState.OpenSessionDuration > 0.1)
-        {
-            double remaining = (deadline - DateTimeOffset.UtcNow).TotalSeconds;
-            fraction = Math.Clamp(remaining / _appState.OpenSessionDuration, 0.0, 1.0);
-        }
-        _openMicProgressFill.Width = Math.Max(0.0, OpenMicBarMaxWidth * fraction);
     }
 
     private void UpdateOrbAppearance(JarvisPhase phase, bool isRecActive)
@@ -954,14 +915,8 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         return (pill, recDot, label, resumeBtn, stopBtn, dismissBtn);
     }
 
-    private (WpfControls.Border, WpfControls.Border) BuildOpenMicPill()
+    private WpfControls.Border BuildOpenMicPill()
     {
-        var stack = new WpfControls.StackPanel
-        {
-            Orientation = WpfControls.Orientation.Vertical,
-            HorizontalAlignment = Wpf.HorizontalAlignment.Center
-        };
-
         var header = new WpfControls.StackPanel
         {
             Orientation = WpfControls.Orientation.Horizontal,
@@ -972,7 +927,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         {
             Width = 6,
             Height = 6,
-            Fill = WpfHelpers.HexBrush("#9963B3FF"),
+            Fill = WpfHelpers.HexBrush("#FF5CC7FF"),
             VerticalAlignment = Wpf.VerticalAlignment.Center,
             Margin = new Wpf.Thickness(0, 0, 6, 0)
         };
@@ -983,48 +938,24 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             FontFamily = WpfHelpers.UiFont,
             FontSize = 11,
             FontWeight = Wpf.FontWeights.Medium,
-            Foreground = WpfHelpers.HexBrush("#9EFFFFFF"),
+            Foreground = WpfHelpers.HexBrush("#EBFFFFFF"),
             VerticalAlignment = Wpf.VerticalAlignment.Center
         };
 
         header.Children.Add(dot);
         header.Children.Add(text);
 
-        var progressFill = new WpfControls.Border
-        {
-            Height = 2.5,
-            Width = OpenMicBarMaxWidth,
-            CornerRadius = new Wpf.CornerRadius(1.25),
-            Background = WpfHelpers.HexBrush("#9963B3FF"),
-            HorizontalAlignment = Wpf.HorizontalAlignment.Left
-        };
-
-        var progressTrack = new WpfControls.Border
-        {
-            Width = OpenMicBarMaxWidth,
-            Height = 2.5,
-            CornerRadius = new Wpf.CornerRadius(1.25),
-            Background = WpfHelpers.HexBrush("#24FFFFFF"),
-            Margin = new Wpf.Thickness(0, 4, 0, 0),
-            HorizontalAlignment = Wpf.HorizontalAlignment.Center,
-            Child = progressFill
-        };
-
-        stack.Children.Add(header);
-        stack.Children.Add(progressTrack);
-
         var pill = WpfHelpers.MakeRoundedBorder(
-            child: stack,
+            child: header,
             cornerRadius: 14,
-            background: WpfHelpers.HexBrush("#CC111318"),
-            borderBrush: WpfHelpers.HexBrush("#22FFFFFF"),
-            borderThickness: 0.8,
-            padding: new Wpf.Thickness(12, 5.5, 12, 6),
-            effect: WpfHelpers.MakeShadow(blurRadius: 10, shadowDepth: 3, opacity: 0.26));
+            background: WpfHelpers.HexBrush("#FF000000"),
+            borderBrush: WpfHelpers.HexBrush("#16FFFFFF"),
+            borderThickness: 0.85,
+            padding: new Wpf.Thickness(12, 6, 12, 6),
+            effect: WpfHelpers.MakeShadow(blurRadius: 10, shadowDepth: 3, opacity: 0.28));
         pill.HorizontalAlignment = Wpf.HorizontalAlignment.Center;
-        pill.Opacity = 0.82;
         pill.Visibility = Wpf.Visibility.Collapsed;
-        return (pill, progressFill);
+        return pill;
     }
 
     private (WpfControls.Border, WpfControls.TextBlock) BuildGuidePill()
@@ -1464,7 +1395,6 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
             void Cleanup()
             {
                 _hideDebounceTimer.Stop();
-                _openMicTimer.Stop();
                 SetOrbAnimating(false);
                 try { Close(); } catch { }
             }

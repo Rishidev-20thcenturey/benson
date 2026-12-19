@@ -788,6 +788,9 @@ public static class LlmErrorClassifier
         if (error is SocketException sockEx)
             return ClassifySocketError(sockEx.SocketErrorCode);
 
+        if (error is JsonException)
+            return LlmErrorKind.InvalidOutput;
+
         if (error is IOException)
             return LlmErrorKind.Network;
 

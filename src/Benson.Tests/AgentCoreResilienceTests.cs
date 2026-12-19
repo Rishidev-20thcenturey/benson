@@ -361,6 +361,12 @@ public sealed class AgentCoreResilienceTests
         Assert.That(shown.Action, Is.Null);
         Assert.That(shown.Message, Does.StartWith("Anthropic declined this request."));
 
+        var jsonEx = new JsonException("Unexpected token");
+        Assert.That(LlmErrorClassifier.KindOf(jsonEx), Is.EqualTo(LlmErrorKind.InvalidOutput));
+        var jsonShown = LlmErrorClassifier.Present(jsonEx, "Anthropic", actionsAlreadyRan: true);
+        Assert.That(jsonShown.Message, Is.EqualTo("The model sent a reply Benson could not read. Try again."));
+        Assert.That(jsonShown.ActionLabel, Is.EqualTo("Continue"));
+
         const string oaiRefusal = """{"output":[{"type":"message","content":[{"type":"refusal","refusal":"Cannot assist with that."}]}]}""";
         var oaiEx = Assert.Throws<LLMClientException>(() => OpenAIClient.ParseResponsesApiResponse(oaiRefusal, "gpt-6.1-terra"));
         Assert.That(oaiEx!.Kind, Is.EqualTo(LLMClientErrorKind.Refusal));

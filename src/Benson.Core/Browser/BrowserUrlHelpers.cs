@@ -368,6 +368,13 @@ public static class BrowserUrlHelpers
         }
     }
 
+    private static readonly string[] MergedNavVerbPrefixes = ["open", "visit", "goto"];
+
+    private static readonly HashSet<string> OpenPrefixRealBrands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ai", "router", "source", "streetmap", "collective", "vpn", "ssl", "jdk", "sea", "table", "office"
+    };
+
     public static HashSet<string> ExtractHosts(string text)
     {
         var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -387,6 +394,24 @@ public static class BrowserUrlHelpers
             hosts.Add(m.Value.ToLowerInvariant());
         }
 
+        // Handle STT merging a navigation verb onto a domain ("Openchess.com" -> "chess.com").
+        foreach (var host in new List<string>(hosts))
+        {
+            var lowHost = host.ToLowerInvariant();
+            int dotIdx = lowHost.IndexOf('.');
+            if (dotIdx <= 0) continue;
+            var firstLabel = lowHost[..dotIdx];
+            var rest = lowHost[dotIdx..];
+            foreach (var verb in MergedNavVerbPrefixes)
+            {
+                if (!firstLabel.StartsWith(verb, StringComparison.Ordinal)) continue;
+                var stripped = firstLabel[verb.Length..];
+                if (stripped.Length == 0) continue;
+                if (verb == "open" && OpenPrefixRealBrands.Contains(stripped)) continue;
+                hosts.Add(stripped + rest);
+            }
+        }
+
         var lower = text.ToLowerInvariant();
         int i = 0;
         while (i < lower.Length)
@@ -399,6 +424,16 @@ public static class BrowserUrlHelpers
             if (SpokenBrandHostMap.TryGetValue(word, out var host))
             {
                 hosts.Add(host);
+            }
+            else if (word.StartsWith("open", StringComparison.Ordinal) &&
+                     SpokenBrandHostMap.TryGetValue(word["open".Length..], out var openHost))
+            {
+                hosts.Add(openHost);
+            }
+            else if (word.StartsWith("goto", StringComparison.Ordinal) &&
+                     SpokenBrandHostMap.TryGetValue(word["goto".Length..], out var gotoHost))
+            {
+                hosts.Add(gotoHost);
             }
         }
 

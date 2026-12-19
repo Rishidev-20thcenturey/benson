@@ -334,9 +334,21 @@ public sealed class VoiceTurnPolicyTests
         Assert.That(OpenMicAddressee.AllowsSteering("wait", _english), Is.True);
         Assert.That(OpenMicAddressee.AllowsSteering("actually no, click on that video in the top left", _english), Is.True);
         Assert.That(OpenMicAddressee.AllowsSteering("About actually click on that okay, no more thinking tonight video.", _english), Is.True);
+        Assert.That(OpenMicAddressee.Assess("No, I meant X quick.", _english), Is.EqualTo(OpenMicAddressee.Verdict.Addressed));
         Assert.That(OpenMicAddressee.AllowsSteering("I think the pizza is here", _english), Is.False);
         Assert.That(OpenMicAddressee.AllowsSteering("the weather looks nice today outside", _english), Is.False);
         Assert.That(OpenMicAddressee.AllowsSteering("did you feed the dog", _english), Is.False);
+
+        // Open-mic visual Listening orb promotes immediately for clear commands, never for side talk.
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("Click play", shortAnswerWindowOpen: false, lexicon: _english), Is.True);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("Great. Can you take me to X?", shortAnswerWindowOpen: false, lexicon: _english), Is.True);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("Close that other tab", shortAnswerWindowOpen: false, lexicon: _english), Is.True);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("Right click that", shortAnswerWindowOpen: false, lexicon: _english), Is.True);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("yes", shortAnswerWindowOpen: true, lexicon: _english), Is.True);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("Click", shortAnswerWindowOpen: false, lexicon: _english), Is.False);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("Right, so today we are", shortAnswerWindowOpen: false, lexicon: _english), Is.False);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("I think we should leave", shortAnswerWindowOpen: false, lexicon: _english), Is.False);
+        Assert.That(OpenMicAddressee.ShouldShowListeningOrb("yes", shortAnswerWindowOpen: false, lexicon: _english), Is.False);
     }
 
     [Test]
@@ -552,23 +564,34 @@ public sealed class VoiceTurnPolicyTests
             Assert.That(committed.Count, Is.EqualTo(1));
             Assert.That(committed[0], Is.EqualTo(("open YouTube", false)));
 
-            // 6. Open-session side conversation is dropped by the local addressee filter.
+            // 6. Open-session side conversation is dropped by the local addressee filter and keeps Sleeping phase.
             state.Phase = JarvisPhase.Sleeping;
+            controller.HandleTranscriptForTest("Right, so today we are", isFinal: false);
+            Assert.That(state.Phase, Is.EqualTo(JarvisPhase.Sleeping));
             controller.HandleTranscriptForTest("I think we should leave around six", isFinal: true);
             Assert.That(committed.Count, Is.EqualTo(1));
+            Assert.That(state.Phase, Is.EqualTo(JarvisPhase.Sleeping));
+
+            // 6b. Open-session addressed partial promotes immediately to Listening phase.
+            controller.HandleTranscriptForTest("Click play", isFinal: false);
+            Assert.That(state.Phase, Is.EqualTo(JarvisPhase.Listening));
+            controller.HandleTranscriptForTest("Click play", isFinal: true);
+            Assert.That(committed.Count, Is.EqualTo(2));
+            Assert.That(committed[1], Is.EqualTo(("Click play", true)));
+            state.Phase = JarvisPhase.Sleeping;
 
             // 7. URL-only reply does NOT open ShortAnswerWindow; "yes" stays noise.
             controller.NotifyReplyShown("Opened https://youtube.com/watch?v=123.");
             Assert.That(ShortAnswerWindow.IsOpenNow, Is.False);
             controller.HandleTranscriptForTest("yes", isFinal: true);
-            Assert.That(committed.Count, Is.EqualTo(1));
+            Assert.That(committed.Count, Is.EqualTo(2));
 
             // 8. Real question opens ShortAnswerWindow and admits "yes" as an open-session answer.
             controller.NotifyReplyShown("Should I send that email?");
             Assert.That(ShortAnswerWindow.IsOpenNow, Is.True);
             controller.HandleTranscriptForTest("yes", isFinal: true);
-            Assert.That(committed.Count, Is.EqualTo(2));
-            Assert.That(committed[1], Is.EqualTo(("yes", true)));
+            Assert.That(committed.Count, Is.EqualTo(3));
+            Assert.That(committed[2], Is.EqualTo(("yes", true)));
             Assert.That(ShortAnswerWindow.IsOpenNow, Is.False, "Committing an answer closes ShortAnswerWindow.");
         }
         finally
