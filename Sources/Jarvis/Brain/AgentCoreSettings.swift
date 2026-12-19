@@ -36,6 +36,13 @@ public extension AppState {
         set { setAgentCoreBool(newValue, key: "jarvis.snapNearMissClicks") }
     }
 
+    /// Draw numbered marks on screenshots sent to custom (non-Claude) models, one per interactive element, so
+    /// they can answer with an element id instead of pixel coordinates. Default OFF.
+    var numberedMarksForCustomModels: Bool {
+        get { agentCoreBool("jarvis.numberedMarksForCustomModels", default: false) }
+        set { setAgentCoreBool(newValue, key: "jarvis.numberedMarksForCustomModels") }
+    }
+
     /// Show a 3-second countdown before opening a link to a site the user did not ask for while web or
     /// message content is on screen. Default ON.
     var guardUnrequestedLinks: Bool {
@@ -79,6 +86,11 @@ public struct AgentCoreSettingsRows: View {
             "Snap Near-Miss Clicks",
             "Moves a click that lands within 10 points of a button or field onto it",
             isOn: $appState.snapNearMissClicks
+        )
+        row(
+            "Numbered Marks for Custom Models",
+            "Experimental: labels controls on screenshots so non-Claude models can click by number",
+            isOn: $appState.numberedMarksForCustomModels
         )
         row(
             "Countdown Before Unrequested Links",

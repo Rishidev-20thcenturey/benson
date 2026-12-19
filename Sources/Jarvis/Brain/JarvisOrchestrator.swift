@@ -346,6 +346,10 @@ public final class JarvisOrchestrator {
     /// Text typed by the agent that has not been sent yet, with when and where, so Return in a chat or mail
     /// app can be recognized as a send and shown with a countdown.
     private var pendingTypedText: (text: String, at: Date, bundleID: String)?
+    /// Whether the most recent pointer click landed on an interactive element (from the pre-click hit-test).
+    private var lastClickLandedOnControl: Bool?
+    /// Model that planned the current turn's actions (for per-model click scoring).
+    private var activeModelIDForScoring: String = ""
     /// True after a step took a fresh accessibility snapshot mid-batch. That renumbers every element id, so the
     /// ids the model was shown this turn no longer point at the same elements and must not be used.
     fileprivate var axIDsRenumberedMidBatch = false
@@ -1497,6 +1501,7 @@ public final class JarvisOrchestrator {
         sessionMessages.removeAll()
         lastLLMCallAt = nil
         lastEngagementAt = nil
+        ClickAccuracyLog.shared.reset()
         pendingTypedText = nil
         searchResultURLKeys.removeAll()
         sessionWebTainted = false
@@ -1833,7 +1838,11 @@ public final class JarvisOrchestrator {
         )
         pendingZoomRequest = nil
         backgroundCDPTabID = nil
+        let clickSamplesAtStart = ClickAccuracyLog.shared.count
         defer {
+            if let line = ClickAccuracyLog.shared.summaryLine(since: clickSamplesAtStart) {
+                state.appendLog(line)
+            }
             if self.activeTaskID == taskID {
                 self.pendingZoomRequest = nil
                 self.backgroundCDPTabID = nil
@@ -2126,6 +2135,7 @@ public final class JarvisOrchestrator {
                 if route.label == "Anthropic" && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
                     taskUsesAutoToolChoice = true
                 }
+                activeModelIDForScoring = modelID
                 let baseEffortToken = prepareAnthropicReasoning(
                     route: route,
                     tier: tier,
@@ -2462,7 +2472,10 @@ public final class JarvisOrchestrator {
                 if !skipDuplicateImage {
                     // If AX revealed an opaque canvas, capture fresh; if password fields or Set-of-Mark badges exist on an
                     // already-captured frame, apply them directly to the cached redacted CGImage (~5 ms vs ~150 ms double capture!).
-                    let somBadges = Self.buildSoMBadges(from: desktop)
+                    let somBadges = Self.buildSoMBadges(
+                        from: desktop,
+                        enabled: route.label == "Custom" && state.numberedMarksForCustomModels
+                    )
                     if captured == nil && !pureNonVisual && (desktop.isVisuallyOpaque || forceScreenshot || explicitZoom != nil) {
                         captured = await Self.captureFrameIfNeeded(
                             true,
@@ -2597,6 +2610,17 @@ public final class JarvisOrchestrator {
                         extraUntrusted.append("RECENT MAC AUDIO TRANSCRIPT (last \(secs)s):\n\(audioTranscript)")
                     }
                 }
+                // Canvas, Electron and remote-desktop apps expose almost nothing to accessibility. Give the
+                // model the text that is on screen as click targets, in the screenshot's own coordinates.
+                if desktop.isVisuallyOpaque, let ocrFrame = frame {
+                    let ocrLines = await Task.detached(priority: .userInitiated) {
+                        ScreenVisionEngine.shared.textLineRects(for: ocrFrame, privacyShieldEnabled: privacyEnabled)
+                    }.value
+                    guard isTaskStillCurrent(taskID) else { return }
+                    if let block = Self.formatOCRTargets(ocrLines, frame: ocrFrame, coordinateSpace: route.coordinateSpace) {
+                        extraUntrusted.append(block)
+                    }
+                }
 
                 let tier: ModelTier = forceDeep ? .deep : (frame != nil ? .vision : .fast)
                 let modelID = route.modelID(for: tier)
@@ -2648,6 +2672,7 @@ public final class JarvisOrchestrator {
                 if route.label == "Anthropic" && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
                     taskUsesAutoToolChoice = true
                 }
+                activeModelIDForScoring = modelID
                 let baseEffortToken = prepareAnthropicReasoning(
                     route: route,
                     tier: tier,
@@ -5199,6 +5224,7 @@ public final class JarvisOrchestrator {
                     detail: snapped.note.map { "\(exec.detail) (\($0))" } ?? exec.detail,
                     failed: exec.failed
                 ))
+                orchestrator.recordClickSample(for: action, snapped: snapped.note != nil, changedNothing: exec.roiUnchanged, failed: exec.failed)
 
                 // Stop the batch at the first failed step: later steps were planned against a state that never happened.
                 if exec.failed {
@@ -5694,6 +5720,7 @@ public final class JarvisOrchestrator {
                 detail: snapped.note.map { "\(exec.detail) (\($0))" } ?? exec.detail,
                 failed: exec.failed
             ))
+            recordClickSample(for: action, snapped: snapped.note != nil, changedNothing: exec.roiUnchanged, failed: exec.failed)
 
             // Stop the batch at the first failed step: later steps were planned against a state that never happened.
             if exec.failed {
@@ -6432,6 +6459,9 @@ public final class JarvisOrchestrator {
                 ? await performClick()
                 : await withOverlayDodge(for: pt, performClick)
             state.moveAgentCursor(to: pt, clicked: true)
+            lastClickLandedOnControl = targetDescription.map { desc in
+                TargetResolver.isInteractive(role: String(desc.split(separator: " ").first ?? ""))
+            }
             // Say what the click landed on, not only where: `click (512,300) on Button "Send"`.
             let landedOn = (targetDescription ?? "").isEmpty ? "" : " on \(targetDescription ?? "")"
             let base = (bgDetail ?? "\(a.op) \(displayCoords)") + landedOn
@@ -6678,6 +6708,19 @@ public final class JarvisOrchestrator {
         context.recentTypedText = typed.text
         context.windowTitle = await Self.focusedWindowHintOffMain(for: frontPID)?.title ?? ""
         return context
+    }
+
+    /// Records how one executed click went, for per-model click accuracy (kept in memory only).
+    fileprivate func recordClickSample(for action: ActionStep, snapped: Bool, changedNothing: Bool, failed: Bool) {
+        guard action.op == "click" || action.op == "double_click" || action.op == "right_click" else { return }
+        ClickAccuracyLog.shared.record(ClickSample(
+            model: activeModelIDForScoring,
+            landedOnControl: lastClickLandedOnControl,
+            snapped: snapped,
+            changedNothing: changedNothing,
+            failed: failed
+        ))
+        lastClickLandedOnControl = nil
     }
 
     nonisolated static func typedDetail(charCount: Int, focusName: String?) -> String {
@@ -7192,8 +7235,50 @@ public final class JarvisOrchestrator {
 
     /// Keep screenshots crisp & unobstructed (no blue boxes stamped over small browser tab `×` or search icons);
     /// AX elements are already provided cleanly in text with exact image pixel coordinates.
-    private nonisolated static func buildSoMBadges(from desktop: DesktopContextSnapshot) -> [SoMBadge] {
-        []
+    nonisolated static func buildSoMBadges(from desktop: DesktopContextSnapshot, enabled: Bool = false) -> [SoMBadge] {
+        guard enabled else { return [] }
+        // Numbered marks help models that cannot place exact pixels: the number is the element id, which
+        // `click {id}` and `ax_press {id}` accept. Claude models read coordinates well and get clean screenshots.
+        return desktop.elements
+            .filter { $0.w >= 8 && $0.h >= 8 && TargetResolver.isInteractive(role: $0.role) }
+            .prefix(maxSoMBadges)
+            .map { SoMBadge(id: $0.id, logicalRect: CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h)) }
+    }
+
+    nonisolated static let maxSoMBadges = 40
+
+    /// On-screen text lines as click targets for apps with little or no accessibility data.
+    nonisolated static func formatOCRTargets(
+        _ hits: [OCRHit],
+        frame: CapturedFrame,
+        coordinateSpace: ModelCoordinateSpace = .pixels,
+        maxLines: Int = 40
+    ) -> String? {
+        var seen = Set<String>()
+        var lines: [(y: CGFloat, x: CGFloat, text: String)] = []
+        for hit in hits {
+            let text = hit.text
+                .split(whereSeparator: { $0.isNewline })
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard text.count >= 2, frame.logicalBounds.contains(hit.center),
+                  let img = frame.toImagePoint(logicalPoint: hit.center), img.x.isFinite, img.y.isFinite else {
+                continue
+            }
+            let model = frame.toModelPoint(imagePoint: img, space: coordinateSpace)
+            let coords = formatModelPoint(model, space: coordinateSpace)
+            let line = "\"\(text.prefix(50))\" @\(coords)"
+            guard seen.insert(line).inserted else { continue }
+            lines.append((hit.center.y, hit.center.x, line))
+        }
+        guard !lines.isEmpty else { return nil }
+        lines.sort { a, b in
+            if abs(a.y - b.y) > 4 { return a.y < b.y }
+            return a.x < b.x
+        }
+        let shown = lines.prefix(maxLines).map(\.text)
+        return "ON-SCREEN TEXT (read from the screenshot; same coordinates; use these as click targets):\n"
+            + shown.joined(separator: "\n")
     }
 
     /// C6 Privacy Gate: Only read `AXSelectedText` / Finder selected paths when the user's command references selection/text/files.

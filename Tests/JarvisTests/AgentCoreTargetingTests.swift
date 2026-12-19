@@ -205,3 +205,108 @@ final class AgentCoreTargetingTests: XCTestCase {
         XCTAssertTrue(JarvisOrchestrator.renumberedIDDetail(12).contains("#12"))
     }
 }
+
+/// Targets for apps without accessibility data, marks for models that cannot place pixels, and click scoring.
+final class AgentCoreGroundingTests: XCTestCase {
+
+    private func frame() -> CapturedFrame {
+        CapturedFrame(
+            jpegData: Data(),
+            logicalBounds: CGRect(x: 0, y: 0, width: 1000, height: 500),
+            encodedSize: CGSize(width: 500, height: 250),
+            dHash: 0,
+            captureMs: 1,
+            isWindowCrop: false,
+            redactedCount: 0,
+            cursorInImage: nil
+        )
+    }
+
+    private func hit(_ text: String, x: CGFloat, y: CGFloat) -> OCRHit {
+        OCRHit(text: text, center: CGPoint(x: x, y: y), frame: CGRect(x: x - 20, y: y - 8, width: 40, height: 16), confidence: 0.9)
+    }
+
+    func testOnScreenTextBecomesTargetsInScreenshotCoordinates() throws {
+        let hits = [
+            hit("Send", x: 800, y: 400),
+            hit("File", x: 40, y: 20),
+            hit("Edit", x: 120, y: 21),
+            hit("x", x: 5, y: 5),
+            hit("Send", x: 800, y: 400),
+            hit("Off screen", x: 4000, y: 100)
+        ]
+        let block = try XCTUnwrap(JarvisOrchestrator.formatOCRTargets(hits, frame: frame()))
+        let lines = block.split(separator: "\n").map(String.init)
+        XCTAssertTrue(lines[0].hasPrefix("ON-SCREEN TEXT"))
+        // Reading order, half-scale coordinates (the screenshot is 500 px wide for a 1000 pt screen).
+        XCTAssertEqual(Array(lines.dropFirst()), ["\"File\" @(20,10)", "\"Edit\" @(60,11)", "\"Send\" @(400,200)"])
+        XCTAssertNil(JarvisOrchestrator.formatOCRTargets([], frame: frame()))
+        XCTAssertNil(JarvisOrchestrator.formatOCRTargets([hit("?", x: 1, y: 1)], frame: frame()))
+        // Normalized-coordinate models get normalized targets.
+        let normalized = try XCTUnwrap(JarvisOrchestrator.formatOCRTargets([hit("Send", x: 800, y: 400)], frame: frame(), coordinateSpace: .normalized1000))
+        XCTAssertTrue(normalized.contains("\"Send\" @(800,800)"))
+        // The list is capped.
+        let many = (0..<120).map { hit("Row \($0)", x: 100, y: CGFloat(10 + $0 * 4)) }
+        let capped = try XCTUnwrap(JarvisOrchestrator.formatOCRTargets(many, frame: frame(), maxLines: 40))
+        XCTAssertEqual(capped.split(separator: "\n").count, 41)
+    }
+
+    func testNumberedMarksAreOffUnlessEnabledAndOnlyOnControls() {
+        let desktop = DesktopContextSnapshot(
+            appName: "App",
+            bundleID: "x",
+            pid: 1,
+            windowTitle: "",
+            windowFrame: .zero,
+            screenSize: CGSize(width: 1000, height: 500),
+            elements: [
+                AXNodeSnapshot(id: 1, role: "Button", title: "OK", value: nil, x: 10, y: 10, w: 60, h: 24),
+                AXNodeSnapshot(id: 2, role: "StaticText", title: "Hello", value: nil, x: 10, y: 50, w: 60, h: 20),
+                AXNodeSnapshot(id: 3, role: "Link", title: "More", value: nil, x: 10, y: 90, w: 60, h: 20),
+                AXNodeSnapshot(id: 4, role: "Button", title: "Tiny", value: nil, x: 10, y: 130, w: 2, h: 2)
+            ],
+            secureFieldRects: [],
+            elapsedMs: 1
+        )
+        XCTAssertTrue(JarvisOrchestrator.buildSoMBadges(from: desktop).isEmpty, "Claude models and the default keep clean screenshots")
+        let marks = JarvisOrchestrator.buildSoMBadges(from: desktop, enabled: true)
+        XCTAssertEqual(marks.map(\.id), [1, 3], "the mark number is the element id that click {id} accepts")
+        XCTAssertEqual(marks.first?.logicalRect, CGRect(x: 10, y: 10, width: 60, height: 24))
+    }
+
+    func testClickAccuracyIsScoredPerModel() {
+        let samples = [
+            ClickSample(model: "claude-haiku-5-5", landedOnControl: true, snapped: false, changedNothing: false, failed: false),
+            ClickSample(model: "claude-haiku-5-5", landedOnControl: true, snapped: false, changedNothing: false, failed: false),
+            ClickSample(model: "claude-haiku-5-5", landedOnControl: false, snapped: true, changedNothing: false, failed: false),
+            ClickSample(model: "qwen3-vl", landedOnControl: false, snapped: false, changedNothing: true, failed: false),
+            ClickSample(model: "qwen3-vl", landedOnControl: true, snapped: false, changedNothing: false, failed: false)
+        ]
+        let scores = ClickAccuracy.summarize(samples)
+        XCTAssertEqual(scores["claude-haiku-5-5"]?.clicks, 3)
+        XCTAssertEqual(scores["claude-haiku-5-5"]?.onControl, 2)
+        XCTAssertEqual(scores["claude-haiku-5-5"]?.snapped, 1)
+        XCTAssertEqual(scores["claude-haiku-5-5"]?.onControlRate ?? 0, 2.0 / 3.0, accuracy: 0.001)
+        XCTAssertEqual(scores["qwen3-vl"]?.changedNothing, 1)
+        XCTAssertEqual(scores["qwen3-vl"]?.troubleRate ?? 0, 0.5, accuracy: 0.001)
+        XCTAssertEqual(
+            ClickAccuracy.line(model: "claude-haiku-5-5", summary: scores["claude-haiku-5-5"] ?? ClickAccuracySummary()),
+            "Click accuracy (claude-haiku-5-5): 3 clicks, 2 on a control, 1 snapped"
+        )
+
+        let log = ClickAccuracyLog()
+        XCTAssertNil(log.summaryLine(since: 0))
+        samples.forEach { log.record($0) }
+        XCTAssertEqual(log.count, 5)
+        XCTAssertNil(log.summaryLine(since: 5), "a task that clicked nothing logs nothing")
+        XCTAssertEqual(log.summaryLine(since: 3), "Click accuracy (qwen3-vl): 2 clicks, 1 on a control, 1 changed nothing")
+        log.reset()
+        XCTAssertEqual(log.count, 0)
+    }
+
+    func testPromptPrefersNamedTargets() {
+        XCTAssertTrue(JarvisPrompts.systemPrompt.contains("`press` (a control by its visible label)"))
+        XCTAssertTrue(JarvisPrompts.systemPrompt.contains("or an element `id`"))
+        XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
+    }
+}
