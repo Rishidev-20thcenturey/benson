@@ -535,12 +535,12 @@ public final class JarvisOrchestrator {
 
     /// Tool operations whose output MUST be observed on a follow-up turn before finishing.
     public nonisolated static let observeRequiredOps: Set<String> = [
-        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom"
+        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom", "read_text"
     ]
 
     /// Ops eligible for tail-safe duplicate-frame skipping when SCStream confirms the display stayed `.idle`.
     private nonisolated static let unchangedSkipEligibleOps: Set<String> = [
-        "wait_ms", "web_search", "fetch_url", "cdp_eval", "clipboard_set", "clear_drawings"
+        "wait_ms", "web_search", "fetch_url", "cdp_eval", "clipboard_set", "clear_drawings", "read_text"
     ]
 
     /// Canvas/design apps where focused text elements are not exposed via standard macOS AX text roles.
@@ -6270,6 +6270,54 @@ public final class JarvisOrchestrator {
             let cleaned = privacyOn ? PrivacyRedactor.redactText(r.output) : r.output
             return SingleExecResult(await applyJevInjectionGuardIfEnabled(cleaned), failed: !r.ok)
 
+        case "read_text":
+            // Read-only: the words in the focused window, page or PDF. The result is untrusted data like any
+            // other screen content, so the session is treated as tainted from here on.
+            let front = NSWorkspace.shared.frontmostApplication
+            let frontName = front?.localizedName ?? ""
+            let frontBundle = front?.bundleIdentifier ?? ""
+            if PrivacyAppPolicy.isSystemSecurityOrSelf(bundleID: frontBundle)
+                || (privacyOn && PrivacyAppPolicy.isPrivacyBlocked(appName: frontName, bundleID: frontBundle, userExcludedApps: excludedApps)) {
+                return SingleExecResult("Blocked: this app is protected by Privacy Shield.", failed: true)
+            }
+            let windowTitle = await Self.focusedWindowHintOffMain(for: front?.processIdentifier ?? 0)?.title ?? ""
+            var read: WindowTextReader.ReadResult? = nil
+            // 1. A browser page through the debug port, with a fixed built-in script (never model-written JS).
+            if state.enableBrowserCDP, Self.browserAppNames.contains(frontName.lowercased()) {
+                let page = await SystemToolsEngine.shared.browserEvalJS(
+                    WindowTextReader.pageTextScript(),
+                    port: state.cdpPort,
+                    allowAppleScriptFallback: false,
+                    preferredWindowTitle: windowTitle
+                )
+                let assembled = WindowTextReader.assemble([page.output])
+                if page.ok, !assembled.text.isEmpty {
+                    read = WindowTextReader.ReadResult(ok: true, text: assembled.text, source: "page", truncated: assembled.truncated || page.output.count >= WindowTextReader.defaultMaxChars)
+                }
+            }
+            // 2. A PDF document, read from the file with PDFKit.
+            if read == nil {
+                read = await Task.detached(priority: .userInitiated) { () -> WindowTextReader.ReadResult? in
+                    guard let url = WindowTextReader.focusedDocumentURL(excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn) else {
+                        return nil
+                    }
+                    return WindowTextReader.readPDFText(at: url)
+                }.value
+            }
+            // 3. Whatever the window exposes to accessibility.
+            if read == nil || read?.ok == false {
+                let viaAX = await Task.detached(priority: .userInitiated) {
+                    WindowTextReader.readFocusedWindowText(excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
+                }.value
+                if viaAX.ok || read == nil { read = viaAX }
+            }
+            guard let result = read, result.ok else {
+                return SingleExecResult(read?.text ?? "Nothing readable in this window. Use the screenshot instead.", failed: true)
+            }
+            sessionWebTainted = true
+            let body = WindowTextReader.formatted(result, app: frontName, windowTitle: windowTitle)
+            return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(body) : body)
+
         case "clear_drawings":
             state.clearDrawings()
             return SingleExecResult("cleared drawings")
@@ -7673,7 +7721,7 @@ public final class JarvisOrchestrator {
             return "Scrolling"
         case "web_search":
             return "Searching"
-        case "fetch_url", "cdp_eval", "zoom":
+        case "fetch_url", "cdp_eval", "zoom", "read_text":
             return "Reading"
         case "wait_ms", "wait_for":
             return "Waiting"
