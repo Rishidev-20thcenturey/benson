@@ -182,7 +182,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
             throw LLMClientException.HttpError(status, LlmNetworking.ScrubErrorBody(body, payload.ApiKey));
         }
 
-        var (plan, usage) = ParseChatCompletionsResponse(finalBody, payload.ModelId, isLocal);
+        var (plan, usage) = ParseChatCompletionsResponse(finalBody, payload.ModelId, isLocal, endpointUri);
         return new LLMResponseResult(plan, LlmNetworking.ElapsedMs(start), payload.ModelId, usage);
     }
 
@@ -297,7 +297,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
                     if (ParseStreamError(root, payload.ApiKey) is { } streamErr)
                         throw streamErr;
 
-                    if (ParseUsage(root, payload.ModelId, isLocal) is { } parsedUsage)
+                    if (ParseUsage(root, payload.ModelId, isLocal, endpointUri) is { } parsedUsage)
                         usage = parsedUsage;
 
                     if (root.TryGetProperty("choices", out var choices) &&
@@ -577,7 +577,8 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
     public static (ModelPlanResponse Plan, LLMTokenUsage Usage) ParseChatCompletionsResponse(
         string json,
         string modelId,
-        bool isLocal = false)
+        bool isLocal = false,
+        Uri? endpointUri = null)
     {
         JsonDocument doc;
         try
@@ -603,7 +604,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
                 throw LLMClientException.InvalidResponse("Missing choices[0].message in Chat Completions response");
             }
 
-            var usage = ParseUsage(root, modelId, isLocal) ?? new LLMTokenUsage();
+            var usage = ParseUsage(root, modelId, isLocal, endpointUri) ?? new LLMTokenUsage();
 
             if (message.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind == JsonValueKind.Array)
             {
@@ -681,7 +682,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
     private static string CapabilityKey(Uri uri, string modelId) =>
         $"{uri.Host.Trim('[', ']').ToLowerInvariant()}|{modelId.ToLowerInvariant()}";
 
-    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, bool isLocal)
+    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, bool isLocal, Uri? endpointUri)
     {
         if (!root.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
             return null;
@@ -693,7 +694,9 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
 
         int uncachedIn = Math.Max(0, totalIn - cachedRead);
         int output = TryGetInt(u, "completion_tokens") ?? 0;
-        double usd = JarvisPrompts.EstimateCostUsd(modelId, uncachedIn, cachedRead, 0, output, isLocal);
+        // OpenRouter reports the real charge; everything else gets the token-based estimate.
+        double usd = OpenRouterCatalog.ReportedCostUsd(u, endpointUri)
+            ?? JarvisPrompts.EstimateCostUsd(modelId, uncachedIn, cachedRead, 0, output, isLocal);
         return new LLMTokenUsage(uncachedIn, cachedRead, 0, output, usd);
     }
 

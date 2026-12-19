@@ -490,7 +490,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
         (ModelPlanResponse Plan, LLMTokenUsage Usage, bool RepliedWithoutTool, int ServerWebSearches) parsed;
         try
         {
-            parsed = ParseMessagesResponseDetailed(finalBody, payload.ModelId);
+            parsed = ParseMessagesResponseDetailed(finalBody, payload.ModelId, ResolvedEndpointUrl(payload.CustomBaseUrl));
         }
         catch (ServerSearchPausedException paused)
         {
@@ -502,7 +502,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
             if (retryStatus is < 200 or >= 300)
                 throw LLMClientException.HttpError(retryStatus, LlmNetworking.ScrubErrorBody(retryBody, payload.ApiKey));
 
-            parsed = ParseMessagesResponseDetailed(retryBody, payload.ModelId);
+            parsed = ParseMessagesResponseDetailed(retryBody, payload.ModelId, ResolvedEndpointUrl(payload.CustomBaseUrl));
         }
 
         if (parsed.ServerWebSearches > 0)
@@ -790,7 +790,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
     /// <c>ServerWebSearches</c>, and maps <c>stop_reason == "refusal"</c> to <see cref="LLMClientException.Refusal"/>.
     /// </summary>
     public static (ModelPlanResponse Plan, LLMTokenUsage Usage, bool RepliedWithoutTool, int ServerWebSearches)
-        ParseMessagesResponseDetailed(string json, string modelId)
+        ParseMessagesResponseDetailed(string json, string modelId, Uri? endpointUri = null)
     {
         JsonDocument doc;
         try
@@ -852,7 +852,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
             }
 
             int serverWebSearches = Math.Max(usageSearches, Math.Max(serverToolBlocks, searchResultBlocks));
-            var usage = ParseUsage(root, modelId, serverWebSearches) ?? new LLMTokenUsage();
+            var usage = ParseUsage(root, modelId, serverWebSearches, endpointUri) ?? new LLMTokenUsage();
 
             foreach (var block in blocksList)
             {
@@ -947,6 +947,8 @@ public sealed class AnthropicClient : IJarvisLLMClient
         int cacheWrite = 0;
         int outputTokens = 0;
         bool sawUsage = false;
+        double? reportedUsd = null;
+        Uri? usageEndpointUri = ResolvedEndpointUrl(payload.CustomBaseUrl);
 
         void HandleSsePayload(string data)
         {
@@ -1047,6 +1049,8 @@ public sealed class AnthropicClient : IJarvisLLMClient
                             mdUsage.ValueKind == JsonValueKind.Object)
                         {
                             sawUsage = true;
+                            // Only a completed message's usage can carry the full charge.
+                            reportedUsd = OpenRouterCatalog.ReportedCostUsd(mdUsage, usageEndpointUri);
                             if (TryGetInt(mdUsage, "input_tokens") is { } inTok)
                                 uncachedIn = inTok;
                             if (TryGetInt(mdUsage, "cache_read_input_tokens") is { } crTok)
@@ -1158,6 +1162,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
                 cacheRead,
                 cacheWrite,
                 outputTokens,
+                reportedUsd ??
                 JarvisPrompts.EstimateCostUsd(payload.ModelId, uncachedIn, cacheRead, cacheWrite, outputTokens) +
                 totalSearches * ServerWebSearchUsdPerSearch)
             : new LLMTokenUsage();
@@ -1245,7 +1250,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
         };
     }
 
-    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, int serverWebSearches = 0)
+    private static LLMTokenUsage? ParseUsage(JsonElement root, string modelId, int serverWebSearches, Uri? endpointUri)
     {
         if (!root.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
             return null;
@@ -1259,8 +1264,10 @@ public sealed class AnthropicClient : IJarvisLLMClient
             usageSearches = TryGetInt(stu, "web_search_requests") ?? 0;
         int searches = Math.Max(usageSearches, serverWebSearches);
 
-        double usd = JarvisPrompts.EstimateCostUsd(modelId, uncachedIn, cacheRead, cacheWrite, output) +
-                     searches * ServerWebSearchUsdPerSearch;
+        // OpenRouter reports the real charge; everything else gets the token-based estimate.
+        double usd = OpenRouterCatalog.ReportedCostUsd(u, endpointUri)
+            ?? JarvisPrompts.EstimateCostUsd(modelId, uncachedIn, cacheRead, cacheWrite, output) +
+               searches * ServerWebSearchUsdPerSearch;
         return new LLMTokenUsage(uncachedIn + cacheWrite, cacheRead, cacheWrite, output, usd);
     }
 

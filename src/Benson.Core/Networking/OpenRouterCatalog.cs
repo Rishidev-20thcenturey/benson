@@ -20,6 +20,31 @@ public static class OpenRouterCatalog
     private static readonly Uri ModelsEndpointUri = new($"{BaseUrl}/models");
 
     /// <summary>
+    /// The charge OpenRouter reports for a request (<c>usage.cost</c>, in USD). Returns <see langword="null"/>
+    /// unless the request went to <c>https://openrouter.ai</c> and the value is a finite, non-negative number,
+    /// so callers fall back to the token-based estimate. A reported zero (a free request) stays zero.
+    /// </summary>
+    public static double? ReportedCostUsd(JsonElement usage, Uri? endpointUri)
+    {
+        if (endpointUri is null || !endpointUri.IsAbsoluteUri ||
+            !endpointUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ||
+            !endpointUri.Host.Equals("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (usage.ValueKind != JsonValueKind.Object ||
+            !usage.TryGetProperty("cost", out var cost) ||
+            cost.ValueKind != JsonValueKind.Number ||
+            !cost.TryGetDouble(out double usd))
+        {
+            return null;
+        }
+
+        return double.IsFinite(usd) && usd >= 0 ? usd : null;
+    }
+
+    /// <summary>
     /// Returns <see langword="true"/> when an OpenRouter model should be routed through
     /// OpenRouter's native Anthropic Messages API (<c>/api/v1/messages</c>) for prompt caching and adaptive thinking.
     /// </summary>
