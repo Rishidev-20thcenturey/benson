@@ -156,6 +156,12 @@ final class AppLifecyclePolicyTests: XCTestCase {
             updateTag: nil, pausedForLock: true, openMicActive: true, now: now
         )
         XCTAssertEqual(paused, "Listening is paused while the Mac is locked or asleep")
+        let downloading = JarvisAppDelegate.menuBarTooltip(
+            watcher: nil, micFailure: nil, lastError: nil, lastErrorAt: nil,
+            updateTag: nil, pausedForLock: false, openMicActive: false,
+            voicePackProgress: "Downloading Parakeet v2: 42% (3 of 8 files)", now: now
+        )
+        XCTAssertEqual(downloading, "Downloading Parakeet v2: 42% (3 of 8 files)")
         XCTAssertEqual(JarvisAppDelegate.menuBarAccessibilityLabel(phase: .sleeping, listening: false), "Benson, listening off")
         XCTAssertEqual(JarvisAppDelegate.menuBarAccessibilityLabel(phase: .acting, listening: true), "Benson, working")
     }
@@ -264,5 +270,38 @@ final class AppLifecyclePolicyTests: XCTestCase {
         XCTAssertTrue(report.contains("User: [4 words]"))
         XCTAssertFalse(report.contains("transfer money"), "Spoken text must never reach a pasted report")
         XCTAssertFalse(report.lowercased().contains("sk-"), "No key material")
+    }
+}
+
+final class OnboardingVoiceStepTests: XCTestCase {
+
+    /// Setup never blocks on the 632 MB download any more: the button always finishes.
+    func testVoiceStepAlwaysFinishesSetup() {
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: true, isParakeetInstalled: false, isDownloading: false),
+            "Finish Setup and Download (~632 MB)"
+        )
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: false, isParakeetInstalled: false, isDownloading: false),
+            "Finish Setup",
+            "Skipping the voice pack is allowed: the bundled engine works on its own"
+        )
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: true, isParakeetInstalled: false, isDownloading: true),
+            "Finish Setup (download continues)"
+        )
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: true, isParakeetInstalled: true, isDownloading: false),
+            "Finish Setup"
+        )
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: true, downloadVoicePack: true, isParakeetInstalled: false, isDownloading: false),
+            "Finish Setup"
+        )
+        for title in [true, false].flatMap({ cloud in [true, false].map { dl in
+            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: cloud, downloadVoicePack: dl, isParakeetInstalled: false, isDownloading: false)
+        } }) {
+            XCTAssertTrue(title.hasPrefix("Finish Setup"))
+        }
     }
 }

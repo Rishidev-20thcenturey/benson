@@ -169,6 +169,15 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             .store(in: &cancellables)
 
+        // Voice pack download progress, refreshed at most once a second.
+        state.$isParakeetDownloading
+            .combineLatest(state.$parakeetDownloadFraction)
+            .throttle(for: .seconds(1), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _, _ in
+                self?.refreshMenuBarAppearance()
+            }
+            .store(in: &cancellables)
+
         // The keyboard confirm (Control+Option+Return) exists only while a confirmation is pending.
         state.$pendingConfirmation
             .map { $0 != nil }
@@ -617,7 +626,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             lastErrorAt: state.lastErrorAt,
             updateTag: state.availableUpdateTag,
             pausedForLock: state.isListeningPausedForLock,
-            openMicActive: state.isSessionAwake && state.phase == .sleeping
+            openMicActive: state.isSessionAwake && state.phase == .sleeping,
+            voicePackProgress: state.isParakeetDownloading
+                ? (state.parakeetStatusNote.isEmpty ? "Downloading the voice pack" : state.parakeetStatusNote)
+                : nil
         )
         button.setAccessibilityLabel(Self.menuBarAccessibilityLabel(phase: state.phase, listening: state.isWakeListeningEnabled))
     }
@@ -631,6 +643,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         updateTag: String?,
         pausedForLock: Bool,
         openMicActive: Bool,
+        voicePackProgress: String? = nil,
         now: Date = Date()
     ) -> String? {
         var lines: [String] = []
@@ -650,6 +663,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             let minutes = max(0, Int(now.timeIntervalSince(at) / 60))
             let when = minutes == 0 ? "just now" : "\(minutes) min ago"
             lines.append("Last problem (\(when)): \(lastError)")
+        }
+        if let voicePackProgress, !voicePackProgress.isEmpty {
+            lines.append(voicePackProgress)
         }
         if let updateTag, !updateTag.isEmpty {
             lines.append("Update available: \(updateTag)")
