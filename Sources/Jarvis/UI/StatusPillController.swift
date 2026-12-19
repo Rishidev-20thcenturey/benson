@@ -420,10 +420,10 @@ public final class StatusPillController {
 
     private func desiredPanelHeight(for appState: AppState) -> CGFloat {
         if appState.pendingConfirmation != nil {
-            return 248
+            return 288
         }
         if appState.backgroundPiPThumbnail != nil {
-            return 250
+            return 268
         }
         if GuideModeController.shared.isActive {
             return 146
@@ -439,9 +439,9 @@ public final class StatusPillController {
             pausedByUserTakeover: appState.pausedByUserTakeover
         )
         if isUndoChipOnly || isOpenMicIndicatorOnly(appState: appState) {
-            return 52
+            return 74
         }
-        return 92
+        return 128
     }
 
     // MARK: - Dragging the pill to another slot along the top edge
@@ -582,7 +582,7 @@ public final class StatusPillController {
     @discardableResult
     private func ensurePanelCreated(appState: AppState, initialFrame: NSRect? = nil) -> StatusPillPanel {
         if let existing = panel { return existing }
-        let defaultHeight: CGFloat = 92
+        let defaultHeight: CGFloat = 128
         let frame: NSRect
         if let initialFrame {
             frame = initialFrame

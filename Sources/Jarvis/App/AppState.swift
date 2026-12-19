@@ -1395,9 +1395,9 @@ public final class AppState: ObservableObject {
                 }
             }
         }
-        // Errors and questions show what was heard, so a mis-hearing is obvious.
+        // Errors show what was heard, so a mis-hearing is obvious; normal replies stay clean.
         let invitesAnswer = ShortAnswerWindow.replyInvitesAnswer(spokenText)
-        let trimmed = (isErrorReply || invitesAnswer)
+        let trimmed = isErrorReply
             ? Self.replyWithHeardLine(spokenText, heard: recentHeardCommand())
             : spokenText
 
