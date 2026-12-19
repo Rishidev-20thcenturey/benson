@@ -155,7 +155,7 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
         {
             Orientation = WpfControls.Orientation.Vertical,
             HorizontalAlignment = Wpf.HorizontalAlignment.Center,
-            Margin = new Wpf.Thickness(10, 4, 10, 14)
+            Margin = new Wpf.Thickness(18, 4, 18, 28)
         };
         _rootStack.Children.Add(_orbHost);
         _rootStack.Children.Add(_statusPill);

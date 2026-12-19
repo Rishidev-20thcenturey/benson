@@ -298,7 +298,7 @@ public sealed class OrchestratorUpgradeTests
 
         state.ShowReply("Which file should I open?", autoHideAfter: 30.0, speak: false);
         Assert.That(ShortAnswerWindow.IsOpen(), Is.True);
-        Assert.That(state.ReplyText, Does.Contain("Heard: \"open my notes\""));
+        Assert.That(state.ReplyText, Does.Not.Contain("Heard:"));
         state.HideReply();
         Assert.That(ShortAnswerWindow.IsOpen(), Is.False);
 

@@ -787,7 +787,7 @@ public sealed class AppState : INotifyPropertyChanged
 
         bool invitesAnswer = ShortAnswerWindow.ReplyInvitesAnswer(clean);
         string display = clean;
-        if ((isError || invitesAnswer) &&
+        if (isError &&
             !string.IsNullOrWhiteSpace(_lastHeardCommand) &&
             !display.Contains("Heard:", StringComparison.OrdinalIgnoreCase))
         {

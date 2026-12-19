@@ -1221,14 +1221,8 @@ public sealed class HudOverlayManager : IDisposable
     {
         public WpfControls.Border Root { get; }
 
-        private readonly WpfControls.TextBlock _hiddenHeader;
-        private readonly WpfControls.TextBlock _hiddenBody;
-        private readonly WpfControls.TextBlock _hiddenSingle;
-        private readonly WpfControls.TextBlock _visibleHeader;
-        private readonly WpfControls.TextBlock _visibleBody;
-        private readonly WpfControls.TextBlock _visibleSingle;
-        private readonly WpfControls.StackPanel _hiddenStructured;
-        private readonly WpfControls.StackPanel _visibleStructured;
+        private readonly WpfControls.TextBlock _hiddenText;
+        private readonly WpfControls.TextBlock _visibleText;
         private readonly WpfControls.ScrollViewer _scrollViewer;
         private readonly WpfControls.Border _actionsPill;
         private readonly WpfControls.Button _copyBtn;
@@ -1238,21 +1232,18 @@ public sealed class HudOverlayManager : IDisposable
 
         private string _fullText = string.Empty;
         private bool _useLight;
-        private bool _hasHeader;
         private int _revealed;
 
         public TypewriterReplyCard(WpfThreading.Dispatcher dispatcher, Action<bool> onHoverChanged, Action onDismiss)
         {
-            (_hiddenStructured, _hiddenHeader, _hiddenBody, _hiddenSingle) = BuildTextGroup(hidden: true);
-            (_visibleStructured, _visibleHeader, _visibleBody, _visibleSingle) = BuildTextGroup(hidden: false);
+            _hiddenText = BuildTextBlock(hidden: true);
+            _visibleText = BuildTextBlock(hidden: false);
 
             var hiddenWrap = new WpfControls.Grid { Visibility = Wpf.Visibility.Hidden };
-            hiddenWrap.Children.Add(_hiddenStructured);
-            hiddenWrap.Children.Add(_hiddenSingle);
+            hiddenWrap.Children.Add(_hiddenText);
 
             var visibleWrap = new WpfControls.Grid();
-            visibleWrap.Children.Add(_visibleStructured);
-            visibleWrap.Children.Add(_visibleSingle);
+            visibleWrap.Children.Add(_visibleText);
 
             var overlay = new WpfControls.Grid();
             overlay.Children.Add(hiddenWrap);
@@ -1403,7 +1394,6 @@ public sealed class HudOverlayManager : IDisposable
             _fullText = fullText;
             _useLight = useLightSurface;
 
-            var headerBrush = useLightSurface ? WpfHelpers.HexBrush("#FF006BD9") : WpfHelpers.HexBrush("#FF63B3FF");
             var bodyBrush = useLightSurface ? WpfHelpers.HexBrush("#FF0F1217") : WpfHelpers.WhiteBrush;
             Root.Background = useLightSurface ? WpfHelpers.HexBrush("#FFFAFAFC") : WpfHelpers.HexBrush("#F20A0A0D");
             Root.BorderBrush = useLightSurface ? WpfHelpers.HexBrush("#1F000000") : WpfHelpers.HexBrush("#16FFFFFF");
@@ -1415,28 +1405,13 @@ public sealed class HudOverlayManager : IDisposable
             _copyBtn.Foreground = actionFg;
             _dismissBtn.Foreground = actionFg;
 
-            _visibleHeader.Foreground = headerBrush;
-            _visibleBody.Foreground = bodyBrush;
-            _visibleSingle.Foreground = bodyBrush;
+            _visibleText.Foreground = bodyBrush;
 
             bool compact = fullText.Length <= 44 && !fullText.Contains('\n');
             Root.CornerRadius = new Wpf.CornerRadius(compact ? 20 : 18);
             Root.Padding = compact ? new Wpf.Thickness(14, 8.5, 14, 8.5) : new Wpf.Thickness(16, 12, 16, 12);
 
-            int nl = fullText.IndexOf('\n');
-            _hasHeader = nl > 0 && nl < fullText.Length - 1;
-            _hiddenStructured.Visibility = _visibleStructured.Visibility = _hasHeader ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
-            _hiddenSingle.Visibility = _visibleSingle.Visibility = _hasHeader ? Wpf.Visibility.Collapsed : Wpf.Visibility.Visible;
-
-            if (_hasHeader)
-            {
-                _hiddenHeader.Text = fullText[..nl];
-                _hiddenBody.Text = fullText[(nl + 1)..];
-            }
-            else
-            {
-                _hiddenSingle.Text = fullText;
-            }
+            _hiddenText.Text = fullText;
 
             if (textChanged)
             {
@@ -1501,49 +1476,12 @@ public sealed class HudOverlayManager : IDisposable
         private void ApplyVisibleSlice()
         {
             string slice = _revealed >= _fullText.Length ? _fullText : _fullText[..Math.Max(1, _revealed)];
-            if (_hasHeader)
-            {
-                int nl = slice.IndexOf('\n');
-                if (nl < 0)
-                {
-                    _visibleHeader.Text = slice;
-                    _visibleBody.Text = string.Empty;
-                }
-                else
-                {
-                    _visibleHeader.Text = slice[..nl];
-                    _visibleBody.Text = slice[(nl + 1)..];
-                }
-            }
-            else
-            {
-                _visibleSingle.Text = slice;
-            }
+            _visibleText.Text = slice;
         }
 
-        private static (WpfControls.StackPanel, WpfControls.TextBlock, WpfControls.TextBlock, WpfControls.TextBlock) BuildTextGroup(bool hidden)
+        private static WpfControls.TextBlock BuildTextBlock(bool hidden)
         {
-            var header = new WpfControls.TextBlock
-            {
-                FontFamily = WpfHelpers.UiFont,
-                FontSize = 13.5,
-                FontWeight = Wpf.FontWeights.SemiBold,
-                TextTrimming = Wpf.TextTrimming.CharacterEllipsis
-            };
-            var body = new WpfControls.TextBlock
-            {
-                FontFamily = WpfHelpers.UiFont,
-                FontSize = 13.5,
-                FontWeight = Wpf.FontWeights.Medium,
-                LineHeight = 19.5,
-                TextWrapping = Wpf.TextWrapping.Wrap,
-                Margin = new Wpf.Thickness(0, 4, 0, 0)
-            };
-            var stack = new WpfControls.StackPanel { Orientation = WpfControls.Orientation.Vertical };
-            stack.Children.Add(header);
-            stack.Children.Add(body);
-
-            var single = new WpfControls.TextBlock
+            var block = new WpfControls.TextBlock
             {
                 FontFamily = WpfHelpers.UiFont,
                 FontSize = 13.8,
@@ -1554,12 +1492,10 @@ public sealed class HudOverlayManager : IDisposable
 
             if (hidden)
             {
-                header.Foreground = WpfHelpers.TransparentBrush;
-                body.Foreground = WpfHelpers.TransparentBrush;
-                single.Foreground = WpfHelpers.TransparentBrush;
+                block.Foreground = WpfHelpers.TransparentBrush;
             }
 
-            return (stack, header, body, single);
+            return block;
         }
     }
 
