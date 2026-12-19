@@ -196,7 +196,7 @@ public struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Open Notch Command Bar (\(appState.notchBarHotkey.displayName))")
+                .help(appState.commandShortcut.name.map { "Open Notch Command Bar (\($0))" } ?? "Open Notch Command Bar")
                 .accessibilityLabel("Open command bar")
             }
 
@@ -1323,6 +1323,16 @@ public struct SettingsView: View {
 
     // MARK: - Permissions & Quick Test
 
+    @ViewBuilder
+    private var commandShortcutWarning: some View {
+        if let warning = appState.commandShortcut.warning {
+            Text(warning)
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private func permissionsAndTestCard(prominentDemo: Bool) -> some View {
         card("Permissions & Quick Command") {
             HStack(spacing: 6) {
@@ -1376,14 +1386,15 @@ public struct SettingsView: View {
                 }
             }
             if !appState.permissions.inputMonitoring {
-                Text("Esc twice and push-to-talk need Input Monitoring (or Accessibility). The command bar shortcut and \(appState.abortHotkey == .doubleEscOnly ? "the Stop button" : "the abort key") work without it.")
+                Text("Esc twice and push-to-talk need Input Monitoring (or Accessibility). You can still use the Stop button.")
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            commandShortcutWarning
             HStack(spacing: 8) {
-                TextField("Command (or press Option+Space anywhere)", text: $manualCommand)
+                TextField(appState.commandShortcut.placeholder, text: $manualCommand)
                     .textFieldStyle(.roundedBorder)
                     .focused($focusedField, equals: .manualCommand)
                     .onSubmit(runManual)
@@ -1398,7 +1409,7 @@ public struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                Text("\(appState.notchBarHotkey.displayName): Notch bar · \(appState.abortHotkey.displayName): halt")
+                Text((appState.commandShortcut.name.map { "\($0): Notch bar · " } ?? "") + "\(appState.abortHotkey.displayName): halt")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -2151,7 +2162,8 @@ public struct SettingsView: View {
             }
             .labelsHidden()
         }
-        AlwaysShowTypeBarToggleRow(hotkeyName: appState.notchBarHotkey.displayName)
+        commandShortcutWarning
+        AlwaysShowTypeBarToggleRow(hotkeyName: appState.commandShortcut.name)
         HStack(spacing: 8) {
             Text("Abort Key")
                 .frame(width: 84, alignment: .leading)
