@@ -449,6 +449,11 @@ public struct ModelPlanResponse: Codable, Sendable {
     public let ignore: Bool
     /// True when the user directly told Jarvis to stop listening / go back to wake-word standby.
     public let sleep_listening: Bool
+    /// One short line the model writes for itself on multi-step tasks: what is done, what remains, and any
+    /// value it will need later (a chosen URL, a found number). Kept in session memory through compaction.
+    public let progress: String?
+    /// With `done: true` after changing something: short visible text that proves it worked. Checked locally.
+    public let expect: String?
 
     public init(
         say: String? = nil,
@@ -458,7 +463,9 @@ public struct ModelPlanResponse: Codable, Sendable {
         need_screenshot: Bool = false,
         escalate_deep: Bool = false,
         ignore: Bool = false,
-        sleep_listening: Bool = false
+        sleep_listening: Bool = false,
+        progress: String? = nil,
+        expect: String? = nil
     ) {
         self.say = say
         self.annotate = annotate
@@ -468,6 +475,8 @@ public struct ModelPlanResponse: Codable, Sendable {
         self.escalate_deep = escalate_deep
         self.ignore = ignore
         self.sleep_listening = sleep_listening
+        self.progress = progress
+        self.expect = expect
     }
 
     public init(from decoder: Decoder) throws {
@@ -480,6 +489,8 @@ public struct ModelPlanResponse: Codable, Sendable {
         self.escalate_deep = try c.decodeIfPresent(Bool.self, forKey: .escalate_deep) ?? false
         self.ignore = try c.decodeIfPresent(Bool.self, forKey: .ignore) ?? false
         self.sleep_listening = try c.decodeIfPresent(Bool.self, forKey: .sleep_listening) ?? false
+        self.progress = try c.decodeIfPresent(String.self, forKey: .progress)
+        self.expect = try c.decodeIfPresent(String.self, forKey: .expect)
     }
 }
 
@@ -1558,6 +1569,8 @@ public enum JarvisPrompts {
             "sleep_listening": ["type": "boolean", "description": "True ONLY if the user directly instructed Jarvis to stop listening / go back to wake-word standby."],
             "done": ["type": "boolean", "description": "True ONLY after the user's entire request is visibly verified/completed."],
             "need_screenshot": ["type": "boolean", "description": "True to request a fresh screenshot on the next turn."],
+            "progress": ["type": "string", "description": "Multi-step tasks only: one short line for your own memory. What is done, what remains, and any value you will need later (a chosen URL, a found number). Omit on single-step tasks."],
+            "expect": ["type": "string", "description": "With done:true after you changed something (sent, saved, submitted, toggled): a few words that are now visible on screen if it worked, such as the first words of the sent message. Benson checks it locally. Omit when nothing changed."],
             "escalate_deep": ["type": "boolean", "description": "True (with no actions) to re-run this step with deeper reasoning when it needs careful multi-step thinking."],
             "annotate": [
                 "type": "array",
@@ -1656,7 +1669,7 @@ public enum JarvisPrompts {
     /// Explicit order of the plan's top-level fields in the serialized schema. `ignore` and `sleep_listening`
     /// lead so they stream first; `actions` follows so execution still starts as early as possible; `say` is last.
     public static let planPropertyOrder: [String] = [
-        "ignore", "sleep_listening", "actions", "annotate", "done", "need_screenshot", "escalate_deep", "progress", "say"
+        "ignore", "sleep_listening", "actions", "annotate", "done", "need_screenshot", "escalate_deep", "progress", "expect", "say"
     ]
 
     /// The `execute_batch` schema as JSON text with `planPropertyOrder` applied (all other keys sorted).

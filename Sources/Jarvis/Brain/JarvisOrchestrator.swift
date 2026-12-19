@@ -1912,7 +1912,9 @@ public final class JarvisOrchestrator {
         var consecutiveFailedTurns: Int = 0
         var wasStuckTurn: Bool = false
         var turn = 0
-        let maxTurns = 30
+        // The step budget grows while the model keeps reporting new progress, up to a hard cap.
+        var maxTurns = TurnBudgetPolicy.baseTurns
+        var progressNotes: [String] = []
         var lastUnsentSay: String? = nil
         var ignoreOverridden = false
         /// Once a turn of this task needed thinking, `tool_choice` stays `auto` until the task ends.
@@ -3058,7 +3060,10 @@ public final class JarvisOrchestrator {
                 return parts.joined(separator: " ")
             }.joined(separator: "; ")
             let actionsMemo = actionSummary.isEmpty ? "" : "Ran: \(actionSummary)"
-            let rawMemo = actionsMemo.isEmpty ? "Observed screen." : actionsMemo
+            // The model's own progress line rides along in the memo so it survives compaction with the goal.
+            let progressNote = TurnBudgetPolicy.cleanedProgress(plan.progress)
+            progressNotes.append(progressNote)
+            let rawMemo = TurnBudgetPolicy.memo(actions: actionsMemo, progress: progressNote)
             let assistantMemo = privacyEnabled ? PrivacyRedactor.redactText(rawMemo) : rawMemo
             let memoIndex = sessionMessages.count
             sessionMessages.append(ConversationMessage(
@@ -3416,6 +3421,17 @@ public final class JarvisOrchestrator {
             lastTurnEligibleForUnchangedSkip = !plan.actions.isEmpty
                 && plan.actions.allSatisfy { Self.unchangedSkipEligibleOps.contains($0.op) }
 
+            if TurnBudgetPolicy.shouldExtend(
+                turn: turn,
+                limit: maxTurns,
+                progressNotes: progressNotes,
+                consecutiveFailedTurns: consecutiveFailedTurns,
+                unchangedStreak: unchangedScreenStreak
+            ) {
+                maxTurns = min(TurnBudgetPolicy.hardCapTurns, maxTurns + TurnBudgetPolicy.extensionTurns)
+                state.appendLog("Step budget extended to \(maxTurns): the task is still making progress")
+            }
+
             let appIsVisual = Self.visualFirstApps.contains(desktop.appName.lowercased())
             if ranNavigationOrSearch {
                 let openedVisual = plan.actions.contains { $0.op == "open_app" || $0.op == "open_url" }
@@ -3461,9 +3477,15 @@ public final class JarvisOrchestrator {
             WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
             if !Task.isCancelled && turn >= maxTurns {
                 SoundCuePlayer.shared.play(.done)
-                let fallback = lastUnsentSay ?? "Stopped after reaching the step limit. Let me know if you want me to keep going."
+                // Ask instead of just stopping: the user decides whether a long task keeps going.
+                let fallback = TurnBudgetPolicy.limitReply(
+                    turns: turn,
+                    lastProgress: progressNotes.last(where: { !$0.isEmpty }),
+                    pendingSay: lastUnsentSay
+                )
                 let safeFallback = state.enablePrivacyShield ? PrivacyRedactor.redactText(fallback) : fallback
                 sessionMessages.append(ConversationMessage(role: .assistant, text: "Replied: \(safeFallback)"))
+                lastEngagementAt = Date()
                 state.appendLog("Jarvis: \(fallback)")
                 let fallbackAvoid = Self.resolveReplyAvoidRect(
                     focusedLive: AccessibilityEngine.shared.focusedElementFrame(
@@ -3473,7 +3495,13 @@ public final class JarvisOrchestrator {
                     desktop: nil,
                     lastPoint: lastActionGlobalPoint
                 )
-                state.showReply(fallback, autoHideAfter: 16.0, avoidRect: fallbackAvoid)
+                state.showReply(
+                    fallback,
+                    autoHideAfter: 20.0,
+                    avoidRect: fallbackAvoid,
+                    actionLabel: "Continue",
+                    action: { JarvisOrchestrator.shared.handleUserCommand(TurnBudgetPolicy.continueCommand) }
+                )
             }
         }
     }

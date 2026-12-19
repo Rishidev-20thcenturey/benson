@@ -107,6 +107,63 @@ final class AgentCoreLongTaskTests: XCTestCase {
         XCTAssertFalse(digest.contains("wire all funds"))
     }
 
+    // MARK: - Progress notes and the step budget
+
+    func testProgressRidesInTheMemoSoCompactionKeepsIt() {
+        XCTAssertEqual(TurnBudgetPolicy.memo(actions: "Ran: click (1,1)", progress: ""), "Ran: click (1,1)")
+        XCTAssertEqual(TurnBudgetPolicy.memo(actions: "", progress: ""), "Observed screen.")
+        XCTAssertEqual(
+            TurnBudgetPolicy.memo(actions: "Ran: click (1,1)", progress: "3 of 7 invoices filed"),
+            "Ran: click (1,1) | Progress: 3 of 7 invoices filed"
+        )
+        // A look-only turn with progress still starts with "Ran:", the prefix compaction carries forward.
+        let lookOnly = TurnBudgetPolicy.memo(actions: "", progress: "cheapest so far: $412 on the 14th")
+        XCTAssertTrue(lookOnly.hasPrefix("Ran:"))
+        let digest = JarvisOrchestrator.compactedSummaryText(for: [ConversationMessage(role: .assistant, text: lookOnly)])
+        XCTAssertTrue(digest.contains("cheapest so far: $412 on the 14th"))
+        XCTAssertEqual(TurnBudgetPolicy.cleanedProgress("  line one\nline two  "), "line one line two")
+        XCTAssertEqual(TurnBudgetPolicy.cleanedProgress(nil), "")
+        XCTAssertEqual(TurnBudgetPolicy.cleanedProgress(String(repeating: "x", count: 400)).count, 160)
+    }
+
+    func testStepBudgetGrowsOnlyWhileProgressChanges() {
+        let moving = (1...30).map { "filed \($0) of 40 invoices" }
+        XCTAssertTrue(TurnBudgetPolicy.shouldExtend(turn: 30, limit: 30, progressNotes: moving, consecutiveFailedTurns: 0, unchangedStreak: 0))
+        // Not at the limit yet.
+        XCTAssertFalse(TurnBudgetPolicy.shouldExtend(turn: 29, limit: 30, progressNotes: moving, consecutiveFailedTurns: 0, unchangedStreak: 0))
+        // The same line over and over is not progress.
+        let stalled = Array(repeating: "still looking for the export button", count: 30)
+        XCTAssertFalse(TurnBudgetPolicy.shouldExtend(turn: 30, limit: 30, progressNotes: stalled, consecutiveFailedTurns: 0, unchangedStreak: 0))
+        // A model that never writes progress gets the plain limit.
+        XCTAssertFalse(TurnBudgetPolicy.shouldExtend(turn: 30, limit: 30, progressNotes: Array(repeating: "", count: 30), consecutiveFailedTurns: 0, unchangedStreak: 0))
+        // Stuck signals stop the extension even with fresh notes.
+        XCTAssertFalse(TurnBudgetPolicy.shouldExtend(turn: 30, limit: 30, progressNotes: moving, consecutiveFailedTurns: 2, unchangedStreak: 0))
+        XCTAssertFalse(TurnBudgetPolicy.shouldExtend(turn: 30, limit: 30, progressNotes: moving, consecutiveFailedTurns: 0, unchangedStreak: 2))
+        // The hard cap is final.
+        XCTAssertTrue(TurnBudgetPolicy.shouldExtend(turn: 50, limit: 50, progressNotes: moving, consecutiveFailedTurns: 0, unchangedStreak: 0))
+        XCTAssertFalse(TurnBudgetPolicy.shouldExtend(turn: 60, limit: TurnBudgetPolicy.hardCapTurns, progressNotes: moving, consecutiveFailedTurns: 0, unchangedStreak: 0))
+    }
+
+    func testAtTheLimitTheUserIsAsked() {
+        let withProgress = TurnBudgetPolicy.limitReply(turns: 40, lastProgress: "31 of 40 invoices filed", pendingSay: nil)
+        XCTAssertEqual(withProgress, "I have taken 40 steps and this is not finished yet. So far: 31 of 40 invoices filed. Want me to keep going?")
+        XCTAssertTrue(JarvisOrchestrator.looksLikeClarificationOrWait(withProgress), "the reply stays on screen long enough to answer")
+        let bare = TurnBudgetPolicy.limitReply(turns: 30, lastProgress: nil, pendingSay: nil)
+        XCTAssertEqual(bare, "I have taken 30 steps and this is not finished yet. Want me to keep going?")
+        XCTAssertTrue(IgnorePolicy.assistantInvitedAReply(bare), "so the answer is never dropped as side talk")
+    }
+
+    func testPlanDecodesProgressAndExpect() throws {
+        let json = #"{"actions":[],"done":true,"need_screenshot":false,"escalate_deep":false,"ignore":false,"progress":"sent the reply","expect":"Running 10 minutes late"}"#
+        let plan = try JarvisPrompts.decodePlan(from: json)
+        XCTAssertEqual(plan.progress, "sent the reply")
+        XCTAssertEqual(plan.expect, "Running 10 minutes late")
+        let props = try XCTUnwrap(JarvisPrompts.executeBatchJSONSchema["properties"] as? [String: Any])
+        XCTAssertNotNil(props["progress"])
+        XCTAssertNotNil(props["expect"])
+        XCTAssertTrue(JarvisPrompts.executeBatchSchemaOrderedJSON.contains("\"progress\":{"))
+    }
+
     // MARK: - Goal pinning
 
     func testPinnedGoalLineFlattensSteeringAndCaps() {
