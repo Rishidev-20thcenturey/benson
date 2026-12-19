@@ -353,6 +353,8 @@ public final class JarvisOrchestrator {
     private var pauseExpiryTask: Task<Void, Never>?
     /// Counts pauses, so a turn can tell that one happened while its steps were running.
     private var pauseEventCount = 0
+    /// Whether this session already explained what Background Mode cannot do without the front window.
+    private var explainedBackgroundModeLimits = false
     /// Background check that runs after a task reported done (see `CompletionCheck`). Cancelled by any new work.
     private var completionCheckTask: Task<Void, Never>?
     /// Whether the most recent pointer click landed on an interactive element (from the pre-click hit-test).
@@ -1631,6 +1633,7 @@ public final class JarvisOrchestrator {
         sessionMessages.removeAll()
         lastLLMCallAt = nil
         lastEngagementAt = nil
+        explainedBackgroundModeLimits = false
         ClickAccuracyLog.shared.reset()
         pendingTypedText = nil
         searchResultURLKeys.removeAll()
@@ -2060,6 +2063,8 @@ public final class JarvisOrchestrator {
         var taskUsesAutoToolChoice = false
         /// True once a step that changes the screen or an app's state ran: only such tasks are checked after done.
         var taskChangedSomething = false
+        /// Steps that had to use the front window even though Background Mode is on.
+        var foregroundStepsInBackgroundMode = 0
         var toolCallNudges = 0
         var pendingToolCallNudge = false
 
@@ -3406,6 +3411,9 @@ public final class JarvisOrchestrator {
                 && plan.actions.contains(where: { Self.isScreenMutatingOp($0.op) }) {
                 taskChangedSomething = true
             }
+            if state.backgroundModeEnabled {
+                foregroundStepsInBackgroundMode += BackgroundModePolicy.foregroundSteps(inResultLines: combinedResults)
+            }
             if roiUnchangedAny {
                 combinedResults.append("NOTE: Pixels immediately around the click did not change — the click may have missed or hit a disabled control; verify with the red crosshair or try zoom(x,y).")
                 lastClickROIUnchanged = true
@@ -3631,6 +3639,18 @@ public final class JarvisOrchestrator {
                         state.appendLog("Jarvis (hidden): \(Self.trimDrawingLabel(say, maxLength: 120))")
                     }
                     if didStreamSay { state.dismissReply() }
+                    // Be straight about Background Mode: say once per session when a task needed the front window.
+                    if foregroundStepsInBackgroundMode > 0 && !explainedBackgroundModeLimits {
+                        explainedBackgroundModeLimits = true
+                        state.showReply(
+                            BackgroundModePolicy.explanation(steps: foregroundStepsInBackgroundMode),
+                            autoHideAfter: 7.0,
+                            speak: false
+                        )
+                    }
+                }
+                if foregroundStepsInBackgroundMode > 0 {
+                    state.appendLog(BackgroundModePolicy.logLine(steps: foregroundStepsInBackgroundMode))
                 }
                 // Done is already on screen. Now take one settled look and only speak up if it did not work.
                 startCompletionCheck(

@@ -1408,7 +1408,7 @@ public struct SettingsView: View {
             Toggle(isOn: $appState.enableBrowserCDP) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Background Browser Control (CDP)")
-                    Text("Optional · lets Brave, Chrome or Arc run in background tabs (needs debug port)")
+                    Text("Optional · reads pages and opens links through the debug port of Brave, Chrome or Arc. Clicks and typing still use the front window")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

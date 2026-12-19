@@ -160,3 +160,36 @@ final class AgentCoreTargetTests: XCTestCase {
         ))
     }
 }
+
+/// Background Mode is honest about which steps need the front window.
+final class AgentCoreBackgroundModeTests: XCTestCase {
+
+    func testOnlySilentAccessibilityPressesStayInTheBackground() {
+        XCTAssertFalse(BackgroundModePolicy.needsForeground(op: "ax_press", detail: " AXPress #12"))
+        XCTAssertFalse(BackgroundModePolicy.needsForeground(op: "click", detail: " Background AXPress at (512,300)"))
+        XCTAssertFalse(BackgroundModePolicy.needsForeground(op: "open_url", detail: " Opened https://example.com"))
+        XCTAssertFalse(BackgroundModePolicy.needsForeground(op: "read_text", detail: " TEXT OF Mail"))
+        // Typing and keys always go to the app in front.
+        XCTAssertTrue(BackgroundModePolicy.needsForeground(op: "type_text", detail: " typed 12 chars"))
+        XCTAssertTrue(BackgroundModePolicy.needsForeground(op: "key", detail: " key return"))
+        XCTAssertTrue(BackgroundModePolicy.needsForeground(op: "hotkey", detail: " hotkey cmd+a"))
+        // A click that accessibility could not deliver falls back to a real click.
+        XCTAssertTrue(BackgroundModePolicy.needsForeground(op: "click", detail: " background click (512,300) (cursor restored)"))
+        XCTAssertTrue(BackgroundModePolicy.needsForeground(op: "ax_press", detail: " Background click-and-restore on AX #4"))
+    }
+
+    func testForegroundStepsAreCountedFromResultLines() {
+        let lines = [
+            "OK click: Background AXPress at (512,300)",
+            "OK type_text: typed 12 chars into TextField \"Message\"",
+            "OK key: key return",
+            "ERR hotkey: not executed: an earlier step in this batch failed",
+            "NOTE: Pixels immediately around the click did not change"
+        ]
+        XCTAssertEqual(BackgroundModePolicy.foregroundSteps(inResultLines: lines), 2, "failed and unexecuted steps are not counted")
+        XCTAssertEqual(BackgroundModePolicy.foregroundSteps(inResultLines: []), 0)
+        XCTAssertEqual(BackgroundModePolicy.logLine(steps: 1), "Background Mode: 1 step needed the front window")
+        XCTAssertTrue(BackgroundModePolicy.explanation(steps: 2).contains("2 steps needed the front window"))
+        XCTAssertFalse(BackgroundModePolicy.explanation(steps: 2).contains("\u{2014}"))
+    }
+}
