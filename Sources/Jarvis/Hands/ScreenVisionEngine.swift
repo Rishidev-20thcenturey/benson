@@ -458,6 +458,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
     private var latestMaterialized: MaterializedFrame?
     private var lastCapturedCache: CachedCaptureImage?
     private var ocrSnapshotCache: [CachedOCRSnapshot] = []
+    private var screenHistoryRing: [ScreenHistoryKeyframe] = []
+    private var lastHistoryRecordedAt: CFAbsoluteTime? = nil
+    private var lastHistoryDHash: UInt64? = nil
     private var latestRawHash: UInt64 = 0
     private var rawFrameSeq: UInt64 = 0
     private var idleEventSeq: UInt64 = 0
@@ -579,6 +582,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 }
                 if liveExcludedKey != key {
                     liveExcludedKey = key
+                    screenHistoryRing.removeAll(keepingCapacity: false)
+                    lastHistoryRecordedAt = nil
+                    lastHistoryDHash = nil
                     return "refresh"
                 }
                 return "noop"
@@ -624,6 +630,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
             latestMaterialized = nil
             lastCapturedCache = nil
             ocrSnapshotCache.removeAll(keepingCapacity: false)
+            screenHistoryRing.removeAll(keepingCapacity: false)
+            lastHistoryRecordedAt = nil
+            lastHistoryDHash = nil
             latestRawHash = 0
             isBufferStarting = false
             isStreamSuspended = false
@@ -978,6 +987,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                     self.lock.withLock {
                         self.liveStream = nil
                         self.liveOutput = nil
+                        self.screenHistoryRing.removeAll(keepingCapacity: false)
+                        self.lastHistoryRecordedAt = nil
+                        self.lastHistoryDHash = nil
                         self.latestRaw = nil
                         self.latestMaterialized = nil
                         self.lastCapturedCache = nil
@@ -1286,7 +1298,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         switch event {
         case .complete(let pixelBuffer, let dirtyNormalizedTopLeft):
             let hash = Self.computeDHash(pixelBuffer: pixelBuffer)
-            lock.withLock {
+            let historyToCapture: String? = lock.withLock { () -> String? in
                 isStreamSuspended = false
                 lastFrameConfirmedUnchanged = false
                 latestRawHash = hash
@@ -1295,7 +1307,7 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 if let since = awaitingPostActionSince, now >= since {
                     awaitingPostActionSince = nil
                 }
-                guard now >= minValidFrameTime else { return }
+                guard now >= minValidFrameTime else { return nil }
                 if latestMaterialized != nil {
                     if let dirty = dirtyNormalizedTopLeft {
                         if let existing = pendingDirtyNormalizedTopLeft {
@@ -1315,6 +1327,30 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                     excludedAppsKey: liveExcludedKey,
                     rawFrameSeq: seq
                 )
+                if ScreenHistoryPolicy.shouldRecordKeyframe(
+                    lastRecordedAt: lastHistoryRecordedAt,
+                    lastDHash: lastHistoryDHash,
+                    now: now,
+                    currentDHash: hash
+                ) {
+                    lastHistoryRecordedAt = now
+                    lastHistoryDHash = hash
+                    return liveExcludedKey
+                }
+                return nil
+            }
+            if let excludedKey = historyToCapture,
+               let keyframe = Self.encodeHistoryKeyframe(
+                   pixelBuffer: pixelBuffer,
+                   capturedAt: now,
+                   dHash: hash,
+                   excludedAppsKey: excludedKey
+               ) {
+                lock.withLock {
+                    guard liveStream != nil, !isStreamSuspended, liveExcludedKey == excludedKey else { return }
+                    screenHistoryRing.append(keyframe)
+                    screenHistoryRing = ScreenHistoryPolicy.pruneKeyframes(screenHistoryRing, now: now)
+                }
             }
             notifyFrameWaiters()
 
@@ -1344,6 +1380,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
                 latestRaw = nil
                 latestMaterialized = nil
                 lastCapturedCache = nil
+                screenHistoryRing.removeAll(keepingCapacity: false)
+                lastHistoryRecordedAt = nil
+                lastHistoryDHash = nil
                 latestRawHash = 0
                 pendingDirtyNormalizedTopLeft = nil
                 pendingDirtyRequiresFullOCR = false
@@ -3027,9 +3066,227 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         return (scaled.width, scaled.height, data.count, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0)
     }
 
-    private static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+    /// Immediately clears the rolling 10-second screen history ring buffer.
+    public func clearScreenHistory() {
+        lock.withLock {
+            screenHistoryRing.removeAll(keepingCapacity: false)
+            lastHistoryRecordedAt = nil
+            lastHistoryDHash = nil
+        }
+    }
+
+    public var screenHistoryCount: Int {
+        lock.withLock { screenHistoryRing.count }
+    }
+
+    /// Builds an on-demand 2x1 / 2x2 / 3x2 timestamped filmstrip JPEG from the rolling 10-second ring buffer.
+    /// Returns `nil` when fewer than 2 keyframes are buffered (caller falls back cleanly to a regular screenshot).
+    public func buildRecentScreenFilmstrip(
+        windowSeconds: Double = ScreenHistoryPolicy.maxAgeSeconds,
+        privacyShieldEnabled: Bool = true,
+        excludedAppNames: Set<String> = []
+    ) -> ScreenFilmstrip? {
+        let now = CFAbsoluteTimeGetCurrent()
+        let expectedKey = Self.excludedAppsCacheKey(
+            privacyShieldEnabled: privacyShieldEnabled,
+            excludedAppNames: excludedAppNames
+        )
+        let snap: (frames: [ScreenHistoryKeyframe], raw: RawBufferedFrame?) = lock.withLock {
+            let valid = ScreenHistoryPolicy.pruneKeyframes(screenHistoryRing, now: now)
+            screenHistoryRing = valid
+            let matching = valid.filter { $0.excludedAppsKey == expectedKey }
+            let liveMatch = (latestRaw?.excludedAppsKey == expectedKey && !isStreamSuspended) ? latestRaw : nil
+            return (matching, liveMatch)
+        }
+        var candidates = snap.frames
+        if let raw = snap.raw {
+            let newestTs = candidates.last?.capturedAt ?? 0
+            let newestHash = candidates.last?.dHash ?? 0
+            let rawIsFresh = (raw.capturedAt - newestTs) >= 0.25
+                || (candidates.count == 1 && raw.dHash != newestHash)
+            if rawIsFresh,
+               let liveKF = Self.encodeHistoryKeyframe(
+                   pixelBuffer: raw.pixelBuffer,
+                   capturedAt: now,
+                   dHash: raw.dHash,
+                   excludedAppsKey: expectedKey
+               ) {
+                candidates.append(liveKF)
+                candidates = ScreenHistoryPolicy.pruneKeyframes(candidates, now: now)
+            }
+        }
+        return Self.stitchFilmstrip(
+            from: candidates,
+            now: now,
+            windowSeconds: windowSeconds,
+            privacyShieldEnabled: privacyShieldEnabled
+        )
+    }
+
+    private static func encodeHistoryKeyframe(
+        pixelBuffer: CVPixelBuffer,
+        capturedAt: Double,
+        dHash: UInt64,
+        excludedAppsKey: String
+    ) -> ScreenHistoryKeyframe? {
+        autoreleasepool {
+            var cgOut: CGImage?
+            guard VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgOut) == noErr,
+                  let rawCG = cgOut else {
+                return nil
+            }
+            let scaled = downscaleImage(rawCG, maxWidth: ScreenHistoryPolicy.keyframeMaxWidth)
+            guard let jpeg = encodeJPEG(scaled, quality: ScreenHistoryPolicy.keyframeJPEGQuality, recordTiming: false) else {
+                return nil
+            }
+            return ScreenHistoryKeyframe(
+                capturedAt: capturedAt,
+                dHash: dHash,
+                jpegData: jpeg,
+                width: scaled.width,
+                height: scaled.height,
+                excludedAppsKey: excludedAppsKey
+            )
+        }
+    }
+
+    /// Pure stitcher converting 2 to 6 buffered compressed keyframes into one labeled contact-sheet JPEG (`<=1280px`).
+    public static func stitchFilmstrip(
+        from keyframes: [ScreenHistoryKeyframe],
+        now: Double,
+        windowSeconds: Double = ScreenHistoryPolicy.maxAgeSeconds,
+        privacyShieldEnabled: Bool = false
+    ) -> ScreenFilmstrip? {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        return autoreleasepool {
+            let picks = ScreenHistoryPolicy.selectFilmstripEntries(
+                timestamps: keyframes.map(\.capturedAt),
+                dHashes: keyframes.map(\.dHash),
+                now: now,
+                windowSeconds: windowSeconds
+            )
+            guard picks.count >= 2 else { return nil }
+
+            var decoded: [(image: CGImage, label: String, timestamp: Double)] = []
+            decoded.reserveCapacity(picks.count)
+            for pick in picks {
+                let kf = keyframes[pick.index]
+                guard let src = CGImageSourceCreateWithData(kf.jpegData as CFData, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                    continue
+                }
+                decoded.append((cg, pick.label, kf.capturedAt))
+            }
+            guard decoded.count >= 2, let firstImg = decoded.first?.image else { return nil }
+
+            guard let layout = ScreenHistoryPolicy.computeGridLayout(
+                tileCount: decoded.count,
+                sourceWidth: firstImg.width,
+                sourceHeight: firstImg.height
+            ) else {
+                return nil
+            }
+
+            let canvasW = Int(layout.canvasSize.width)
+            let canvasH = Int(layout.canvasSize.height)
+            let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: nil,
+                width: canvasW,
+                height: canvasH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return nil
+            }
+
+            ctx.interpolationQuality = .medium
+            ctx.setFillColor(CGColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+
+            let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 12.0, nil)
+            let whiteColor = CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            let badgeFill = CGColor(red: 0.04, green: 0.04, blue: 0.06, alpha: 0.88)
+            let badgeStroke = CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24)
+            let tileStroke = CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.14)
+            let textAttrs: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): whiteColor
+            ]
+
+            for tile in layout.tiles {
+                let entry = decoded[tile.index]
+                let blY = CGFloat(canvasH) - tile.rect.origin.y - tile.rect.height
+                let destRect = CGRect(x: tile.rect.origin.x, y: blY, width: tile.rect.width, height: tile.rect.height)
+                ctx.draw(entry.image, in: destRect)
+
+                ctx.setStrokeColor(tileStroke)
+                ctx.setLineWidth(1.0)
+                ctx.stroke(destRect.insetBy(dx: 0.5, dy: 0.5))
+
+                let attrStr = NSAttributedString(string: entry.label, attributes: textAttrs)
+                let line = CTLineCreateWithAttributedString(attrStr)
+                let textBounds = CTLineGetBoundsWithOptions(line, [])
+                let pillW = max(32.0, ceil(textBounds.width) + 12.0)
+                let pillH: CGFloat = 20.0
+                let pillRect = CGRect(
+                    x: destRect.minX + 6.0,
+                    y: destRect.maxY - pillH - 6.0,
+                    width: pillW,
+                    height: pillH
+                )
+                let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 6.0, cornerHeight: 6.0, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(pillPath)
+                ctx.setFillColor(badgeFill)
+                ctx.fillPath()
+                ctx.addPath(pillPath)
+                ctx.setStrokeColor(badgeStroke)
+                ctx.setLineWidth(0.9)
+                ctx.strokePath()
+                ctx.textMatrix = .identity
+                let tx = pillRect.minX + (pillW - textBounds.width) * 0.5 - textBounds.minX
+                let ty = pillRect.minY + (pillH - textBounds.height) * 0.5 - textBounds.minY + 0.5
+                ctx.textPosition = CGPoint(x: tx, y: ty)
+                CTLineDraw(line, ctx)
+                ctx.restoreGState()
+            }
+
+            guard var stitchedCG = ctx.makeImage() else { return nil }
+            var redactedCount = 0
+            if privacyShieldEnabled {
+                let res = PrivacyRedactor.redactImageWithObservations(stitchedCG)
+                stitchedCG = res.image
+                redactedCount = res.redactedCount
+            }
+            guard let jpeg = encodeJPEG(stitchedCG, quality: ScreenHistoryPolicy.filmstripJPEGQuality) else {
+                return nil
+            }
+            let oldestTs = decoded.first?.timestamp ?? now
+            let newestTs = decoded.last?.timestamp ?? now
+            let span = max(1.0, newestTs - oldestTs)
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
+            return ScreenFilmstrip(
+                jpegData: jpeg,
+                encodedSize: CGSize(width: stitchedCG.width, height: stitchedCG.height),
+                frameCount: decoded.count,
+                spanSeconds: span,
+                tileLabels: decoded.map(\.label),
+                redactedCount: redactedCount,
+                stitchMs: elapsedMs
+            )
+        }
+    }
+
+    private static func encodeJPEG(_ image: CGImage, quality: CGFloat, recordTiming: Bool = true) -> Data? {
         let encodeStart = CFAbsoluteTimeGetCurrent()
-        defer { encodeTiming.record((CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0) }
+        defer {
+            if recordTiming {
+                encodeTiming.record((CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0)
+            }
+        }
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
             return nil

@@ -411,6 +411,8 @@ public final class JarvisOrchestrator {
     private var lastSpeculativePreOpen: (target: SpeculativeTarget, timestamp: Date, task: Task<ToolExecResult, Never>)?
     /// C2: Explicit 1:1 Retina zoom crop requested by the model via `zoom` tool for the very next turn.
     private var pendingZoomRequest: (center: CGPoint, size: CGSize?)?
+    /// Explicit rolling 10s screen filmstrip requested by the model via `screen_history` for the next turn.
+    private var pendingScreenHistorySeconds: Int?
     /// C13: Active CDP tab targeted by zero-hijack Background Mode browser automation.
     private var backgroundCDPTabID: String?
     /// Active user command text for the current task (used to prevent unrequested `watch_screen`/`guide_steps` triggers).
@@ -613,7 +615,7 @@ public final class JarvisOrchestrator {
 
     /// Tool operations whose output MUST be observed on a follow-up turn before finishing.
     public nonisolated static let observeRequiredOps: Set<String> = [
-        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom", "read_text", "find_files", "read_file"
+        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom", "screen_history", "read_text", "find_files", "read_file"
     ]
 
     /// Ops eligible for tail-safe duplicate-frame skipping when SCStream confirms the display stayed `.idle`.
@@ -2319,7 +2321,8 @@ public final class JarvisOrchestrator {
 
             var promotedDraftOutcome: SpeculativeDraftOutcome? = nil
             if turn == 1, let draft = matchingDraft {
-                if draft.coordinateSpace != route.coordinateSpace {
+                if draft.coordinateSpace != route.coordinateSpace
+                    || ScreenHistoryPolicy.shouldAutoAttachFilmstripOnTurn1(command: command) {
                     draft.bridge.cancel()
                     draft.perceptionTask.cancel()
                     draft.llmTask.cancel()
@@ -2702,13 +2705,28 @@ public final class JarvisOrchestrator {
                 let isMultiMonitor = NSScreen.screens.count > 1
                 let explicitZoom = pendingZoomRequest
                 pendingZoomRequest = nil
+                let explicitHistorySecs = (turn == 1) ? nil : pendingScreenHistorySeconds
+                pendingScreenHistorySeconds = nil
+                let autoHistoryTurn1 = (turn == 1)
+                    && explicitZoom == nil
+                    && preOpenedNote == nil
+                    && ScreenHistoryPolicy.shouldAutoAttachFilmstripOnTurn1(command: command)
+                let requestedFilmstripSeconds: Double? = {
+                    if let secs = explicitHistorySecs {
+                        return ScreenHistoryPolicy.clampedWindowSeconds(secs)
+                    }
+                    if autoHistoryTurn1 {
+                        return ScreenHistoryPolicy.maxAgeSeconds
+                    }
+                    return nil
+                }()
                 let effectivePreferWindowCrop = (explicitZoom != nil) ? false : preferWindowCrop
-                let pureNonVisual = (turn == 1) && !forceScreenshot && explicitZoom == nil && preOpenedNote == nil && Self.isPureNonVisualCommand(command)
+                let pureNonVisual = (turn == 1) && !forceScreenshot && explicitZoom == nil && requestedFilmstripSeconds == nil && preOpenedNote == nil && Self.isPureNonVisualCommand(command)
                 let preVision = ScreenshotPolicy.turnWantsScreenshot(
                     pureNonVisual: pureNonVisual,
                     everyTurn: state.screenshotEveryTurn,
                     appIsVisual: appIsVisual,
-                    forced: explicitZoom != nil || forceScreenshot
+                    forced: explicitZoom != nil || requestedFilmstripSeconds != nil || forceScreenshot
                 )
                 let axCap = (preVision || turn >= 2) ? 64 : 90
                 let retryMarkerPt: CGPoint? = (unchangedScreenStreak >= 1 || lastClickROIUnchanged) ? lastClickGlobalPoint : nil
@@ -2745,6 +2763,7 @@ public final class JarvisOrchestrator {
                     && lastTurnEligibleForUnchangedSkip
                     && !forceScreenshot
                     && explicitZoom == nil
+                    && requestedFilmstripSeconds == nil
                     && retryMarkerPt == nil
                     && lastFrame != nil
                     && ScreenVisionEngine.shared.isScreenConfirmedUnchanged(since: baselineHash)
@@ -2894,10 +2913,22 @@ public final class JarvisOrchestrator {
                     guard let secs = audioEarSecs else { return nil }
                     return await self.transcribeRecentSystemAudioOnDemand(lastSeconds: secs)
                 }()
-                async let frameTask: CapturedFrame? = {
-                    if skipDuplicateImage { return priorFrameForReuse }
-                    if capturedHasWarmFrame && explicitZoom == nil { return capturedWarmFrame }
-                    return await Self.captureFrameIfNeeded(
+                async let visualBundleTask: (frame: CapturedFrame?, filmstrip: ScreenFilmstrip?) = { () async -> (frame: CapturedFrame?, filmstrip: ScreenFilmstrip?) in
+                    if let histSecs = requestedFilmstripSeconds {
+                        let built: ScreenFilmstrip? = await Task.detached(priority: .userInitiated) {
+                            ScreenVisionEngine.shared.buildRecentScreenFilmstrip(
+                                windowSeconds: histSecs,
+                                privacyShieldEnabled: privacyEnabled,
+                                excludedAppNames: excludedApps
+                            )
+                        }.value
+                        if let built {
+                            return (nil, built)
+                        }
+                    }
+                    if skipDuplicateImage { return (priorFrameForReuse, nil) }
+                    if capturedHasWarmFrame && explicitZoom == nil { return (capturedWarmFrame, nil) }
+                    let shot = await Self.captureFrameIfNeeded(
                         preVision,
                         preferActiveWindow: effectivePreferWindowCrop,
                         frontmostPID: frontPID,
@@ -2913,6 +2944,7 @@ public final class JarvisOrchestrator {
                         maxWidth: shotMaxWidth,
                         jpegQuality: shotJPEGQuality
                     )
+                    return (shot, nil)
                 }()
 
                 if !speculativeTriageEnabled {
@@ -2948,9 +2980,11 @@ public final class JarvisOrchestrator {
                 let selectedText = await selectionTask
                 let finderPaths = await finderPathsTask
                 let audioTranscript = await audioEarTask
-                var captured = await frameTask
+                let visualBundle = await visualBundleTask
+                let filmstrip = visualBundle.filmstrip
+                var captured = visualBundle.frame
 
-                if !skipDuplicateImage {
+                if filmstrip == nil && !skipDuplicateImage {
                     // If AX revealed an opaque canvas, capture fresh; if password fields or Set-of-Mark badges exist on an
                     // already-captured frame, apply them directly to the cached redacted CGImage (~5 ms vs ~150 ms double capture!).
                     let somBadges = Self.buildSoMBadges(
@@ -3006,10 +3040,13 @@ public final class JarvisOrchestrator {
                         }
                     }
                 }
-                frame = captured
-                state.lastRedactionCount = frame?.redactedCount ?? 0
+                frame = filmstrip == nil ? captured : nil
+                state.lastRedactionCount = filmstrip?.redactedCount ?? frame?.redactedCount ?? 0
                 // One line per attached screenshot: size, timings and token estimate, for comparing settings.
-                if let shot = frame {
+                if let filmstrip {
+                    let kb = max(1, (filmstrip.jpegData.count + 512) / 1024)
+                    state.appendLog("Filmstrip attached: \(filmstrip.frameCount) frames / \(max(1, Int(filmstrip.spanSeconds.rounded())))s, \(Int(filmstrip.encodedSize.width))x\(Int(filmstrip.encodedSize.height)), \(kb) KB (\(filmstrip.stitchMs)ms)")
+                } else if let shot = frame {
                     state.appendLog(ScreenshotPolicy.metricsLine(
                         width: Int(shot.encodedSize.width),
                         height: Int(shot.encodedSize.height),
@@ -3119,12 +3156,13 @@ public final class JarvisOrchestrator {
                     }
                 }
 
-                let tier: ModelTier = forceDeep ? .deep : (frame != nil ? .vision : .fast)
+                let tier: ModelTier = forceDeep ? .deep : ((frame != nil || filmstrip != nil) ? .vision : .fast)
                 let modelID = route.modelID(for: tier)
                 let memorySnippet = (turn == 1) ? JarvisMemoryStore.shared.loadPromptSnippet() : nil
 
                 // B13: Base64-encode JPEG off @MainActor and drop raw `imageJPEG` once encoded (halves image RAM!)
-                let encodedB64: String? = skipDuplicateImage ? nil : await Self.encodeBase64OffMain(frame?.jpegData)
+                let attachedJPEGData: Data? = filmstrip?.jpegData ?? (skipDuplicateImage ? nil : frame?.jpegData)
+                let encodedB64: String? = await Self.encodeBase64OffMain(attachedJPEGData)
                 guard isTaskStillCurrent(taskID) else { return }
 
                 let turnText = Self.composeTurnText(
@@ -3135,7 +3173,7 @@ public final class JarvisOrchestrator {
                     desktop: desktop,
                     cdpSummary: cdpInfo,
                     frame: frame,
-                    frameAttached: encodedB64 != nil,
+                    frameAttached: filmstrip == nil && encodedB64 != nil,
                     screenUnchangedNote: skipDuplicateImage,
                     cursorGlobal: cursorPt,
                     previousResults: lastStepResults,
@@ -3148,18 +3186,20 @@ public final class JarvisOrchestrator {
                     extraUntrustedContext: extraUntrusted,
                     memorySnippet: memorySnippet,
                     coordinateSpace: route.coordinateSpace,
-                    goal: activeUserCommand
+                    goal: activeUserCommand,
+                    filmstrip: filmstrip
                 )
 
                 pendingToolCallNudge = false
                 let prevSessionSnapshot: [ConversationMessage]? = speculativeTriageEnabled ? sessionMessages : nil
+                let attachedSize: CGSize? = filmstrip?.encodedSize ?? frame?.encodedSize
                 sessionMessages.append(ConversationMessage(
                     role: .user,
                     text: turnText,
                     imageJPEG: nil,
                     imageBase64: encodedB64,
-                    imageWidth: encodedB64 != nil ? frame.map { Int($0.encodedSize.width) } : nil,
-                    imageHeight: encodedB64 != nil ? frame.map { Int($0.encodedSize.height) } : nil
+                    imageWidth: encodedB64 != nil ? attachedSize.map { Int($0.width) } : nil,
+                    imageHeight: encodedB64 != nil ? attachedSize.map { Int($0.height) } : nil
                 ))
                 compactAndPruneSession(maxScreenshots: state.screenshotHistoryTurns)
                 state.sessionTurnCount = sessionMessages.count
@@ -4055,7 +4095,7 @@ public final class JarvisOrchestrator {
                         )
                     }
                 }
-                forceScreenshot = openedVisual || plan.need_screenshot || anyActionFailed
+                forceScreenshot = openedVisual || plan.need_screenshot || anyActionFailed || pendingScreenHistorySeconds != nil
             } else if ranHover {
                 // Allow auto-hidden controls (video scrubbers, hover tooltips/menus) 140ms to fade in before next frame
                 try? await Task.sleep(nanoseconds: 140_000_000)
@@ -4071,7 +4111,7 @@ public final class JarvisOrchestrator {
                         maxWaitMs: 280
                     )
                 }
-                forceScreenshot = plan.need_screenshot || anyActionFailed || appIsVisual || roiUnchangedAny
+                forceScreenshot = plan.need_screenshot || anyActionFailed || appIsVisual || roiUnchangedAny || pendingScreenHistorySeconds != nil
             }
         }
 
@@ -6799,6 +6839,11 @@ public final class JarvisOrchestrator {
             pendingZoomRequest = (center, size)
             return SingleExecResult("zooming 1:1 Retina crop around \(formatFeedbackPoint(center, submittedX: a.x, submittedY: a.y))")
 
+        case "screen_history":
+            let secs = Int(ScreenHistoryPolicy.clampedWindowSeconds(a.seconds))
+            pendingScreenHistorySeconds = secs
+            return SingleExecResult("attaching recent \(secs)s screen filmstrip")
+
         case "web_search":
             let q = a.query ?? a.text ?? a.target ?? ""
             let r = await WebSearchEngine.shared.search(q)
@@ -8486,7 +8531,7 @@ public final class JarvisOrchestrator {
             return "Scrolling"
         case "web_search", "find_files":
             return "Searching"
-        case "fetch_url", "cdp_eval", "zoom", "read_text", "read_file":
+        case "fetch_url", "cdp_eval", "zoom", "screen_history", "read_text", "read_file":
             return "Reading"
         case "wait_ms", "wait_for":
             return "Waiting"
@@ -9061,7 +9106,8 @@ public final class JarvisOrchestrator {
         extraUntrustedContext: [String] = [],
         memorySnippet: String? = nil,
         coordinateSpace: ModelCoordinateSpace = .pixels,
-        goal: String? = nil
+        goal: String? = nil,
+        filmstrip: ScreenFilmstrip? = nil
     ) -> String {
         var parts: [String] = []
         if let command {
@@ -9159,6 +9205,9 @@ public final class JarvisOrchestrator {
             }
             parts.append(shotLine)
         }
+        if let filmstrip {
+            parts.append(ScreenHistoryPolicy.turnPromptNote(for: filmstrip))
+        }
         return parts.joined(separator: "\n\n")
     }
 
@@ -9221,6 +9270,23 @@ public final class JarvisOrchestrator {
         return 1024
     }
 
+    private nonisolated static let trivialActionAckPrefixes: [String] = [
+        "done", "ok", "okay", "sure", "got it", "here you go",
+        "opening ", "opened ", "clicking ", "clicked ", "scrolling ", "scrolled ",
+        "typing ", "typed ", "closing ", "closed ", "switching ", "switched ",
+        "navigating ", "navigated ", "searching ", "i've ", "i have ", "i just ",
+        "i'll ", "i will ", "let me ", "you're on ", "you are on ", "you're now ",
+        "you are now ", "now on ", "it's open", "that's open", "that is open"
+    ]
+
+    public nonisolated static func isTrivialActionAcknowledgement(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if trimmed.count >= 60 { return false }
+        let low = trimmed.lowercased()
+        return trivialActionAckPrefixes.contains { low.hasPrefix($0) }
+    }
+
     /// Strict anti-flicker gate for live streamed `say` deltas: prevents flashing short action acknowledgements
     /// ("Done.", "Opened YouTube.") before `actions` finish streaming, while showing real answers right away.
     public nonisolated static func shouldPublishStreamingSay(_ accumulated: String) -> Bool {
@@ -9231,16 +9297,7 @@ public final class JarvisOrchestrator {
         if trimmed.count >= 60 || trimmed.contains("?") {
             return true
         }
-        let low = trimmed.lowercased()
-        let trivialPrefixes = [
-            "done", "ok", "okay", "sure", "got it", "here you go",
-            "opening ", "opened ", "clicking ", "clicked ", "scrolling ", "scrolled ",
-            "typing ", "typed ", "closing ", "closed ", "switching ", "switched ",
-            "navigating ", "navigated ", "searching ", "i've ", "i have ", "i just ",
-            "i'll ", "i will ", "let me ", "you're on ", "you are on ", "you're now ",
-            "you are now ", "now on ", "it's open", "that's open", "that is open"
-        ]
-        return !trivialPrefixes.contains { low.hasPrefix($0) }
+        return !isTrivialActionAcknowledgement(trimmed)
     }
 
     /// Geometry-first OCR box snapper with strict sanity guards: hugs multi-line text blocks/headings cleanly,
@@ -9623,7 +9680,7 @@ public final class JarvisOrchestrator {
     /// Tools that read or fetch data whose result the user expects Benson to report back.
     public nonisolated static let infoGatheringOps: Set<String> = [
         "web_search", "fetch_url", "read_text", "find_files", "read_file",
-        "cdp_eval", "shell", "applescript", "mcp_call"
+        "screen_history", "cdp_eval", "shell", "applescript", "mcp_call"
     ]
 
     /// True when the user's command asks for information, reading, explanation, or a spoken answer
@@ -9664,7 +9721,9 @@ public final class JarvisOrchestrator {
         let low = text.lowercased()
         let errorCues = ["couldn't", "could not", "unable", "failed", "error", "need ", "please ", "which ", "sorry", "not found", "password", "blocked"]
         if errorCues.contains(where: { low.contains($0) }) { return true }
-        if actionsRan { return false }
+        if actionsRan {
+            return commandAsksForAnswer(userCommand) && !isTrivialActionAcknowledgement(text)
+        }
         if taskChangedSomething && !taskRanInfoTool && !commandAsksForAnswer(userCommand) {
             return false
         }

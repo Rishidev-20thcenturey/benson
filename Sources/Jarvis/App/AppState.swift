@@ -952,7 +952,7 @@ public final class AppState: ObservableObject {
         lastErrorAt = nil
     }
 
-    /// Remembers what was heard for the pill's hover text and for error and question cards.
+    /// Remembers what was heard for the pill's hover text and activity log.
     public func noteHeardCommand(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1395,11 +1395,9 @@ public final class AppState: ObservableObject {
                 }
             }
         }
-        // Errors show what was heard, so a mis-hearing is obvious; normal replies stay clean.
+        // Keep every reply card as one unified text block (what was heard stays in the log and pill hover text).
         let invitesAnswer = ShortAnswerWindow.replyInvitesAnswer(spokenText)
-        let trimmed = isErrorReply
-            ? Self.replyWithHeardLine(spokenText, heard: recentHeardCommand())
-            : spokenText
+        let trimmed = spokenText
 
         let isStreamContinuation = isReplyStreaming
             || (replyText.map { !$0.isEmpty && (trimmed.hasPrefix($0) || $0.hasPrefix(trimmed)) } ?? false)

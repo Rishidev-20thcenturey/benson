@@ -66,6 +66,35 @@ final class ErrorPresentationTests: XCTestCase {
         XCTAssertTrue(clipped.hasSuffix("…\""))
     }
 
+    @MainActor
+    func testShowReplyNeverSplitsCardWithHeardLine() {
+        let state = AppState.shared
+        defer {
+            state.dismissReply()
+            state.clearLastReply()
+            state.clearLastError()
+        }
+        state.noteHeardCommand("Put it on 1080p")
+
+        state.showReply(
+            "The model sent a reply Benson could not read. Try again.",
+            autoHideAfter: nil,
+            speak: false,
+            isError: true
+        )
+        XCTAssertEqual(state.replyText, "The model sent a reply Benson could not read. Try again.")
+        XCTAssertFalse(state.replyText?.contains("Heard:") ?? true)
+
+        state.showReply(
+            "Which video should I open?",
+            autoHideAfter: nil,
+            speak: false,
+            isError: false
+        )
+        XCTAssertEqual(state.replyText, "Which video should I open?")
+        XCTAssertFalse(state.replyText?.contains("Heard:") ?? true)
+    }
+
     func testKeyValidationRequestShapeAndInterpretation() throws {
         let anthropic = try XCTUnwrap(APIKeyValidator.makeRequest(provider: .anthropic, key: " sk-ant-test "))
         XCTAssertEqual(anthropic.httpMethod, "GET")

@@ -1149,44 +1149,31 @@ private struct SkydiveStatusWidgetView: View {
         .frame(maxWidth: appState.pausedByUserTakeover ? 336 : 240)
     }
 
-    /// Open-mic indicator: a small dimmed capsule with a draining hairline, shown while Benson
-    /// accepts follow-ups without the wake word. Clicking it ends the window.
+    /// Open-mic indicator: a compact pure-black capsule matching the reply card, shown while Benson
+    /// accepts follow-ups without the wake word. Clicking it ends the open-mic window.
     private var openMicIndicator: some View {
-        let idleSeconds = max(1.0, appState.openSessionDuration)
-        let startedAt = appState.openSessionDeadline.map { $0.addingTimeInterval(-idleSeconds) }
-        return Button {
+        Button {
             WakeAndSTTManager.shared.endOpenSessionNow()
         } label: {
             HStack(spacing: 5) {
                 Circle()
-                    .fill(Color(red: 0.36, green: 0.78, blue: 1.0).opacity(0.85))
+                    .fill(Color(red: 0.36, green: 0.78, blue: 1.0))
                     .frame(width: 6, height: 6)
                 Image(systemName: "mic.fill")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.82))
+                    .foregroundStyle(Color.white.opacity(0.92))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background {
-                if #available(macOS 26.0, *) {
-                    BensonGlass.darkBackdrop(in: Capsule())
-                } else {
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                        .environment(\.colorScheme, .dark)
-                        .overlay(Capsule().fill(BensonGlass.darkTint.opacity(BensonGlass.legacyScrimOpacity)))
-                }
-            }
-            .overlay(alignment: .bottom) {
-                DrainingHairlineBar(
-                    startedAt: startedAt,
-                    duration: idleSeconds,
-                    isPaused: !visibility.isVisible,
-                    color: Color.white.opacity(0.6)
-                )
-            }
-            .clipShape(Capsule())
-            .opacity(0.78)
+            .background(
+                Capsule()
+                    .fill(Color.black)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.85)
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.28), radius: 10, y: 3)
             .frame(minWidth: 28, minHeight: 28)
             .contentShape(Rectangle())
         }

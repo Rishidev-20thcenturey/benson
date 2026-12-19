@@ -330,6 +330,38 @@ final class OrchestratorUpgradeTests: XCTestCase {
             )
         )
         XCTAssertFalse(JarvisOrchestrator.shouldPublishStreamingSay("You're on X now, on your home feed."))
+        // Final turn with a cleanup action still shows a substantive answer to an explicit question.
+        XCTAssertTrue(
+            JarvisOrchestrator.shouldDisplayReply(
+                "This video offers 2160p60 4K, 1440p60 HD, 1080p60 HD, and 720p60.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Check which resolutions there are for the Youtube video."
+            )
+        )
+        // Trivial action acknowledgements still stay hidden when actions ran.
+        XCTAssertFalse(
+            JarvisOrchestrator.shouldDisplayReply(
+                "Opening settings.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Check which resolutions there are for the Youtube video."
+            )
+        )
+        XCTAssertFalse(
+            JarvisOrchestrator.shouldDisplayReply(
+                "Opening BandLab.",
+                actionsRan: true,
+                hasDrawings: false,
+                taskChangedSomething: true,
+                taskRanInfoTool: false,
+                userCommand: "Open BandLab"
+            )
+        )
     }
 
     func testExtractHostsUngluesMergedNavigationVerbsFromSTT() {

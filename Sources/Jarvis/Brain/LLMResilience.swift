@@ -393,7 +393,13 @@ public enum LLMErrorClassifier {
                 }
             }
         }
+        if error is DecodingError {
+            return .invalidOutput
+        }
         let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && (ns.code == 3840 || ns.code == 4864 || ns.code == 4865) {
+            return .invalidOutput
+        }
         if ns.domain == NSURLErrorDomain {
             switch ns.code {
             case NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff:

@@ -325,6 +325,8 @@ public struct ActionStep: Codable, Sendable {
     public let delay_s: Int?
     /// `schedule`: fire at this local clock time ("17:30", "5pm").
     public let at: String?
+    /// `screen_history`: rolling lookback window in seconds (2 to 10, default 10).
+    public let seconds: Int?
 
     public init(
         op: String,
@@ -362,7 +364,8 @@ public struct ActionStep: Codable, Sendable {
         timeout_ms: Int? = nil,
         path: String? = nil,
         delay_s: Int? = nil,
-        at: String? = nil
+        at: String? = nil,
+        seconds: Int? = nil
     ) {
         self.op = op
         self.id = id
@@ -400,6 +403,7 @@ public struct ActionStep: Codable, Sendable {
         self.path = path
         self.delay_s = delay_s
         self.at = at
+        self.seconds = seconds
     }
 }
 
@@ -442,7 +446,8 @@ public extension ActionStep {
             timeout_ms: timeout_ms,
             path: path,
             delay_s: delay_s,
-            at: at
+            at: at,
+            seconds: seconds
         )
     }
 }
@@ -1621,10 +1626,10 @@ public enum JarvisPrompts {
                     "properties": [
                         "op": [
                             "type": "string",
-                            "description": "`press {label, role?, near?}` finds the element by its visible name when the step runs (accessibility, then on-screen text), so it still works after the screen changed earlier in the batch; prefer it over pixel clicks for named controls. `click`/`double_click`/`right_click`/`hover` take x,y or an element `id`. `wait_for {text, timeout_ms?}` waits until that text is visible (use it instead of `wait_ms` plus a re-look). `read_text` returns the full text of the focused window, page or PDF (more than fits in a screenshot); use it to read, quote or summarize long content, then answer on the next turn. `find_files {query, kind?}` searches the user's files by name or content (kind: pdf, image, folder, or an extension) and `read_file {path}` returns a file's text; both are read-only. `schedule {label, delay_s | at, then_command?}` sets a reminder or runs a command later, ONLY when the user asked for something later or at a time; `cancel_scheduled {label?}` cancels pending ones. A batch runs in order and stops at the first failed step.",
+                            "description": "`press {label, role?, near?}` finds the element by its visible name when the step runs (accessibility, then on-screen text), so it still works after the screen changed earlier in the batch; prefer it over pixel clicks for named controls. `click`/`double_click`/`right_click`/`hover` take x,y or an element `id`. `wait_for {text, timeout_ms?}` waits until that text is visible (use it instead of `wait_ms` plus a re-look). `read_text` returns the full text of the focused window, page or PDF (more than fits in a screenshot); use it to read, quote or summarize long content, then answer on the next turn. `find_files {query, kind?}` searches the user's files by name or content (kind: pdf, image, folder, or an extension) and `read_file {path}` returns a file's text; both are read-only. `screen_history {seconds?}` attaches a timestamped filmstrip grid of the last 2 to 10 seconds of screen changes (useful for videos, animations, loading, or vanished popups). `schedule {label, delay_s | at, then_command?}` sets a reminder or runs a command later, ONLY when the user asked for something later or at a time; `cancel_scheduled {label?}` cancels pending ones. A batch runs in order and stops at the first failed step.",
                             "enum": [
                                 "web_search", "fetch_url",
-                                "press", "wait_for", "read_text", "find_files", "read_file",
+                                "press", "wait_for", "read_text", "find_files", "read_file", "screen_history",
                                 "ax_press", "ax_set_value", "ax_menu", "ocr_click",
                                 "click", "hover", "double_click", "right_click", "drag", "scroll", "zoom",
                                 "type_text", "replace_selection", "hotkey", "key",
@@ -1654,6 +1659,7 @@ public enum JarvisPrompts {
                         "path": ["type": "string", "description": "`read_file`: absolute path or one starting with ~ (as returned by find_files)."],
                         "delay_s": ["type": "integer", "description": "`schedule`: seconds from now (5 to 86400)."],
                         "at": ["type": "string", "description": "`schedule`: local clock time such as 17:30 or 5pm (the next time it comes around)."],
+                        "seconds": ["type": "integer", "description": "`screen_history`: rolling lookback window in seconds (2 to 10, default 10)."],
                         "query": ["type": "string"],
                         "script": ["type": "string"],
                         "command": ["type": "string"],

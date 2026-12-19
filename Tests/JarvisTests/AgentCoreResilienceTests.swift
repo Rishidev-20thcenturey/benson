@@ -317,6 +317,12 @@ final class AgentCoreResilienceTests: XCTestCase {
         XCTAssertEqual(LLMErrorClassifier.kind(of: LLMClientError.serverStreamError(type: "overloaded_error", message: "x")), .overloaded)
         XCTAssertEqual(LLMErrorClassifier.kind(of: LLMClientError.invalidResponse("Anthropic response truncated at max_tokens")), .truncated)
         XCTAssertEqual(LLMErrorClassifier.kind(of: LLMClientError.invalidResponse("Empty Anthropic streaming response")), .invalidOutput)
+        let decodeErr = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "bad json"))
+        XCTAssertEqual(LLMErrorClassifier.kind(of: decodeErr), .invalidOutput)
+        let decodeShown = LLMErrorClassifier.present(decodeErr, provider: "Anthropic", actionsAlreadyRan: true)
+        XCTAssertEqual(decodeShown.message, "The model sent a reply Benson could not read. Try again.")
+        XCTAssertEqual(decodeShown.actionLabel, "Continue")
+        XCTAssertEqual(LLMErrorClassifier.kind(of: NSError(domain: NSCocoaErrorDomain, code: 3840)), .invalidOutput)
 
         let bad = LLMErrorClassifier.present(
             LLMClientError.httpError(400, #"{"type":"error","error":{"type":"invalid_request_error","message":"messages.3: bad block"}}"#),
