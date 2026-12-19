@@ -1843,7 +1843,7 @@ public sealed class WindowsAccessibilityEngine : IAccessibilityEngine
                     return true;
                 }
                 // Keep full-monitor click-through transparent HUD overlays unmasked when stealth is off,
-                // while still masking SettingsWindow, CommandBarWindow, and non-stealth StatusPillWindow.
+                // while still masking SettingsWindow and the non-stealth StatusPillWindow (the top bar).
                 uint exStyle = unchecked((uint)Win32.GetWindowLongW(hwnd, Win32.GWL_EXSTYLE));
                 if ((exStyle & (Win32.WS_EX_TRANSPARENT | Win32.WS_EX_LAYERED | Win32.WS_EX_NOACTIVATE)) ==
                     (Win32.WS_EX_TRANSPARENT | Win32.WS_EX_LAYERED | Win32.WS_EX_NOACTIVATE))
