@@ -1514,7 +1514,9 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         // Fast-Path: Lazy on-demand materialization from zero-copy CVPixelBuffer ring buffer using stream-health
         // validity (instead of wall-clock TTL), dirty-rect padded ROI OCR when < 25% changed, optional in-memory
         // active-window crop (which naturally includes overlapping popovers/menus!), and a cached `(maxWidth, jpegData)` slot.
-        if retinaCropCenter == nil {
+        // The live ring buffer holds frames at most `liveRingMaxWidth` wide. A wider request (the opt-in
+        // high-resolution tier) cannot be served from it and goes to the full capture path below.
+        if retinaCropCenter == nil && maxWidth <= Self.liveRingMaxWidth {
             let snapshot: (
                 streamHealthy: Bool,
                 liveBounds: CGRect,
@@ -2992,7 +2994,42 @@ public final class ScreenVisionEngine: @unchecked Sendable {
         }
     }
 
+    /// Widest frame the live capture ring buffer produces.
+    public static let liveRingMaxWidth = 1280
+
+    private final class EncodeTimingBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastMs: Double?
+        func record(_ ms: Double) { lock.withLock { lastMs = ms } }
+        func consume() -> Double? { lock.withLock { let v = lastMs; lastMs = nil; return v } }
+    }
+
+    private static let encodeTiming = EncodeTimingBox()
+
+    /// Milliseconds the most recent JPEG encode took, cleared on read. Nil means no encode ran since the last
+    /// read (the frame came from a cached JPEG).
+    public static func consumeLastEncodeMs() -> Double? {
+        encodeTiming.consume()
+    }
+
+    /// Offline measurement of what one screenshot costs to prepare: downscale to `maxWidth` (nil keeps the
+    /// native size), then JPEG-encode at `quality`. Used by the screenshot bench test.
+    public static func measureEncode(
+        _ image: CGImage,
+        maxWidth: Int?,
+        quality: CGFloat
+    ) -> (width: Int, height: Int, bytes: Int, downscaleMs: Double, encodeMs: Double)? {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let scaled = maxWidth.map { downscaleImage(image, maxWidth: $0) } ?? image
+        let t1 = CFAbsoluteTimeGetCurrent()
+        guard let data = encodeJPEG(scaled, quality: quality) else { return nil }
+        let t2 = CFAbsoluteTimeGetCurrent()
+        return (scaled.width, scaled.height, data.count, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0)
+    }
+
     private static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+        let encodeStart = CFAbsoluteTimeGetCurrent()
+        defer { encodeTiming.record((CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0) }
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
             return nil

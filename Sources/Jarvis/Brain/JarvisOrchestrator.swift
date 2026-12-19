@@ -969,7 +969,12 @@ public final class JarvisOrchestrator {
         let frontPID = frontApp?.processIdentifier ?? 0
         let appIsVisual = Self.visualFirstApps.contains(frontName.lowercased())
         let pureNonVisual = Self.isPureNonVisualCommand(trimmed)
-        let useVision = !pureNonVisual && (appIsVisual || shouldStartWithVision(command: trimmed) || Self.looksLikeCursorThisCommand(trimmed))
+        let useVision = ScreenshotPolicy.turnWantsScreenshot(
+            pureNonVisual: pureNonVisual,
+            everyTurn: AppState.shared.screenshotEveryTurn,
+            appIsVisual: appIsVisual,
+            forced: shouldStartWithVision(command: trimmed) || Self.looksLikeCursorThisCommand(trimmed)
+        )
         let forceDeep = shouldStartWithDeep(command: trimmed)
         let rawMessagesSnapshot = sessionMessages
         let messagesSnapshot: [ConversationMessage] = {
@@ -1234,8 +1239,12 @@ public final class JarvisOrchestrator {
         let appIsVisual = Self.visualFirstApps.contains(frontName.lowercased())
         let trimmedPartial = partialCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         let pureNonVisual = !trimmedPartial.isEmpty && Self.isPureNonVisualCommand(trimmedPartial)
-        let wantsVision = !pureNonVisual && (appIsVisual
-            || (!trimmedPartial.isEmpty && (shouldStartWithVision(command: trimmedPartial) || Self.looksLikeCursorThisCommand(trimmedPartial))))
+        let wantsVision = ScreenshotPolicy.turnWantsScreenshot(
+            pureNonVisual: pureNonVisual,
+            everyTurn: state.screenshotEveryTurn,
+            appIsVisual: appIsVisual,
+            forced: !trimmedPartial.isEmpty && (shouldStartWithVision(command: trimmedPartial) || Self.looksLikeCursorThisCommand(trimmedPartial))
+        )
         let retinaCenter: CGPoint? = (!preferWindowCrop && !trimmedPartial.isEmpty && Self.looksLikeCursorThisCommand(trimmedPartial))
             ? cursorPt
             : nil
@@ -2379,7 +2388,12 @@ public final class JarvisOrchestrator {
                 pendingZoomRequest = nil
                 let effectivePreferWindowCrop = (explicitZoom != nil) ? false : preferWindowCrop
                 let pureNonVisual = (turn == 1) && !forceScreenshot && explicitZoom == nil && preOpenedNote == nil && Self.isPureNonVisualCommand(command)
-                let preVision = !pureNonVisual && ((explicitZoom != nil) || forceScreenshot || (turn >= 2 && appIsVisual) || appIsVisual)
+                let preVision = ScreenshotPolicy.turnWantsScreenshot(
+                    pureNonVisual: pureNonVisual,
+                    everyTurn: state.screenshotEveryTurn,
+                    appIsVisual: appIsVisual,
+                    forced: explicitZoom != nil || forceScreenshot
+                )
                 let axCap = (preVision || turn >= 2) ? 64 : 90
                 let retryMarkerPt: CGPoint? = (unchangedScreenStreak >= 1 || lastClickROIUnchanged) ? lastClickGlobalPoint : nil
                 // Use crisp 1:1 Retina crop ONLY on explicit `zoom` or Turn-1 cursor `"this"` queries
@@ -2391,13 +2405,26 @@ public final class JarvisOrchestrator {
                     return nil
                 }()
                 let retinaSize: CGSize? = explicitZoom?.size
-                let shotMaxWidth = Self.recommendedScreenshotMaxWidth(
+                let standardShotMaxWidth = Self.recommendedScreenshotMaxWidth(
                     command: command,
                     frontmostAppName: frontName,
                     isRetryOrRecovery: unchangedScreenStreak >= 1 || lastClickROIUnchanged || needsRepetitionRecovery || isObserveStallRecovery,
                     hasRetinaCrop: retinaCenter != nil || explicitZoom != nil,
                     isWindowCrop: effectivePreferWindowCrop
                 )
+                // Opt-in high-resolution tier: full-display shots at one image pixel per screen point, on models
+                // that accept them. Crops and zooms keep their own sizing.
+                let displaySize = AccessibilityEngine.displayBounds(
+                    containing: CGRect(x: cursorPt.x - 1, y: cursorPt.y - 1, width: 2, height: 2)
+                ).size
+                let useHighRes = state.highResScreenshots
+                    && route.label == "Anthropic"
+                    && ScreenshotPolicy.supportsHighResTier(modelID: route.visionModel)
+                    && retinaCenter == nil && explicitZoom == nil && !effectivePreferWindowCrop
+                let shotMaxWidth = useHighRes
+                    ? max(standardShotMaxWidth, ScreenshotPolicy.highResMaxWidth(displayLogicalSize: displaySize))
+                    : standardShotMaxWidth
+                let shotJPEGQuality = useHighRes ? ScreenshotPolicy.highResJPEGQuality : ScreenshotPolicy.standardJPEGQuality
                 let baselineHash = previousFullHash != 0 ? previousFullHash : previousScreenHash
                 let skipDuplicateImage = (turn >= 2)
                     && lastTurnEligibleForUnchangedSkip
@@ -2568,7 +2595,8 @@ public final class JarvisOrchestrator {
                         privacyShieldEnabled: privacyEnabled,
                         excludedAppNames: excludedApps,
                         secureFieldGlobalRects: [],
-                        maxWidth: shotMaxWidth
+                        maxWidth: shotMaxWidth,
+                        jpegQuality: shotJPEGQuality
                     )
                 }()
 
@@ -2629,7 +2657,8 @@ public final class JarvisOrchestrator {
                             privacyShieldEnabled: privacyEnabled,
                             excludedAppNames: excludedApps,
                             secureFieldGlobalRects: desktop.secureFieldRects,
-                            maxWidth: shotMaxWidth
+                            maxWidth: shotMaxWidth,
+                            jpegQuality: shotJPEGQuality
                         )
                     } else if let existingFrame = captured, ((privacyEnabled && !desktop.secureFieldRects.isEmpty) || !somBadges.isEmpty) {
                         if let masked = await Self.applyMasksOffMain(
@@ -2654,13 +2683,26 @@ public final class JarvisOrchestrator {
                                 privacyShieldEnabled: privacyEnabled,
                                 excludedAppNames: excludedApps,
                                 secureFieldGlobalRects: desktop.secureFieldRects,
-                                maxWidth: shotMaxWidth
+                                maxWidth: shotMaxWidth,
+                                jpegQuality: shotJPEGQuality
                             )
                         }
                     }
                 }
                 frame = captured
                 state.lastRedactionCount = frame?.redactedCount ?? 0
+                // One line per attached screenshot: size, timings and token estimate, for comparing settings.
+                if let shot = frame {
+                    state.appendLog(ScreenshotPolicy.metricsLine(
+                        width: Int(shot.encodedSize.width),
+                        height: Int(shot.encodedSize.height),
+                        bytes: shot.jpegData.count,
+                        captureMs: shot.captureMs,
+                        encodeMs: ScreenVisionEngine.consumeLastEncodeMs(),
+                        highRes: useHighRes,
+                        reused: skipDuplicateImage
+                    ))
+                }
 
                 let prevWebTainted = sessionWebTainted
                 if Self.untrustedContentApps.contains(desktop.appName.lowercased()) || cdpInfo != nil {
@@ -7877,7 +7919,8 @@ public final class JarvisOrchestrator {
         privacyShieldEnabled: Bool,
         excludedAppNames: Set<String>,
         secureFieldGlobalRects: [CGRect],
-        maxWidth: Int = 1280
+        maxWidth: Int = 1280,
+        jpegQuality: CGFloat = ScreenshotPolicy.standardJPEGQuality
     ) async -> CapturedFrame? {
         guard needed else { return nil }
         return try? await ScreenVisionEngine.shared.captureActiveContext(
@@ -7894,7 +7937,7 @@ public final class JarvisOrchestrator {
             excludedAppNames: excludedAppNames,
             secureFieldGlobalRects: secureFieldGlobalRects,
             maxWidth: maxWidth,
-            jpegQuality: 0.65
+            jpegQuality: jpegQuality
         )
     }
 
@@ -8965,14 +9008,9 @@ public final class JarvisOrchestrator {
     }
 
     private func shouldStartWithVision(command: String) -> Bool {
-        let low = command.replacingOccurrences(of: "’", with: "'").lowercased()
-        let visualTriggers = [
-            "what's on", "what is on", "what's going on", "whats going on", "look at", "see on",
-            "screen", "circle", "highlight", "point to", "arrow", "draw", "annotate", "describe",
-            "explain this", "this page", "this screen", "this window", "this tab",
-            "this image", "this graph", "this chart", "figma", "photoshop", "whatsapp", "twitter", " on x"
-        ]
-        return visualTriggers.contains { low.contains($0) }
+        // Visual cues plus reading questions ("what does this email say"), so a first turn in Mail, Notes or
+        // Finder carries a screenshot without an extra `need_screenshot` round trip.
+        ScreenshotPolicy.commandWantsVision(command)
     }
 
     private func shouldStartWithDeep(command: String) -> Bool {

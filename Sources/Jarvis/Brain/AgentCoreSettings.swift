@@ -29,6 +29,21 @@ public extension AppState {
         set { setAgentCoreBool(newValue, key: "jarvis.confirmSends") }
     }
 
+    /// Attach a screenshot on every interactive turn (except pure factual first-turn commands), not only in the
+    /// visual-first apps. Native apps such as TextEdit, Notes, Mail and Finder failed without one. Default ON.
+    var screenshotEveryTurn: Bool {
+        get { agentCoreBool("jarvis.screenshotEveryTurn", default: true) }
+        set { setAgentCoreBool(newValue, key: "jarvis.screenshotEveryTurn") }
+    }
+
+    /// Send screenshots at native resolution (one image pixel per screen point, up to 2,576 px and 4,784
+    /// visual tokens) to models on the high-resolution tier. Larger uploads can make each turn slower, so
+    /// compare the per-turn "Screenshot ..." log lines before leaving it on. Default OFF.
+    var highResScreenshots: Bool {
+        get { agentCoreBool("jarvis.highResScreenshots", default: false) }
+        set { setAgentCoreBool(newValue, key: "jarvis.highResScreenshots") }
+    }
+
     /// After a task that changed something reports done, look for the text the model said should be visible
     /// and speak up only if it is missing. Local, no model call. Default ON.
     var verifyCompletionLocally: Bool {
@@ -95,6 +110,16 @@ public struct AgentCoreSettingsRows: View {
             "Countdown Before Sending Messages",
             "Shows the message and where it is going, then sends after 3 seconds unless you cancel",
             isOn: $appState.confirmSends
+        )
+        row(
+            "Screenshot on Every Turn",
+            "Sends a screenshot with each step, not only in browsers and chat apps (off = fewer image tokens)",
+            isOn: $appState.screenshotEveryTurn
+        )
+        row(
+            "High-Resolution Screenshots",
+            "Experimental: native resolution on Claude models. Sharper small text, bigger uploads; compare timings in the log",
+            isOn: $appState.highResScreenshots
         )
         row(
             "Check Finished Tasks",
