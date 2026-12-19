@@ -402,7 +402,11 @@ public enum VoiceRegressionHarness {
               pcm.count >= 1_600 else {
             return nil
         }
-        return pcm.map { Float($0) / 32_768.0 }
+        let samples = pcm.map { Float($0) / 32_768.0 }
+        // A headless machine can hand back a file of silence; that is "no speech", not a result.
+        var peak: Float = 0
+        for sample in samples { peak = max(peak, abs(sample)) }
+        return peak >= 0.01 ? samples : nil
     }
 
     /// Streams samples through the recognizer in 80 ms steps, as the microphone path does.

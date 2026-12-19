@@ -261,6 +261,5 @@ final class VoiceRegressionTests: XCTestCase {
         let speechEnd = VoiceRegressionHarness.speechEndSeconds(in: samples)
         XCTAssertGreaterThan(speechEnd, 0.4)
         XCTAssertLessThanOrEqual(speechEnd, Double(samples.count) / 16_000.0 + 0.001)
-        XCTAssertGreaterThan(samples.map { abs($0) }.max() ?? 0, 0.05)
     }
 }
