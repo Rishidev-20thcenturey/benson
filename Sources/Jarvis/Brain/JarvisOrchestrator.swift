@@ -1070,6 +1070,12 @@ public final class JarvisOrchestrator {
         let effort = state.reasoningEffort
         let shellAllowed = state.allowShellCommands
         let bgMode = state.backgroundModeEnabled
+        let openRouterImageModel: String? = (route.label == "OpenRouter")
+            ? {
+                let id = state.openRouterImageModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                return id.isEmpty ? nil : id
+            }()
+            : nil
         let enableSoM = (route.label == "Custom" || (route.label == "OpenRouter" && !route.usesAnthropicClient))
             && state.numberedMarksForCustomModels
         let useServerWebSearch = state.anthropicServerWebSearch
@@ -1246,7 +1252,8 @@ public final class JarvisOrchestrator {
                 privacyEnabled: privacyEnabled,
                 extraUntrustedContext: extraUntrusted,
                 memorySnippet: memorySnippet,
-                coordinateSpace: route.coordinateSpace
+                coordinateSpace: route.coordinateSpace,
+                imageGenerationModel: openRouterImageModel
             )
 
             return SpeculativePerceptionBundle(
@@ -1278,9 +1285,9 @@ public final class JarvisOrchestrator {
 
             let tier: ModelTier = forceDeep ? .deep : (frame != nil ? .vision : .fast)
             let modelID = route.modelID(for: tier)
-            let draftAutoToolChoice = (route.label == "Anthropic" && tier == .deep)
+            let draftAutoToolChoice = (route.usesAnthropicClient && tier == .deep)
             var baseEffortToken: String? = nil
-            if route.label == "Anthropic",
+            if route.usesAnthropicClient,
                TurnReasoningPolicy.supportsPerMessageEffort(modelID: modelID),
                !AnthropicClient.perMessageEffortDisabled {
                 let baseTier: ModelTier = (tier == .deep && route.deepModel != route.visionModel) ? .deep : .vision
@@ -1922,7 +1929,7 @@ public final class JarvisOrchestrator {
         modelID: String,
         effectiveEffort: ReasoningEffortLevel
     ) -> String? {
-        guard route.label == "Anthropic",
+        guard route.usesAnthropicClient,
               TurnReasoningPolicy.supportsPerMessageEffort(modelID: modelID),
               !AnthropicClient.perMessageEffortDisabled else {
             return nil
@@ -2575,7 +2582,7 @@ public final class JarvisOrchestrator {
 
                 // Stuck and deep turns let the model think: `tool_choice: auto` (kept for the rest of the task, so
                 // the message cache is invalidated once instead of on every boost) and effort raised per message.
-                if route.label == "Anthropic" && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
+                if route.usesAnthropicClient && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
                     taskUsesAutoToolChoice = true
                 }
                 activeModelIDForScoring = modelID
@@ -3165,6 +3172,12 @@ public final class JarvisOrchestrator {
                 let encodedB64: String? = await Self.encodeBase64OffMain(attachedJPEGData)
                 guard isTaskStillCurrent(taskID) else { return }
 
+                let openRouterImageModel: String? = (route.label == "OpenRouter")
+                    ? {
+                        let id = state.openRouterImageModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return id.isEmpty ? nil : id
+                    }()
+                    : nil
                 let turnText = Self.composeTurnText(
                     command: turn == 1 ? command : nil,
                     preOpenedNote: turn == 1 ? preOpenedNote : nil,
@@ -3187,7 +3200,8 @@ public final class JarvisOrchestrator {
                     memorySnippet: memorySnippet,
                     coordinateSpace: route.coordinateSpace,
                     goal: activeUserCommand,
-                    filmstrip: filmstrip
+                    filmstrip: filmstrip,
+                    imageGenerationModel: openRouterImageModel
                 )
 
                 pendingToolCallNudge = false
@@ -3206,7 +3220,7 @@ public final class JarvisOrchestrator {
 
                 // Stuck and deep turns let the model think: `tool_choice: auto` (kept for the rest of the task, so
                 // the message cache is invalidated once instead of on every boost) and effort raised per message.
-                if route.label == "Anthropic" && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
+                if route.usesAnthropicClient && ((activeRecovery && state.autoEffortBump) || tier == .deep) {
                     taskUsesAutoToolChoice = true
                 }
                 activeModelIDForScoring = modelID
@@ -3655,7 +3669,7 @@ public final class JarvisOrchestrator {
                 let deepToken = route.resolvedEffortToken(for: .deep, effort: state.reasoningEffort)
                 let currentToken: String
                 let thinkingChanges: Bool
-                if route.label == "Anthropic" {
+                if route.usesAnthropicClient {
                     let base = state.reasoningEffort.anthropicValue(modelID: currentModel, tier: .vision)
                     let usesPerMessage = TurnReasoningPolicy.supportsPerMessageEffort(modelID: currentModel)
                         && !AnthropicClient.perMessageEffortDisabled
@@ -3672,7 +3686,7 @@ public final class JarvisOrchestrator {
                     thinkingChanges = false
                 }
                 let effortChanges = TurnReasoningPolicy.effortRank(deepToken) > TurnReasoningPolicy.effortRank(currentToken)
-                    || (route.label != "Anthropic" && deepToken != currentToken)
+                    || (!route.usesAnthropicClient && deepToken != currentToken)
                 if TurnReasoningPolicy.shouldRerunForEscalation(
                     modelChanges: modelChanges,
                     effortChanges: effortChanges,
@@ -4597,6 +4611,11 @@ public final class JarvisOrchestrator {
         case "clear screen", "clear drawings", "erase drawings", "hide drawings", "clear annotations":
             state.clearDrawings()
             return ("", nil)
+        case "close image", "hide image", "dismiss image", "close the image", "hide the image":
+            if state.generatedImage != nil {
+                state.dismissGeneratedImage()
+                return ("", nil)
+            }
         case "copy", "copy that":
             await runTier0KeyAction { InputInjector.shared.pressHotkey(["cmd", "c"]) }
             return ("", nil)
@@ -6844,6 +6863,43 @@ public final class JarvisOrchestrator {
             pendingScreenHistorySeconds = secs
             return SingleExecResult("attaching recent \(secs)s screen filmstrip")
 
+        case "generate_image":
+            guard state.providerChoice == .openRouter,
+                  let apiKey = KeychainStore.load(.openRouter),
+                  !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return SingleExecResult("Image generation requires OpenRouter with a saved API key.", failed: true)
+            }
+            let imgModel = state.openRouterImageModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !imgModel.isEmpty else {
+                return SingleExecResult("No OpenRouter image model selected. Choose one in Settings under OpenRouter > Image model.", failed: true)
+            }
+            let prompt = (a.text ?? a.query ?? a.target ?? a.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prompt.isEmpty else {
+                return SingleExecResult("Missing image prompt for generate_image.", failed: true)
+            }
+            let aspectRatio = a.aspect_ratio
+            do {
+                let artifact = try await OpenRouterImageClient.shared.generate(
+                    prompt: prompt,
+                    modelID: imgModel,
+                    apiKey: apiKey,
+                    aspectRatio: aspectRatio
+                )
+                if let taskID, !isTaskStillCurrent(taskID) {
+                    return SingleExecResult("Canceled.")
+                }
+                if let cost = artifact.estimatedCostUSD, cost > 0 {
+                    state.recordUsage(inputTokens: 0, cachedReadTokens: 0, outputTokens: 0, estimatedUSD: cost)
+                }
+                state.showGeneratedImage(artifact)
+                state.appendLog("Generated image via \(artifact.modelID) in \(artifact.latencyMs)ms")
+                return SingleExecResult("Generated and displayed image on screen (\(artifact.modelID)). The user can copy or save it from the preview card.")
+            } catch {
+                let scrubbed = Self.scrubErrorText(error.localizedDescription, secretKey: apiKey)
+                state.appendLog("Image generation failed (\(imgModel)): \(scrubbed)")
+                return SingleExecResult("Image generation failed: \(scrubbed)", failed: true)
+            }
+
         case "web_search":
             let q = a.query ?? a.text ?? a.target ?? ""
             let r = await WebSearchEngine.shared.search(q)
@@ -8028,7 +8084,7 @@ public final class JarvisOrchestrator {
                     client: AnthropicClient.shared,
                     fastModel: m,
                     visionModel: m,
-                    deepModel: m,
+                    deepModel: OpenRouterCatalog.deepModelID(for: m, useDeepEscalation: state.useDeepEscalation),
                     coordinateSpace: .pixels,
                     usesAnthropicClient: true
                 )
@@ -9107,7 +9163,8 @@ public final class JarvisOrchestrator {
         memorySnippet: String? = nil,
         coordinateSpace: ModelCoordinateSpace = .pixels,
         goal: String? = nil,
-        filmstrip: ScreenFilmstrip? = nil
+        filmstrip: ScreenFilmstrip? = nil,
+        imageGenerationModel: String? = nil
     ) -> String {
         var parts: [String] = []
         if let command {
@@ -9141,6 +9198,9 @@ public final class JarvisOrchestrator {
             var meta = "OS: macOS | DATE: \(Self.todayDateString()) | SCREEN: \(Int(desktop.screenSize.width))x\(Int(desktop.screenSize.height)) | DEFAULT BROWSER: \(defaultBrowser) | SHELL/APPLESCRIPT: \(shellAllowed) | BACKGROUND MODE: \(backgroundMode ? "ON" : "OFF") | PRIVACY SHIELD: \(privacyEnabled ? "ON" : "OFF")"
             if !cursorPart.isEmpty {
                 meta += " | \(cursorPart)"
+            }
+            if let imgModel = imageGenerationModel, !imgModel.isEmpty {
+                meta += " | IMAGE GENERATION: ON (call generate_image {text, aspect_ratio?} to create and show an image on screen)"
             }
             parts.append(meta)
             // C17c: Opt-in local personal memory injected concisely right after Turn-1 metadata (0 tokens when empty/absent!)

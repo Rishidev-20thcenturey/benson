@@ -25,6 +25,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
 
         setupMenuBarAndPopover()
         HUDOverlayController.shared.start(appState: state)
+        GeneratedImagePanelController.shared.start(appState: state)
         HUDOverlayController.shared.onReplyHoverChanged = { paused in
             AppState.shared.setReplyHoverPaused(paused)
         }

@@ -555,6 +555,8 @@ public final class AppState: ObservableObject {
     @Published public var isUndoHoverPaused: Bool = false
     /// C15: Active zero-token local screen watcher summary (nil when none active).
     @Published public var activeWatcherSummary: String? = nil
+    /// Floating on-screen generated image card (OpenRouter image generation; nil when dismissed).
+    @Published public var generatedImage: GeneratedImageArtifact? = nil
     /// Voice screen recording state + optional countdown seconds.
     @Published public var isScreenRecording: Bool = false
     @Published public var screenRecordingCountdown: Int? = nil
@@ -776,6 +778,9 @@ public final class AppState: ObservableObject {
     @Published public var openRouterModelID: String {
         didSet { UserDefaults.standard.set(openRouterModelID, forKey: "jarvis.openRouter.modelID") }
     }
+    @Published public var openRouterImageModelID: String {
+        didSet { UserDefaults.standard.set(openRouterImageModelID, forKey: "jarvis.openRouter.imageModelID") }
+    }
     @Published public var customBaseURL: String {
         didSet { UserDefaults.standard.set(customBaseURL, forKey: "jarvis.custom.baseURL") }
     }
@@ -863,6 +868,7 @@ public final class AppState: ObservableObject {
         self.anthropicFastModel = "claude-haiku-5-5"
         self.anthropicDeepModel = "claude-haiku-5-5"
         self.openRouterModelID = defaults.string(forKey: "jarvis.openRouter.modelID") ?? OpenRouterCatalog.defaultModel
+        self.openRouterImageModelID = defaults.string(forKey: "jarvis.openRouter.imageModelID") ?? ""
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
         self.customModelID = defaults.string(forKey: "jarvis.custom.modelID") ?? "anthropic/claude-haiku-5-5"
         self.customCoordinateSpace = ModelCoordinateSpace(rawValue: defaults.string(forKey: "jarvis.custom.coordinateSpace") ?? "") ?? .auto
@@ -1489,6 +1495,16 @@ public final class AppState: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.drawings.removeAll { !$0.persist }
             if self.drawings.isEmpty { self.drawingsOwnerPID = nil }
+        }
+    }
+
+    public func showGeneratedImage(_ artifact: GeneratedImageArtifact) {
+        generatedImage = artifact
+    }
+
+    public func dismissGeneratedImage() {
+        if generatedImage != nil {
+            generatedImage = nil
         }
     }
 
