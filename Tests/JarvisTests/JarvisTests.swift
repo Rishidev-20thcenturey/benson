@@ -1507,15 +1507,22 @@ final class JarvisTests: XCTestCase {
         let baseMsgs = [ConversationMessage(role: .user, text: "Click Export")]
         let anLow = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .fast, modelID: "claude-haiku-5-5", apiKey: "k", reasoningEffort: .medium))
         let anHigh = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .deep, modelID: "claude-sonnet-5-5", apiKey: "k", reasoningEffort: .high))
-        XCTAssertEqual(anLow["max_tokens"] as? Int, 2048)
+        // Configured Medium effort means the user wants thinking, which a forced tool call skips on Haiku 5.5:
+        // the request uses `tool_choice: auto` and leaves room for it (8192, was 2048 with thinking skipped).
+        XCTAssertEqual(anLow["max_tokens"] as? Int, 8192)
+        XCTAssertEqual((anLow["tool_choice"] as? [String: Any])?["type"] as? String, "auto")
+        // The default (Lowest) effort keeps the fast forced call and the 2048 budget.
+        let anLowest = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .fast, modelID: "claude-haiku-5-5", apiKey: "k", reasoningEffort: .lowest))
+        XCTAssertEqual(anLowest["max_tokens"] as? Int, 2048)
+        XCTAssertEqual((anLowest["tool_choice"] as? [String: Any])?["type"] as? String, "tool")
         // Sonnet 5.5 rejects a forced tool call, so it always runs with `tool_choice: auto` and adaptive thinking.
         // Thinking counts toward max_tokens, so a high-effort Sonnet turn gets 16384 (it was 4096 with no thinking).
         XCTAssertEqual(anHigh["max_tokens"] as? Int, 16384)
         XCTAssertEqual((anHigh["tool_choice"] as? [String: Any])?["type"] as? String, "auto")
-        // Forced-tool Haiku turns at high effort keep the old 4096 budget.
+        // Haiku at configured High effort thinks too.
         let anHaikuHigh = AnthropicClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "claude-haiku-5-5", apiKey: "k", reasoningEffort: .high))
-        XCTAssertEqual(anHaikuHigh["max_tokens"] as? Int, 4096)
-        XCTAssertEqual((anHaikuHigh["tool_choice"] as? [String: Any])?["type"] as? String, "tool")
+        XCTAssertEqual(anHaikuHigh["max_tokens"] as? Int, 16384)
+        XCTAssertEqual((anHaikuHigh["tool_choice"] as? [String: Any])?["type"] as? String, "auto")
 
         let oaMed = OpenAIClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "gpt-6.1-terra", apiKey: "k", reasoningEffort: .medium))
         let oaMax = OpenAIClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "gpt-6.1-terra", apiKey: "k", reasoningEffort: .max))

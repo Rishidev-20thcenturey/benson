@@ -79,6 +79,8 @@ final class AgentCoreIgnoreTests: XCTestCase {
         XCTAssertTrue(IgnorePolicy.assistantInvitedAReply("Which account should I use?"))
         XCTAssertTrue(IgnorePolicy.assistantInvitedAReply("OK, waiting for the details."))
         XCTAssertTrue(IgnorePolicy.assistantInvitedAReply("Go ahead."))
+        XCTAssertTrue(IgnorePolicy.assistantInvitedAReply("Yes, I understand. I'll wait until you finish."))
+        XCTAssertTrue(IgnorePolicy.assistantInvitedAReply("I will wait."))
         XCTAssertFalse(IgnorePolicy.assistantInvitedAReply("Sent."))
         XCTAssertFalse(IgnorePolicy.assistantInvitedAReply(nil))
         XCTAssertFalse(IgnorePolicy.assistantInvitedAReply("   "))
@@ -117,6 +119,10 @@ final class AgentCoreIgnoreTests: XCTestCase {
         XCTAssertFalse(IdleTurnPolicy.isIdlePlan(ModelPlanResponse(actions: [], done: false, need_screenshot: true)))
         XCTAssertFalse(IdleTurnPolicy.isIdlePlan(ModelPlanResponse(actions: [], done: false, escalate_deep: true)))
         XCTAssertFalse(IdleTurnPolicy.isIdlePlan(ModelPlanResponse(actions: [ActionStep(op: "key", key: "return")], done: false)))
+        // A kept "ignore" plan with no actions ends at once, even if it also asked for a look or an escalation.
+        XCTAssertTrue(IdleTurnPolicy.isIdlePlan(ModelPlanResponse(actions: [], done: false, need_screenshot: true, ignore: true)))
+        XCTAssertTrue(IdleTurnPolicy.isIdlePlan(ModelPlanResponse(actions: [], done: false, escalate_deep: true, ignore: true)))
+        XCTAssertFalse(IdleTurnPolicy.isIdlePlan(ModelPlanResponse(actions: [ActionStep(op: "key", key: "return")], done: false, ignore: true)))
     }
 
     func testObserveOnlyTurnsGetOneHintThenEnd() {

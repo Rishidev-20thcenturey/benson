@@ -81,8 +81,9 @@ public enum IgnorePolicy {
         if text.contains("?") { return true }
         let low = text.lowercased()
         let cues = [
-            "waiting", "let me know", "tell me", "go ahead", "ready when you are", "i'm listening",
-            "im listening", "standing by", "whenever you're ready", "which one", "what would you like"
+            "waiting", "i'll wait", "i will wait", "let me know", "tell me", "go ahead", "ready when you are",
+            "i'm listening", "im listening", "standing by", "whenever you're ready", "which one",
+            "what would you like"
         ]
         return cues.contains { low.contains($0) }
     }
@@ -141,8 +142,12 @@ public enum IdleTurnPolicy {
     public static let maxWaitOnlyTurns = 6
 
     /// No actions, not done, and no request for a fresh look or deeper reasoning: there is nothing left to run.
+    /// A plan the model wanted ignored (and that was kept instead) is idle whenever it has no actions: the
+    /// model meant to do nothing, so there is nothing to wait for.
     public static func isIdlePlan(_ plan: ModelPlanResponse) -> Bool {
-        plan.actions.isEmpty && !plan.done && !plan.need_screenshot && !plan.escalate_deep
+        guard plan.actions.isEmpty, !plan.done else { return false }
+        if plan.ignore { return true }
+        return !plan.need_screenshot && !plan.escalate_deep
     }
 
     /// A turn that only observed: no actions, or nothing but `wait_ms`.

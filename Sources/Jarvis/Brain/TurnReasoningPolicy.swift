@@ -43,6 +43,12 @@ public enum TurnReasoningPolicy {
         effortOrder.firstIndex(of: token.lowercased()) ?? 0
     }
 
+    /// Effort levels where a forced tool call would throw away thinking the user asked for (Medium and up).
+    /// Low stays forced: that is the fast routine path.
+    public static func effortAllowsThinking(_ token: String) -> Bool {
+        effortRank(token) >= effortRank("medium")
+    }
+
     /// `max_tokens` for one request. Thinking counts toward the limit, so a turn where thinking can run
     /// gets room for it; forced-tool turns never think and keep the small fast budget.
     public static func anthropicMaxTokens(effort: String, thinkingPossible: Bool) -> Int {

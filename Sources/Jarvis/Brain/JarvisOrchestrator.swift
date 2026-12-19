@@ -1741,9 +1741,11 @@ public final class JarvisOrchestrator {
         let startedWithErrorReply = (state.phase == .error)
         activeUserCommand = command
         // Snapshot before this command can refresh it: was a conversation with Benson already under way?
-        let engagedRecently = lastEngagementAt.map {
+        // Either Benson asked or was told to hold on within the last two minutes, or a reply that invites an
+        // answer is still on screen.
+        let engagedRecently = (lastEngagementAt.map {
             Date().timeIntervalSince($0) < IgnorePolicy.engagementWindowSeconds
-        } ?? false
+        } ?? false) || IgnorePolicy.assistantInvitedAReply(state.replyText)
         let wakeWordForIgnore = state.wakeWord
         if !untrustedOrigin && IgnorePolicy.isHoldInstruction(command) {
             lastEngagementAt = Date()
@@ -3072,13 +3074,13 @@ public final class JarvisOrchestrator {
             ))
 
             // Escalation handoffs ONLY when no actions were planned (never drop planned open-session Turn-1 actions!)
-            if plan.need_screenshot && frame == nil && plan.actions.isEmpty && streamExecutedCount == 0 {
+            if plan.need_screenshot && !plan.ignore && frame == nil && plan.actions.isEmpty && streamExecutedCount == 0 {
                 if didStreamSay { state.dismissReply() }
                 forceScreenshot = true
                 lastStepResults = ["Capturing requested screenshot..."]
                 continue
             }
-            if plan.escalate_deep && !forceDeep && plan.actions.isEmpty && streamExecutedCount == 0 {
+            if plan.escalate_deep && !plan.ignore && !forceDeep && plan.actions.isEmpty && streamExecutedCount == 0 {
                 // A second request is only worth it when it would differ from the one that just ran: another
                 // model, a higher effort level, or thinking switched on (`tool_choice: auto`).
                 let currentTier: ModelTier = frame != nil ? .vision : .fast
@@ -3094,7 +3096,11 @@ public final class JarvisOrchestrator {
                     currentToken = usesPerMessage
                         ? TurnReasoningPolicy.effortInEffect(messages: sessionMessages, base: base)
                         : route.resolvedEffortToken(for: currentTier, effort: state.reasoningEffort)
-                    thinkingChanges = !taskUsesAutoToolChoice && !AnthropicClient.modelRejectsForcedToolChoice(currentModel)
+                    // Thinking is already available when the tool is not forced: the task switched to `auto`,
+                    // the model never takes a forced call, or the effort in effect is Medium or higher.
+                    thinkingChanges = !taskUsesAutoToolChoice
+                        && !AnthropicClient.modelRejectsForcedToolChoice(currentModel)
+                        && !TurnReasoningPolicy.effortAllowsThinking(currentToken)
                 } else {
                     currentToken = route.resolvedEffortToken(for: currentTier, effort: state.reasoningEffort)
                     thinkingChanges = false

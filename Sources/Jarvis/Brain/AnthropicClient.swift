@@ -490,10 +490,13 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         }
 
         let effort = resolvedTopLevelEffort(payload, options: options)
-        // Never force the tool on a model that rejects it. `auto` also lets adaptive thinking run.
+        // Never force the tool on a model that rejects it. `auto` also lets adaptive thinking run, so it is
+        // used whenever the turn asked for it and whenever the effort in effect is Medium or higher: a user
+        // who configured Medium, High or Max wants the thinking that a forced call would skip.
         let autoToolChoice = options.forceAutoToolChoice
             || payload.toolChoiceAuto
             || Self.modelRejectsForcedToolChoice(payload.modelID)
+            || TurnReasoningPolicy.effortAllowsThinking(effortInEffect ?? effort)
         let maxTokens = TurnReasoningPolicy.anthropicMaxTokens(
             effort: effortInEffect ?? effort,
             thinkingPossible: autoToolChoice

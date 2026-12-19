@@ -78,6 +78,25 @@ final class AgentCoreReasoningTests: XCTestCase {
         XCTAssertEqual(body["max_tokens"] as? Int, 8192, "thinking counts toward max_tokens")
     }
 
+    func testConfiguredMediumOrHigherEffortGetsThinkingFromTheFirstTurn() {
+        XCTAssertFalse(TurnReasoningPolicy.effortAllowsThinking("low"))
+        XCTAssertTrue(TurnReasoningPolicy.effortAllowsThinking("medium"))
+        XCTAssertTrue(TurnReasoningPolicy.effortAllowsThinking("high"))
+        XCTAssertTrue(TurnReasoningPolicy.effortAllowsThinking("max"))
+        for level in [ReasoningEffortLevel.medium, .high, .max] {
+            let body = AnthropicClient.shared.buildRequestBody(payload([ConversationMessage(role: .user, text: "hi")], effort: level))
+            XCTAssertEqual(toolChoiceType(body), "auto", level.rawValue)
+        }
+        for level in [ReasoningEffortLevel.lowest, .low] {
+            let body = AnthropicClient.shared.buildRequestBody(payload([ConversationMessage(role: .user, text: "hi")], effort: level))
+            XCTAssertEqual(toolChoiceType(body), "tool", level.rawValue)
+        }
+        // The level in effect decides, not only the top-level value: a per-message boost also switches to auto.
+        var boosted = [ConversationMessage(role: .user, text: "hi")]
+        TurnReasoningPolicy.applyEffortMarker(to: &boosted, base: "low", desired: "medium")
+        XCTAssertEqual(toolChoiceType(AnthropicClient.shared.buildRequestBody(payload(boosted, base: "low"))), "auto")
+    }
+
     func testMaxTokensLeavesRoomOnlyWhenThinkingCanRun() {
         XCTAssertEqual(TurnReasoningPolicy.anthropicMaxTokens(effort: "low", thinkingPossible: false), 2048)
         XCTAssertEqual(TurnReasoningPolicy.anthropicMaxTokens(effort: "medium", thinkingPossible: false), 2048)
