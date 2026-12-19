@@ -321,6 +321,10 @@ public struct ActionStep: Codable, Sendable {
     public let timeout_ms: Int?
     /// File path for file actions.
     public let path: String?
+    /// `schedule`: fire after this many seconds.
+    public let delay_s: Int?
+    /// `schedule`: fire at this local clock time ("17:30", "5pm").
+    public let at: String?
 
     public init(
         op: String,
@@ -356,7 +360,9 @@ public struct ActionStep: Codable, Sendable {
         near: String? = nil,
         expect: String? = nil,
         timeout_ms: Int? = nil,
-        path: String? = nil
+        path: String? = nil,
+        delay_s: Int? = nil,
+        at: String? = nil
     ) {
         self.op = op
         self.id = id
@@ -392,6 +398,8 @@ public struct ActionStep: Codable, Sendable {
         self.expect = expect
         self.timeout_ms = timeout_ms
         self.path = path
+        self.delay_s = delay_s
+        self.at = at
     }
 }
 
@@ -432,7 +440,9 @@ public extension ActionStep {
             near: near,
             expect: expect,
             timeout_ms: timeout_ms,
-            path: path
+            path: path,
+            delay_s: delay_s,
+            at: at
         )
     }
 }
@@ -1602,7 +1612,7 @@ public enum JarvisPrompts {
                     "properties": [
                         "op": [
                             "type": "string",
-                            "description": "`press {label, role?, near?}` finds the element by its visible name when the step runs (accessibility, then on-screen text), so it still works after the screen changed earlier in the batch; prefer it over pixel clicks for named controls. `click`/`double_click`/`right_click`/`hover` take x,y or an element `id`. `wait_for {text, timeout_ms?}` waits until that text is visible (use it instead of `wait_ms` plus a re-look). `read_text` returns the full text of the focused window, page or PDF (more than fits in a screenshot); use it to read, quote or summarize long content, then answer on the next turn. `find_files {query, kind?}` searches the user's files by name or content (kind: pdf, image, folder, or an extension) and `read_file {path}` returns a file's text; both are read-only. A batch runs in order and stops at the first failed step.",
+                            "description": "`press {label, role?, near?}` finds the element by its visible name when the step runs (accessibility, then on-screen text), so it still works after the screen changed earlier in the batch; prefer it over pixel clicks for named controls. `click`/`double_click`/`right_click`/`hover` take x,y or an element `id`. `wait_for {text, timeout_ms?}` waits until that text is visible (use it instead of `wait_ms` plus a re-look). `read_text` returns the full text of the focused window, page or PDF (more than fits in a screenshot); use it to read, quote or summarize long content, then answer on the next turn. `find_files {query, kind?}` searches the user's files by name or content (kind: pdf, image, folder, or an extension) and `read_file {path}` returns a file's text; both are read-only. `schedule {label, delay_s | at, then_command?}` sets a reminder or runs a command later, ONLY when the user asked for something later or at a time; `cancel_scheduled {label?}` cancels pending ones. A batch runs in order and stops at the first failed step.",
                             "enum": [
                                 "web_search", "fetch_url",
                                 "press", "wait_for", "read_text", "find_files", "read_file",
@@ -1611,7 +1621,7 @@ public enum JarvisPrompts {
                                 "type_text", "replace_selection", "hotkey", "key",
                                 "open_app", "open_url", "cdp_eval", "applescript", "shell",
                                 "clipboard_set", "wait_ms", "clear_drawings",
-                                "guide_steps", "watch_screen"
+                                "guide_steps", "watch_screen", "schedule", "cancel_scheduled"
                             ]
                         ],
                         "id": ["type": "integer", "description": "Element id from the accessibility list of THIS turn (ids change every turn)."],
@@ -1633,6 +1643,8 @@ public enum JarvisPrompts {
                         "target": ["type": "string"],
                         "url": ["type": "string"],
                         "path": ["type": "string", "description": "`read_file`: absolute path or one starting with ~ (as returned by find_files)."],
+                        "delay_s": ["type": "integer", "description": "`schedule`: seconds from now (5 to 86400)."],
+                        "at": ["type": "string", "description": "`schedule`: local clock time such as 17:30 or 5pm (the next time it comes around)."],
                         "query": ["type": "string"],
                         "script": ["type": "string"],
                         "command": ["type": "string"],

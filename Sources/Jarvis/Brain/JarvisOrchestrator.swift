@@ -1624,6 +1624,7 @@ public final class JarvisOrchestrator {
         cancelWarmPerception()
         cancelActiveWork()
         LocalWatcherManager.shared.cancelAll(silent: true)
+        LocalScheduler.shared.cancel()
         OpenAIClient.shared.resetWebSocketSession()
         DarianTTSPlayer.shared.stop()
         steeringQueue.removeAll()
@@ -6477,6 +6478,50 @@ public final class JarvisOrchestrator {
                 JarvisOrchestrator.shared.handleUserCommand(cmd, fromOpenSession: true, untrustedOrigin: true)
             }
             return SingleExecResult("armed local watcher: \(cond)")
+
+        case "schedule":
+            // Only the user's own words can ask for something later (never a page, never the model alone).
+            guard LocalScheduler.commandAsksForLater(activeUserCommand) else {
+                return SingleExecResult("not scheduled: the user did not ask for something later. Do it now, or ask.", failed: true)
+            }
+            let label = (a.label ?? a.text ?? a.then_command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let later = (a.then_command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else { return SingleExecResult("missing label", failed: true) }
+            let now = Date()
+            switch LocalScheduler.resolveFireDate(now: now, delaySeconds: a.delay_s, at: a.at) {
+            case .failure(.noTime):
+                return SingleExecResult("missing time: give delay_s (seconds) or at (a clock time such as 17:30)", failed: true)
+            case .failure:
+                return SingleExecResult("the time must be between 5 seconds and 24 hours from now", failed: true)
+            case .success(let fireAt):
+                let safeLabel = String(PrivacyRedactor.redactText(label).prefix(80))
+                let scheduled = LocalScheduler.shared.schedule(label: safeLabel, command: later, fireAt: fireAt, now: now) { item in
+                    SoundCuePlayer.shared.play(.done)
+                    if item.command.isEmpty {
+                        AppState.shared.appendLog("Reminder: \(item.label)")
+                        AppState.shared.showReply("Reminder: \(item.label)", autoHideAfter: 12.0)
+                    } else {
+                        AppState.shared.appendLog("Scheduled command due: \(item.command)")
+                        AppState.shared.showReply("Scheduled: \(item.label)", autoHideAfter: 3.0)
+                        // Runs as untrusted origin: tainted session, nothing auto-approved, never ignorable.
+                        JarvisOrchestrator.shared.handleUserCommand(item.command, fromOpenSession: true, untrustedOrigin: true)
+                    }
+                }
+                switch scheduled {
+                case .failure(.tooMany):
+                    return SingleExecResult("already \(LocalScheduler.maxPending) items scheduled: cancel one first", failed: true)
+                case .failure:
+                    return SingleExecResult("the time must be between 5 seconds and 24 hours from now", failed: true)
+                case .success(let item):
+                    let when = LocalScheduler.describe(delay: item.fireAt.timeIntervalSince(now))
+                    state.appendLog("Scheduled in \(when): \(item.label)")
+                    return SingleExecResult("scheduled \"\(item.label)\" in \(when) (kept in memory until Benson quits)")
+                }
+            }
+
+        case "cancel_scheduled":
+            let cancelled = LocalScheduler.shared.cancel(matching: a.label ?? a.text ?? a.target)
+            return SingleExecResult(cancelled == 0 ? "nothing was scheduled" : "cancelled \(cancelled) scheduled item\(cancelled == 1 ? "" : "s")")
 
         case "ax_press":
             guard let id = a.id else { return SingleExecResult("missing id", failed: true) }

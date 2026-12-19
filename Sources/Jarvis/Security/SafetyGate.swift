@@ -382,6 +382,39 @@ public final class SafetyGate {
                 )
             }
 
+        case "schedule":
+            // A command that runs later, with nobody watching, is confirmed now. A plain reminder is not.
+            let later = (action.then_command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = (action.label ?? action.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !later.isEmpty && matchesHardBlockedCredential(norm: normalizeForInspection(later), rawLow: later.lowercased()) {
+                return SafetyRisk(
+                    reason: "Blocked scheduled command referencing credentials or Benson settings",
+                    summary: "Blocked schedule",
+                    preview: String(later.prefix(120)),
+                    hardBlocked: true
+                )
+            }
+            if containsSecretRawOrDecoded(later) || containsSecretRawOrDecoded(label) {
+                return SafetyRisk(
+                    reason: "Blocked scheduling text that contains a detected secret",
+                    summary: "Blocked schedule",
+                    preview: "[REDACTED]",
+                    hardBlocked: true
+                )
+            }
+            if !later.isEmpty || webTainted {
+                return SafetyRisk(
+                    reason: webTainted
+                        ? "Scheduling was requested after web or message content"
+                        : "This command will run later by itself",
+                    summary: later.isEmpty ? "Schedule a reminder" : "Schedule: \(later.prefix(48))",
+                    preview: String((later.isEmpty ? label : later).prefix(160)),
+                    allowSessionRemember: false,
+                    fullPayload: later.isEmpty ? label : later,
+                    ignoresGlobalToggle: webTainted
+                )
+            }
+
         case "open_app":
             let rawTarget = action.target ?? ""
             if rawTarget.contains("\0") {
