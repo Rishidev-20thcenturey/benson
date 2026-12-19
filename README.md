@@ -53,6 +53,8 @@ open build/Benson.app
 
 > Tip: Create a self-signed code-signing certificate named `Benson Local Dev` in Keychain Access so `./scripts/build_app.sh` preserves macOS Accessibility, Screen Recording, and Keychain permissions across rebuilds. Without it, ad-hoc signing asks you to re-grant permissions after updates.
 
+**Release signing (maintainers).** `./scripts/make_signing_cert.sh "Benson Release Signing"` creates a long-lived self-signed code-signing certificate on your own Mac and prints the three GitHub secrets to set (`BENSON_SIGN_P12_BASE64`, `BENSON_SIGN_P12_PASSWORD`, `BENSON_SIGN_IDENTITY`). With those set, the release workflow signs every build with that one certificate, so the app keeps the same identity and macOS keeps its Accessibility, Screen Recording and Keychain grants across updates. It is not Apple Developer ID signing or notarization: Gatekeeper still shows the "Open Anyway" step on first launch. Without the secrets, releases are ad-hoc signed as before.
+
 ## License
 
 - **Benson:** [MIT License](LICENSE)

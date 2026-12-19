@@ -9,21 +9,226 @@ permissions:
   contents: write
 
 jobs:
+  # A tag never publishes unless the same commit builds and passes the test suite
+  # (which includes the offline voice regression harness and the shared golden vectors).
+  test:
+    # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Print Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+      - name: MCP initialize smoke test
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          RESP="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | .build/debug/Jarvis --mcp)"
+          echo "$RESP"
+          printf '%s' "$RESP" | grep -q '"protocolVersion"'
+
   release:
+    needs: test
     # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Benson.app (arm64, ad-hoc signed)
+      # Optional: sign with a fixed self-signed certificate (see scripts/make_signing_cert.sh).
+      # Every release then has the same designated requirement, so macOS keeps the Accessibility,
+      # Screen Recording and Keychain grants across updates. This is not Developer ID signing or
+      # notarization: Gatekeeper still warns on first launch.
+      #
+      # With none of the three secrets set, this step does nothing and the build is ad-hoc signed,
+      # exactly as before. With the secrets set, any signing failure fails the job: it never
+      # falls back to ad-hoc silently.
+      - name: Import signing certificate (optional)
+        id: signing
         env:
-          BENSON_SIGN_IDENTITY: "-"
+          P12_BASE64: ${{ secrets.BENSON_SIGN_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.BENSON_SIGN_P12_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.BENSON_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${P12_BASE64}" ] && [ -z "${P12_PASSWORD}" ] && [ -z "${SIGN_IDENTITY}" ]; then
+            echo "No signing secrets configured: building ad-hoc signed."
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${P12_BASE64}" ] || [ -z "${P12_PASSWORD}" ] || [ -z "${SIGN_IDENTITY}" ]; then
+            echo "::error::Signing is partly configured. Set all three secrets (BENSON_SIGN_P12_BASE64, BENSON_SIGN_P12_PASSWORD, BENSON_SIGN_IDENTITY) or none of them."
+            exit 1
+          fi
+
+          KEYCHAIN="${RUNNER_TEMP}/benson-signing.keychain-db"
+          P12_FILE="${RUNNER_TEMP}/benson-signing.p12"
+          CERT_FILE="${RUNNER_TEMP}/benson-signing-cert.pem"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "keychain=${KEYCHAIN}" >> "$GITHUB_OUTPUT"
+
+          # Remember the keychain search list so the cleanup step can restore it.
+          security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "${RUNNER_TEMP}/benson-original-keychains.txt"
+
+          if ! printf '%s' "${P12_BASE64}" | base64 --decode > "${P12_FILE}" 2> /dev/null || [ ! -s "${P12_FILE}" ]; then
+            rm -f "${P12_FILE}"
+            echo "::error::BENSON_SIGN_P12_BASE64 is not valid base64. Paste the contents of benson-signing.p12.base64 exactly."
+            exit 1
+          fi
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
+
+          if ! security import "${P12_FILE}" -k "${KEYCHAIN}" -P "${P12_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security > /dev/null 2>&1; then
+            rm -f "${P12_FILE}"
+            echo "::error::Could not import the signing certificate. Check BENSON_SIGN_P12_PASSWORD, and that the .p12 came from scripts/make_signing_cert.sh."
+            exit 1
+          fi
+          rm -f "${P12_FILE}"
+
+          # Let codesign use the private key without a UI prompt.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}" > /dev/null
+
+          # Put the temporary keychain first in the search list (keeping the existing ones).
+          ORIGINAL_KEYCHAINS=()
+          while IFS= read -r line; do
+            [ -n "${line}" ] && ORIGINAL_KEYCHAINS+=("${line}")
+          done < "${RUNNER_TEMP}/benson-original-keychains.txt"
+          # (The `${array[@]+...}` form keeps bash 3.2 with `set -u` happy when the list is empty.)
+          security list-keychains -d user -s "${KEYCHAIN}" ${ORIGINAL_KEYCHAINS[@]+"${ORIGINAL_KEYCHAINS[@]}"}
+
+          # Captured first and matched with a here-string: a pipe into `grep -q` can end in SIGPIPE
+          # under `pipefail` and look like a failure.
+          IDENTITIES="$(security find-identity -p codesigning "${KEYCHAIN}" 2>&1 || true)"
+          if ! grep -F -q -- "${SIGN_IDENTITY}" <<< "${IDENTITIES}"; then
+            echo "::error::The imported certificate does not contain a code-signing identity named BENSON_SIGN_IDENTITY. The secret must match the name given to scripts/make_signing_cert.sh."
+            exit 1
+          fi
+
+          # A self-signed certificate is not trusted by default. Signing works without trust, but
+          # `codesign --verify` can report CSSMERR_TP_NOT_TRUSTED, so trust it for code signing on
+          # this throwaway runner. Best effort: the probe below decides what happens next.
+          if security find-certificate -c "${SIGN_IDENTITY}" -p "${KEYCHAIN}" > "${CERT_FILE}" 2> /dev/null && [ -s "${CERT_FILE}" ]; then
+            sudo security authorizationdb write com.apple.trust-settings.admin allow > /dev/null 2>&1 || true
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "${CERT_FILE}" > /dev/null 2>&1 \
+              || sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${CERT_FILE}" > /dev/null 2>&1 \
+              || echo "::warning::Could not mark the signing certificate as trusted on this runner. Continuing; the signing probe decides."
+          fi
+          rm -f "${CERT_FILE}"
+
+          # Prove the identity can sign before spending the build time.
+          PROBE="${RUNNER_TEMP}/benson-sign-probe"
+          PROBE_LOG="${RUNNER_TEMP}/benson-probe.log"
+          cp /usr/bin/true "${PROBE}"
+          if ! codesign --force --sign "${SIGN_IDENTITY}" "${PROBE}" > "${PROBE_LOG}" 2>&1; then
+            sed -e 's/^/codesign: /' "${PROBE_LOG}" || true
+            rm -f "${PROBE}" "${PROBE_LOG}"
+            echo "::error::codesign could not sign with the imported certificate. The release is not built (it will not fall back to ad-hoc signing)."
+            exit 1
+          fi
+          # Signed. Does verification accept the certificate here? If the only complaint is that
+          # the self-signed certificate is not trusted, the signature itself is still intact and
+          # the designated requirement is still stable, so the build may proceed with that noted.
+          if codesign --verify --strict "${PROBE}" > "${PROBE_LOG}" 2>&1; then
+            echo "untrusted=0" >> "$GITHUB_OUTPUT"
+          elif grep -q "CSSMERR_TP_NOT_TRUSTED" "${PROBE_LOG}"; then
+            echo "::warning::The signing certificate is not trusted on this runner. Signatures are intact; verification will tolerate only that one finding."
+            echo "untrusted=1" >> "$GITHUB_OUTPUT"
+          else
+            sed -e 's/^/codesign: /' "${PROBE_LOG}" || true
+            rm -f "${PROBE}" "${PROBE_LOG}"
+            echo "::error::A binary signed with the imported certificate did not verify. The release is not built."
+            exit 1
+          fi
+          rm -f "${PROBE}" "${PROBE_LOG}"
+          echo "Signing certificate imported and usable."
+          echo "mode=signed" >> "$GITHUB_OUTPUT"
+
+      - name: Build Benson.app (arm64)
+        env:
           BENSON_BUILD_NUMBER: ${{ github.run_number }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          SIGNER_UNTRUSTED: ${{ steps.signing.outputs.untrusted }}
+          SIGN_IDENTITY: ${{ secrets.BENSON_SIGN_IDENTITY }}
         run: |
           set -euo pipefail
           export BENSON_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${SIGNING_MODE}" = "signed" ]; then
+            export BENSON_SIGN_IDENTITY="${SIGN_IDENTITY}"
+            if [ "${SIGNER_UNTRUSTED}" = "1" ]; then
+              export BENSON_ALLOW_UNTRUSTED_SIGNER=1
+            fi
+          else
+            export BENSON_SIGN_IDENTITY="-"
+          fi
           zsh ./scripts/build_app.sh
+
+      - name: Verify signature and print designated requirement
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          SIGNER_UNTRUSTED: ${{ steps.signing.outputs.untrusted }}
+        run: |
+          set -euo pipefail
+          VERIFY_LOG="${RUNNER_TEMP}/benson-verify.log"
+          if ! codesign --verify --strict --deep build/Benson.app > "${VERIFY_LOG}" 2>&1; then
+            if [ "${SIGNING_MODE}" = "signed" ] && [ "${SIGNER_UNTRUSTED}" = "1" ] && grep -q "CSSMERR_TP_NOT_TRUSTED" "${VERIFY_LOG}"; then
+              echo "::warning::Signature intact; the self-signed certificate is not trusted on this runner."
+            else
+              sed -e 's/^/codesign: /' "${VERIFY_LOG}" || true
+              echo "::error::The built app did not pass signature verification."
+              exit 1
+            fi
+          fi
+          DETAILS="$(codesign -dvv build/Benson.app 2>&1 || true)"
+          if [ "${SIGNING_MODE}" = "signed" ]; then
+            # Signing was requested: an ad-hoc result is a failure, not a fallback.
+            if grep -q '^Signature=adhoc' <<< "${DETAILS}"; then
+              echo "::error::Signing secrets are set, but the app came out ad-hoc signed."
+              exit 1
+            fi
+            if ! grep -q '^Authority=' <<< "${DETAILS}"; then
+              echo "::error::Signing secrets are set, but the app has no signing authority."
+              exit 1
+            fi
+            echo "Signed with the release certificate."
+          else
+            echo "Ad-hoc signed (no signing secrets configured)."
+          fi
+          # This line must be identical on every signed release. If it changes, macOS treats the
+          # update as a different app and users have to grant permissions again.
+          echo "Designated requirement:"
+          codesign -d -r- build/Benson.app 2>&1 | grep -v '^Executable=' || true
+
+      - name: Remove signing keychain
+        if: always()
+        env:
+          KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+        run: |
+          set -uo pipefail
+          if [ -n "${KEYCHAIN:-}" ]; then
+            if [ -s "${RUNNER_TEMP}/benson-original-keychains.txt" ]; then
+              ORIGINAL_KEYCHAINS=()
+              while IFS= read -r line; do
+                [ -n "${line}" ] && ORIGINAL_KEYCHAINS+=("${line}")
+              done < "${RUNNER_TEMP}/benson-original-keychains.txt"
+              if [ "${#ORIGINAL_KEYCHAINS[@]}" -gt 0 ]; then
+                security list-keychains -d user -s "${ORIGINAL_KEYCHAINS[@]}" || true
+              fi
+            fi
+            security delete-keychain "${KEYCHAIN}" > /dev/null 2>&1 || true
+          fi
+          rm -f "${RUNNER_TEMP}/benson-signing.p12" "${RUNNER_TEMP}/benson-signing-cert.pem" \
+            "${RUNNER_TEMP}/benson-sign-probe" "${RUNNER_TEMP}/benson-probe.log" \
+            "${RUNNER_TEMP}/benson-verify.log" "${RUNNER_TEMP}/benson-original-keychains.txt"
 
       - name: Package release archive & checksums
         run: |

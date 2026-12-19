@@ -154,7 +154,24 @@ for helper in "${HELPERS_DIR}"/darian-*(N); do
 done
 
 codesign "${SIGN_ARGS[@]}" "${APP_DIR}"
-codesign --verify --strict --deep "${APP_DIR}"
+
+# Verify the seal. A self-signed release certificate (scripts/make_signing_cert.sh) can be reported
+# as "not trusted" on a machine that has never seen it, even though the signature is intact and the
+# designated requirement is stable. Only that one finding is tolerated, and only when the caller
+# asks for it (the release workflow does, after probing the certificate).
+VERIFY_LOG="$(mktemp "${TMPDIR:-/tmp}/benson-verify.XXXXXX")"
+if ! codesign --verify --strict --deep "${APP_DIR}" > "${VERIFY_LOG}" 2>&1; then
+  if [[ "${BENSON_ALLOW_UNTRUSTED_SIGNER:-0}" == "1" && "${SIGN_IDENTITY}" != "-" ]] \
+     && grep -q "CSSMERR_TP_NOT_TRUSTED" "${VERIFY_LOG}"; then
+    echo "warning: signature is intact, but the signing certificate is not trusted on this machine."
+  else
+    cat "${VERIFY_LOG}" >&2
+    rm -f "${VERIFY_LOG}"
+    echo "Signature verification failed for ${APP_DIR}" >&2
+    exit 1
+  fi
+fi
+rm -f "${VERIFY_LOG}"
 
 echo "Built & verified: ${APP_DIR}"
 ls -lh "${MACOS_DIR}/${APP_NAME}"
