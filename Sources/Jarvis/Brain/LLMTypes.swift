@@ -521,7 +521,17 @@ public struct LLMTokenUsage: Sendable, Equatable {
     public let cachedReadTokens: Int
     public let cacheWriteTokens: Int
     public let outputTokens: Int
+    /// Reported charge when available, otherwise a token-based estimate.
     public let estimatedUSD: Double
+
+    static func openRouterCost(in usage: [String: Any], endpointURL: URL?) -> Double? {
+        guard endpointURL?.scheme?.lowercased() == "https",
+              endpointURL?.host?.lowercased() == "openrouter.ai",
+              let cost = usage["cost"] as? NSNumber,
+              CFGetTypeID(cost) != CFBooleanGetTypeID() else { return nil }
+        let usd = cost.doubleValue
+        return usd.isFinite && usd >= 0 ? usd : nil
+    }
 
     public init(
         inputTokens: Int,

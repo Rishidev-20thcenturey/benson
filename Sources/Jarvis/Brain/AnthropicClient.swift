@@ -265,8 +265,9 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         }
 
         let parsed: (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool, serverWebSearches: Int)
+        let endpointURL = Self.resolvedEndpointURL(from: payload.customBaseURL)
         do {
-            parsed = try parseMessagesAPIResponseDetailed(finalData, modelID: payload.modelID)
+            parsed = try parseMessagesAPIResponseDetailed(finalData, modelID: payload.modelID, endpointURL: endpointURL)
         } catch let pausedError as ServerSearchPausedError {
             guard Self.usesServerWebSearch(payload, options: options) else {
                 throw LLMClientError.invalidResponse(pausedError.message)
@@ -278,7 +279,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
                 throw LLMClientError.httpError(status, errText)
             }
-            parsed = try parseMessagesAPIResponseDetailed(data, modelID: payload.modelID)
+            parsed = try parseMessagesAPIResponseDetailed(data, modelID: payload.modelID, endpointURL: endpointURL)
         }
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
@@ -436,6 +437,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         var cacheWrite = 0
         var outputTokens = 0
         var sawUsage = false
+        var reportedUSD: Double?
 
         func handleSSEPayload(_ data: Data) throws {
             guard let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -502,6 +504,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             case "message_delta":
                 if let u = event["usage"] as? [String: Any] {
                     sawUsage = true
+                    // Only a completed message's usage can represent the full charge.
+                    reportedUSD = LLMTokenUsage.openRouterCost(in: u, endpointURL: req.url)
                     if let inp = (u["input_tokens"] as? NSNumber)?.intValue {
                         uncachedIn = inp
                     }
@@ -584,7 +588,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             cachedReadTokens: cacheRead,
             cacheWriteTokens: cacheWrite,
             outputTokens: outputTokens,
-            estimatedUSD: JarvisPrompts.estimateCostUSD(
+            estimatedUSD: reportedUSD ?? JarvisPrompts.estimateCostUSD(
                 modelID: payload.modelID,
                 uncachedInput: uncachedIn,
                 cachedRead: cacheRead,
@@ -798,7 +802,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
 
     func parseMessagesAPIResponseDetailed(
         _ data: Data,
-        modelID: String
+        modelID: String,
+        endpointURL: URL? = nil
     ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool, serverWebSearches: Int) {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LLMClientError.invalidResponse("Missing content blocks in Anthropic response")
@@ -816,7 +821,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         let searchResultBlocks = content.filter { ($0["type"] as? String) == "web_search_tool_result" }.count
         let serverWebSearches = max(usageSearches, max(serverToolBlocks, searchResultBlocks))
 
-        let usage = Self.parseUsage(from: root, modelID: modelID, serverWebSearches: serverWebSearches)
+        let usage = Self.parseUsage(from: root, modelID: modelID, serverWebSearches: serverWebSearches, endpointURL: endpointURL)
 
         for block in content {
             if (block["type"] as? String) == "tool_use",
@@ -851,7 +856,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         throw LLMClientError.invalidResponse("No tool_use or text block found")
     }
 
-    private static func parseUsage(from root: [String: Any], modelID: String, serverWebSearches: Int = 0) -> LLMTokenUsage? {
+    private static func parseUsage(from root: [String: Any], modelID: String, serverWebSearches: Int, endpointURL: URL?) -> LLMTokenUsage? {
         guard let u = root["usage"] as? [String: Any] else { return nil }
         let uncachedIn = (u["input_tokens"] as? NSNumber)?.intValue ?? 0
         let cacheRead = (u["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0
@@ -859,7 +864,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         let output = (u["output_tokens"] as? NSNumber)?.intValue ?? 0
         let usageSearches = ((u["server_tool_use"] as? [String: Any])?["web_search_requests"] as? NSNumber)?.intValue ?? 0
         let searches = max(usageSearches, serverWebSearches)
-        let usd = JarvisPrompts.estimateCostUSD(
+        let usd = LLMTokenUsage.openRouterCost(in: u, endpointURL: endpointURL) ?? JarvisPrompts.estimateCostUSD(
             modelID: modelID,
             uncachedInput: uncachedIn,
             cachedRead: cacheRead,

@@ -169,7 +169,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let parsed = try parseChatCompletionsResponse(
             finalData,
             modelID: payload.modelID,
-            isLocalEndpoint: isLocal
+            isLocalEndpoint: isLocal,
+            endpointURL: endpointURL
         )
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
@@ -287,7 +288,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 throw streamErr
             }
 
-            if let u = Self.parseUsage(from: root, modelID: payload.modelID, isLocalEndpoint: isLocal) {
+            if let u = Self.parseUsage(from: root, modelID: payload.modelID, isLocalEndpoint: isLocal, endpointURL: endpointURL) {
                 usage = u
             }
 
@@ -528,7 +529,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
     public func parseChatCompletionsResponse(
         _ data: Data,
         modelID: String,
-        isLocalEndpoint: Bool = false
+        isLocalEndpoint: Bool = false,
+        endpointURL: URL? = nil
     ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
@@ -536,7 +538,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             throw LLMClientError.invalidResponse("Missing choices[0].message in Chat Completions response")
         }
 
-        let usage = Self.parseUsage(from: root, modelID: modelID, isLocalEndpoint: isLocalEndpoint)
+        let usage = Self.parseUsage(from: root, modelID: modelID, isLocalEndpoint: isLocalEndpoint, endpointURL: endpointURL)
 
         if let toolCalls = message["tool_calls"] as? [[String: Any]] {
             for tc in toolCalls {
@@ -566,7 +568,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
     private static func parseUsage(
         from root: [String: Any],
         modelID: String,
-        isLocalEndpoint: Bool
+        isLocalEndpoint: Bool,
+        endpointURL: URL?
     ) -> LLMTokenUsage? {
         guard let u = root["usage"] as? [String: Any] else { return nil }
         let totalIn = (u["prompt_tokens"] as? NSNumber)?.intValue ?? 0
@@ -574,7 +577,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let cachedRead = (details?["cached_tokens"] as? NSNumber)?.intValue ?? 0
         let uncachedIn = max(0, totalIn - cachedRead)
         let output = (u["completion_tokens"] as? NSNumber)?.intValue ?? 0
-        let usd = JarvisPrompts.estimateCostUSD(
+        let usd = LLMTokenUsage.openRouterCost(in: u, endpointURL: endpointURL) ?? JarvisPrompts.estimateCostUSD(
             modelID: modelID,
             uncachedInput: uncachedIn,
             cachedRead: cachedRead,
