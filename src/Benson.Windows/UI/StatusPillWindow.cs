@@ -31,7 +31,8 @@ public sealed class StatusPillWindow : Wpf.Window, IDisposable
     public const double PillWindowWidth = 368.0;
     public const double TypingWindowWidth = 492.0;
 
-    private const double ReadyBarWidth = 276.0;
+    /// <summary>Width of the resting and working bar. The reply card uses the same width.</summary>
+    internal const double ReadyBarWidth = 276.0;
     private const double TypingBarWidth = 456.0;
     private const double CompactBarHeight = 36.0;
     private const double TypingBarHeight = 46.0;

@@ -206,6 +206,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
     private readonly WpfControls.CheckBox _launchAtLoginToggle;
     private readonly WpfControls.TextBlock _launchAtLoginSubtitle;
     private readonly WpfControls.ComboBox _cmdBarHotkeyCombo;
+    private readonly WpfControls.CheckBox _alwaysShowCommandBarToggle;
     private readonly WpfControls.ComboBox _abortHotkeyCombo;
     private readonly WpfControls.CheckBox _systemAudioEarToggle;
     private readonly WpfControls.Grid _systemAudioBufferRow;
@@ -367,7 +368,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             out _confirmRiskyToggle, out _confirmSendsToggle, out _guardLinksToggle,
             out _stealthToggle, out _pillPlacementCombo,
             out _launchAtLoginToggle, out _launchAtLoginSubtitle,
-            out _cmdBarHotkeyCombo, out _abortHotkeyCombo,
+            out _cmdBarHotkeyCombo, out _alwaysShowCommandBarToggle, out _abortHotkeyCombo,
             out _systemAudioEarToggle, out _systemAudioBufferRow,
             out _memorySubtitleText, out _copyMcpBtn, out _copyDiagnosticsBtn,
             out _footerInfoText, out _reset30dBtn, out _clearLogBtn,
@@ -937,6 +938,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
             SelectComboByTag(_pillPlacementCombo, StatusPillPolicy.ParsePlacement(_appState.StatusPillPlacement));
             _launchAtLoginToggle.IsChecked = ReadLaunchAtLogin();
             SelectComboByTag(_cmdBarHotkeyCombo, _appState.CommandBarHotkey);
+            _alwaysShowCommandBarToggle.IsChecked = _appState.AlwaysShowCommandBar;
             SelectComboByTag(_abortHotkeyCombo, _appState.AbortHotkey);
 
             _systemAudioEarToggle.IsChecked = _appState.EnableSystemAudioEar;
@@ -1904,6 +1906,7 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         out WpfControls.CheckBox launchAtLoginToggle,
         out WpfControls.TextBlock launchAtLoginSubtitle,
         out WpfControls.ComboBox cmdBarHkCombo,
+        out WpfControls.CheckBox alwaysShowCommandBarToggle,
         out WpfControls.ComboBox abortHkCombo,
         out WpfControls.CheckBox sysAudioToggle,
         out WpfControls.Grid sysAudioBufRow,
@@ -2261,6 +2264,15 @@ public sealed class SettingsWindow : Wpf.Window, IDisposable
         cmdBarHkCombo = cbHk;
         cbHkRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
         sysBody.Children.Add(cbHkRow);
+
+        var (ascRow, ascCb, _) = MakeToggleRow(
+            "Always show command bar",
+            "Keeps the \"Ask Benson...\" bar at the top of the screen while Benson is idle. Click it or press the Command Bar shortcut to type.",
+            _appState.AlwaysShowCommandBar,
+            on => { if (!_isSyncing) _appState.AlwaysShowCommandBar = on; });
+        alwaysShowCommandBarToggle = ascCb;
+        ascRow.Margin = new Wpf.Thickness(0, 0, 0, 6);
+        sysBody.Children.Add(ascRow);
 
         var (abHkRow, abHk) = MakeLabeledCombo("Abort Hotkey", Enum.GetValues<AbortHotkey>().Select(h => ((object)h, h.DisplayName())), v => { if (!_isSyncing) _appState.AbortHotkey = (AbortHotkey)v; });
         abortHkCombo = abHk;

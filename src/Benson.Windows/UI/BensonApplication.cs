@@ -57,7 +57,6 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
     private readonly StatusPillWindow _statusPill;
     private readonly HudOverlayManager _hud;
-    private readonly CommandBarWindow _commandBar;
     private readonly SettingsWindow _settings;
     private readonly TrayIconManager _tray;
     private OnboardingWindow? _onboarding;
@@ -166,20 +165,19 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             },
             onResolveConfirmation: (approved, allowSession) =>
                 _safety.ResolveConfirmation(approved, allowSession, p => _state.PendingConfirmation = p, _tts.Stop),
-            onResumeFromPause: () => _orchestrator.ResumeFromUserPause());
-
-        _hud = new HudOverlayManager(_state, _guide, _dispatcher);
-
-        _commandBar = new CommandBarWindow(
-            hasRunningTask: () => _orchestrator.HasRunningTask,
-            onSubmit: cmd =>
+            onResumeFromPause: () => _orchestrator.ResumeFromUserPause(),
+            // Typing happens inside the top bar itself, as on the Mac.
+            onSubmitCommand: cmd =>
             {
                 _wakeStt.CancelPendingCaptureForExternalCommand();
                 _orchestrator.HandleUserCommand(cmd, fromOpenSession: false);
             },
-            onSteer: note => _orchestrator.InjectSteeringNote(note, fromOpenSession: false),
+            onSteerCommand: note => _orchestrator.InjectSteeringNote(note, fromOpenSession: false),
             onVoiceTap: () => _wakeStt.TriggerManualListen(),
-            onShowCue: () => _cues.Play(SoundCue.Wake));
+            onEndOpenSession: () => _wakeStt.EndOpenSessionNow(),
+            onTypingShownCue: () => _cues.Play(SoundCue.Wake));
+
+        _hud = new HudOverlayManager(_state, _guide, _dispatcher);
 
         _settings = new SettingsWindow(
             _state,
@@ -189,7 +187,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             _tts,
             _vision,
             isEarlybirdAvailable: () => EarlybirdLocalStt.IsAvailableOnDisk(),
-            onOpenCommandBar: () => _commandBar.ShowBar(),
+            onOpenCommandBar: () => _statusPill.EnterTypingMode(),
             onToggleWakeListening: enabled =>
             {
                 CancelUnlockRetry();
@@ -227,7 +225,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             onShowCommandBar: () =>
             {
                 _settings.HideWindow();
-                _commandBar.ShowBar();
+                _statusPill.EnterTypingMode();
             },
             onEmergencyStop: () => _orchestrator.EmergencyStop(),
             onNewSession: () =>
@@ -552,7 +550,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
                 HasRunningTask: _orchestrator.HasRunningTask,
                 HasPendingConfirmation: _state.PendingConfirmation is not null,
                 IsSpeaking: _tts.IsSpeaking,
-                IsCommandBarVisible: _commandBar.IsVisible,
+                IsCommandBarVisible: _statusPill.IsTypingMode,
                 IsGuideActive: _guide.IsActive,
                 IsRecording: _recorder.IsRecording || (_recorder.CountdownSeconds ?? 0) > 0,
                 IsReplyStreaming: _state.IsReplyStreaming,
@@ -560,12 +558,12 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
             if (!KeyboardAbortPolicy.ShouldAct(activity))
                 return;
 
-            _commandBar.HideBar(restoreFocus: false);
+            _statusPill.ExitTypingMode(restoreFocus: false);
             _orchestrator.EmergencyStop();
         });
     }
 
-    private void OnManualWakeHotkey() => _commandBar.Toggle();
+    private void OnManualWakeHotkey() => _statusPill.ToggleTypingMode();
     private void OnHumanMouseOverride() => _orchestrator.PauseForUserTakeover();
     private void OnCursorGlideFrame(PointD pt) => _state.ShowAgentCursor(pt, autoHideAfter: 0.70);
     private void OnPushToTalkDown() => _wakeStt.BeginPushToTalkCapture();
@@ -1121,7 +1119,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
 
     public void CloseSettingsPopover() => _settings.HideWindow();
 
-    public void RecordCommandHistory(string command) => _commandBar.RecordHistory(command);
+    public void RecordCommandHistory(string command) => _statusPill.RecordCommandHistory(command);
 
     public Task<T> WithStatusPillDodgeAsync<T>(PointD globalPoint, Func<Task<T>> action) =>
         _statusPill.WithTemporaryDodgeAsync(globalPoint, action);
@@ -1161,7 +1159,7 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         });
     }
 
-    public void ToggleCommandBar() => _commandBar.Toggle();
+    public void ToggleCommandBar() => _statusPill.ToggleTypingMode();
 
     public void RequestQuit() => RunOnUiThread(() => _ = ShutdownAsync());
 
@@ -1243,7 +1241,6 @@ public sealed class BensonApplication : IOverlayHost, IDisposable
         try { _ = _parakeet.UnloadFromMemoryAsync(); } catch { }
 
         try { _tray.Dispose(); } catch { }
-        try { _commandBar.Dispose(); } catch { }
         try { _statusPill.HideImmediately(); _statusPill.Dispose(); } catch { }
         try { _hud.Dispose(); } catch { }
         try { _onboarding?.Close(); _onboarding = null; } catch { }

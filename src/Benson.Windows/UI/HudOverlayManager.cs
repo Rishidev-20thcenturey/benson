@@ -25,7 +25,11 @@ namespace Benson.Windows.UI;
 public sealed class HudOverlayManager : IDisposable
 {
     private const double ReplyShadowPad = 18.0;
-    private const double MaxReplyCardWidth = 350.0;
+    /// <summary>
+    /// The reply card is always the top bar's width: it no longer hugs short replies or widens as text
+    /// streams in.
+    /// </summary>
+    private const double MaxReplyCardWidth = StatusPillWindow.ReadyBarWidth;
     private const double MaxReplyCardHeight = 360.0;
 
     private readonly AppState _appState;
@@ -343,7 +347,7 @@ public sealed class HudOverlayManager : IDisposable
 
         _replyCard.SetText(currentReply, useLightSurface, isStreaming);
         _replyCard.Root.Measure(new Wpf.Size(MaxReplyCardWidth, MaxReplyCardHeight));
-        double cardW = Math.Clamp(_replyCard.Root.DesiredSize.Width, 64.0, MaxReplyCardWidth);
+        double cardW = MaxReplyCardWidth;
         double cardH = Math.Clamp(_replyCard.Root.DesiredSize.Height, 36.0, MaxReplyCardHeight);
 
         var (localLeft, localTop) = ClampedReplyTopLeft(screen, drawings, anchor, avoidRect, cardW, cardH, statusActive && screen.IsPrimary, hasPip && screen.IsPrimary);
@@ -463,7 +467,8 @@ public sealed class HudOverlayManager : IDisposable
         double minX = waLeft + sidePad;
         double maxX = Math.Max(minX, waRight - sidePad - cardW);
         double maxY = Math.Max(waTop + 16.0, waBottom - 16.0 - cardH);
-        double pillSafeTop = Math.Min(maxY, waTop + (statusActive ? (hasPip ? 236.0 : 86.0) : 16.0));
+        // The top bar ends 46 DIP below the top of the screen; leave a 10 DIP gap under it.
+        double pillSafeTop = Math.Min(maxY, waTop + (statusActive ? (hasPip ? 236.0 : 56.0) : 16.0));
         double pillLeft = screen.DipBounds.Width * 0.5 - 200.0;
         double pillRight = screen.DipBounds.Width * 0.5 + 200.0;
 
@@ -561,9 +566,12 @@ public sealed class HudOverlayManager : IDisposable
         }
     }
 
+    /// <summary>True while the top bar is on screen, so the reply card sits below it instead of over it.</summary>
     private bool IsStatusWidgetActive()
     {
-        return _appState.Phase is JarvisPhase.Listening or JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming
+        return _appState.AlwaysShowCommandBar
+               || (_appState.IsSessionAwake && _appState.IsWakeListeningEnabled && !_appState.IsListeningPausedForLock)
+               || _appState.Phase is JarvisPhase.Listening or JarvisPhase.Thinking or JarvisPhase.Acting or JarvisPhase.Confirming
                || _appState.IsScreenRecording
                || (_appState.ScreenRecordingCountdown ?? 0) > 0
                || _appState.CanUndoLastTask
@@ -1365,7 +1373,7 @@ public sealed class HudOverlayManager : IDisposable
                 borderThickness: 0.85,
                 padding: new Wpf.Thickness(16, 12, 16, 12),
                 effect: WpfHelpers.MakeShadow(blurRadius: 16, shadowDepth: 6, opacity: 0.34));
-            Root.MaxWidth = MaxReplyCardWidth;
+            Root.Width = MaxReplyCardWidth;
             Root.MaxHeight = MaxReplyCardHeight;
             Root.MouseEnter += (_, _) =>
             {
