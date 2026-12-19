@@ -433,9 +433,9 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         bool isLocal = false,
         bool acceptSse = false)
     {
-        string json = BuildRequestJson(
-            payload, forceToolChoice, includeReasoningEffort, isLocal, stream: acceptSse, includeThinkingToggle: includeThinkingToggle);
-        return CreateRequest(endpointUri, payload.ApiKey, json, acceptSse);
+        HttpContent body = LlmNetworking.CreateSortedJsonContent(BuildRequestNode(
+            payload, forceToolChoice, includeReasoningEffort, isLocal, stream: acceptSse, includeThinkingToggle: includeThinkingToggle));
+        return CreateRequest(endpointUri, payload.ApiKey, body, acceptSse);
     }
 
     /// <summary>
@@ -447,7 +447,17 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         bool includeReasoningEffort = true,
         bool isLocal = false,
         bool stream = false,
-        bool includeThinkingToggle = true)
+        bool includeThinkingToggle = true) =>
+        LlmNetworking.SerializeSortedJson(BuildRequestNode(
+            payload, forceToolChoice, includeReasoningEffort, isLocal, stream, includeThinkingToggle));
+
+    private static JsonObject BuildRequestNode(
+        LLMRequestPayload payload,
+        bool forceToolChoice,
+        bool includeReasoningEffort,
+        bool isLocal,
+        bool stream,
+        bool includeThinkingToggle)
     {
         var apiMessages = new JsonArray
         {
@@ -540,7 +550,7 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         if (stream)
             root["stream"] = true;
 
-        return LlmNetworking.SerializeSortedJson(root);
+        return root;
     }
 
     /// <summary>
@@ -623,13 +633,13 @@ public sealed class CustomOpenAIClient : IJarvisLLMClient
         return (body, status);
     }
 
-    private static HttpRequestMessage CreateRequest(Uri endpointUri, string apiKey, string json, bool acceptSse)
+    private static HttpRequestMessage CreateRequest(Uri endpointUri, string apiKey, HttpContent body, bool acceptSse)
     {
         var req = new HttpRequestMessage(HttpMethod.Post, endpointUri)
         {
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
-            Content = LlmNetworking.CreateJsonContent(json)
+            Content = body
         };
         // Never transmit Authorization headers over plaintext HTTP, even to localhost.
         if (!string.IsNullOrEmpty(apiKey) && endpointUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))

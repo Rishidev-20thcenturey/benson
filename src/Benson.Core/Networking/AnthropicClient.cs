@@ -735,8 +735,8 @@ public sealed class AnthropicClient : IJarvisLLMClient
     {
         var bodyNode = BuildRequestNode(payload, options, stream);
         string? beta = BetaHeaderValue(bodyNode);
-        string json = LlmNetworking.SerializeSortedJson(bodyNode);
-        return CreateRequest(payload.ApiKey, json, payload.CustomBaseUrl, acceptSse: stream, betaHeader: beta);
+        HttpContent body = LlmNetworking.CreateSortedJsonContent(bodyNode);
+        return CreateRequest(payload.ApiKey, body, payload.CustomBaseUrl, acceptSse: stream, betaHeader: beta);
     }
 
     /// <summary>
@@ -1173,7 +1173,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
 
     private static HttpRequestMessage CreateRequest(
         string apiKey,
-        string json,
+        HttpContent body,
         string? customBaseUrl,
         bool acceptSse,
         string? betaHeader)
@@ -1185,7 +1185,7 @@ public sealed class AnthropicClient : IJarvisLLMClient
         {
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
-            Content = LlmNetworking.CreateJsonContent(json)
+            Content = body
         };
 
         bool isCustom = !string.IsNullOrWhiteSpace(customBaseUrl);

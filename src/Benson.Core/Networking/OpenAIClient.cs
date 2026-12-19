@@ -208,7 +208,31 @@ public sealed class OpenAIClient : IJarvisLLMClient
         string? effortOverride = null,
         bool stream = false,
         bool fastMode = false,
+        string? imageDetailOverride = null) =>
+        LlmNetworking.SerializeSortedJson(BuildRequestNode(payload, effortOverride, stream, fastMode, imageDetailOverride));
+
+    /// <summary>
+    /// Builds the complete <see cref="HttpRequestMessage"/> (endpoint, bearer auth, and the JSON body of
+    /// <see cref="BuildRequestJson"/> sent as UTF-8 without an intermediate string).
+    /// </summary>
+    public static HttpRequestMessage BuildHttpRequest(
+        LLMRequestPayload payload,
+        string? effortOverride = null,
+        bool stream = false,
+        bool fastMode = false,
         string? imageDetailOverride = null)
+    {
+        HttpContent body = LlmNetworking.CreateSortedJsonContent(
+            BuildRequestNode(payload, effortOverride, stream, fastMode, imageDetailOverride));
+        return CreateRequest(payload.ApiKey, body, acceptSse: stream);
+    }
+
+    private static JsonObject BuildRequestNode(
+        LLMRequestPayload payload,
+        string? effortOverride,
+        bool stream,
+        bool fastMode,
+        string? imageDetailOverride)
     {
         string imageDetail = string.IsNullOrWhiteSpace(imageDetailOverride) ? DefaultImageDetail : imageDetailOverride;
         var inputItems = new JsonArray();
@@ -291,7 +315,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         if (fastMode)
             root["service_tier"] = "fast";
 
-        return LlmNetworking.SerializeSortedJson(root);
+        return root;
     }
 
     /// <summary>
@@ -464,8 +488,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         bool fastMode,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, effortOverride, stream: false, fastMode: fastMode, imageDetailOverride: imageDetailOverride);
-        using var req = CreateRequest(payload.ApiKey, json, acceptSse: false);
+        using var req = BuildHttpRequest(payload, effortOverride, stream: false, fastMode: fastMode, imageDetailOverride: imageDetailOverride);
         using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         LlmRetryContext.Record(resp);
         int status = (int)resp.StatusCode;
@@ -486,8 +509,7 @@ public sealed class OpenAIClient : IJarvisLLMClient
         Action<bool>? onIgnoreKnown,
         CancellationToken ct)
     {
-        string json = BuildRequestJson(payload, effortOverride, stream: true, fastMode: fastMode, imageDetailOverride: imageDetailOverride);
-        using var req = CreateRequest(payload.ApiKey, json, acceptSse: true);
+        using var req = BuildHttpRequest(payload, effortOverride, stream: true, fastMode: fastMode, imageDetailOverride: imageDetailOverride);
         using var resp = await _streamClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         LlmRetryContext.Record(resp);
         int status = (int)resp.StatusCode;
@@ -725,13 +747,13 @@ public sealed class OpenAIClient : IJarvisLLMClient
         };
     }
 
-    private static HttpRequestMessage CreateRequest(string apiKey, string json, bool acceptSse)
+    private static HttpRequestMessage CreateRequest(string apiKey, HttpContent body, bool acceptSse)
     {
         var req = new HttpRequestMessage(HttpMethod.Post, EndpointUri)
         {
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
-            Content = LlmNetworking.CreateJsonContent(json)
+            Content = body
         };
         req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {apiKey}");
         if (acceptSse)

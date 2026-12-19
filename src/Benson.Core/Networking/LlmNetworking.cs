@@ -230,7 +230,30 @@ public static class LlmNetworking
     /// Serializes a <see cref="JsonNode"/> with all object keys sorted deterministically
     /// (<see cref="StringComparer.Ordinal"/>) and relaxed escaping so provider prompt-cache prefixes stay byte-identical.
     /// </summary>
-    public static string SerializeSortedJson(JsonNode? node)
+    public static string SerializeSortedJson(JsonNode? node) =>
+        Encoding.UTF8.GetString(WriteSortedJsonUtf8(node).WrittenSpan);
+
+    /// <summary>
+    /// Request body for <paramref name="node"/> serialized as in <see cref="SerializeSortedJson"/>. The bytes on the
+    /// wire and the content headers are the same as a <see cref="StringContent"/> built from that string, but the
+    /// writer's UTF-8 output is sent as it is instead of being decoded to a string and encoded again. With
+    /// screenshots in the history that saves two copies of a body that can be several megabytes on every request.
+    /// </summary>
+    public static HttpContent CreateSortedJsonContent(JsonNode? node)
+    {
+        ReadOnlyMemory<byte> utf8 = WriteSortedJsonUtf8(node).WrittenMemory;
+
+        // The writer only emits valid UTF-8. If it ever did not, the string round trip used before would have
+        // replaced the bad bytes with U+FFFD, so take that path to keep the bytes exactly as they were.
+        if (!System.Text.Unicode.Utf8.IsValid(utf8.Span))
+            return CreateJsonContent(Encoding.UTF8.GetString(utf8.Span));
+
+        var content = new ReadOnlyMemoryContent(utf8);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json", Encoding.UTF8.WebName);
+        return content;
+    }
+
+    private static ArrayBufferWriter<byte> WriteSortedJsonUtf8(JsonNode? node)
     {
         var buffer = new ArrayBufferWriter<byte>(1024);
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
@@ -241,7 +264,7 @@ public static class LlmNetworking
         {
             WriteSortedNode(writer, node);
         }
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        return buffer;
     }
 
     private static void WriteSortedNode(Utf8JsonWriter writer, JsonNode? node)
