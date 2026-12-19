@@ -2,6 +2,7 @@ using System.Text.Json;
 using Benson.Core.Abstractions;
 using Benson.Core.Audio;
 using Benson.Core.Brain;
+using Benson.Core.Browser;
 using Benson.Core.Models;
 using Benson.Core.Networking;
 using Benson.Core.Security;
@@ -317,6 +318,30 @@ public sealed class OrchestratorUpgradeTests
         SimpleEffortLevel effort = ReasoningEffortLevel.Medium.ToSimpleEffort();
         Assert.That(effort, Is.EqualTo(SimpleEffortLevel.Balanced));
         Assert.That(DiagnosticsReport.TrayAccessibilityLabel(JarvisPhase.Paused, true), Is.EqualTo("Benson, paused"));
+
+        // Windows Store / MSIX AUMID allowlist and matching (WhatsApp, Outlook (new), Spotify).
+        Assert.That(BrowserUrlHelpers.TryValidateStoreAppUserModelId("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", out var waAumid), Is.True);
+        Assert.That(waAumid, Is.EqualTo("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"));
+        Assert.That(BrowserUrlHelpers.TryValidateStoreAppUserModelId(@"C:\Windows\System32\cmd.exe", out string badAumid), Is.False);
+        Assert.That(BrowserUrlHelpers.TryValidateStoreAppUserModelId("5319275A.WhatsAppDesktop!App & calc.exe", out badAumid), Is.False);
+        Assert.That(BrowserUrlHelpers.TryValidateStoreAppUserModelId("../evil!App", out badAumid), Is.False);
+        Assert.That(badAumid, Is.Empty);
+
+        (string Name, string Path)[] storeItems =
+        [
+            ("WhatsApp", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"),
+            ("Outlook (new)", "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"),
+            ("Spotify", "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            ("Uninstall WhatsApp", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!Uninstall"),
+            ("Fake Bad", "bad & cmd!App")
+        ];
+        var waMatch = BrowserUrlHelpers.SelectBestStoreAppAumid(storeItems, "whatsapp", "WhatsApp");
+        Assert.That(waMatch?.Aumid, Is.EqualTo("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"));
+        var outlookMatch = BrowserUrlHelpers.SelectBestStoreAppAumid(storeItems, "outlook", "Microsoft Outlook");
+        Assert.That(outlookMatch?.Aumid, Is.EqualTo("Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"));
+        var spotifyMatch = BrowserUrlHelpers.SelectBestStoreAppAumid(storeItems, "spotify", "Spotify");
+        Assert.That(spotifyMatch?.Aumid, Is.EqualTo("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+        Assert.That(BrowserUrlHelpers.SelectBestStoreAppAumid(storeItems, "Fake Bad", "Fake Bad"), Is.Null);
     }
 
     private sealed class StubAccessibilityEngine : IAccessibilityEngine

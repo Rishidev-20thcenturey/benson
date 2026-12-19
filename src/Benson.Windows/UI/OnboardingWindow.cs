@@ -923,7 +923,7 @@ internal sealed class OnboardingWindow : Wpf.Window
         grid.Children.Add(stack);
 
         var footerStack = new WpfControls.StackPanel();
-        _voicePrimaryBtn = MakePrimaryPill("Finish & Download in Background", OnVoicePrimaryClicked, highlighted: true);
+        _voicePrimaryBtn = MakePrimaryPill("Download Voice Pack", OnVoicePrimaryClicked, highlighted: true);
         Action? backAction = _initialStep == 0 ? () => GoTo(1) : null;
         footerStack.Children.Add(MakeFooterRow(backAction, _voicePrimaryBtn, out _voiceBackBtn));
 
@@ -1025,11 +1025,12 @@ internal sealed class OnboardingWindow : Wpf.Window
             _voicePrimaryBtn.Content = ready
                 ? "Finish Setup"
                 : busy
-                    ? "Finish (Continue in Background)"
-                    : "Finish & Download in Background";
-            _voicePrimaryBtn.IsEnabled = keyOk;
-            _voicePrimaryBtn.Background = keyOk ? PrimaryBgBrush : MutedBgBrush;
-            _voicePrimaryBtn.Foreground = keyOk ? PrimaryFgBrush : MutedFgBrush;
+                    ? "Downloading Voice Pack\u2026"
+                    : (_downloadFailed ? "Retry Voice Pack Download" : "Download Voice Pack");
+            bool canClick = keyOk && !busy;
+            _voicePrimaryBtn.IsEnabled = canClick;
+            _voicePrimaryBtn.Background = canClick ? PrimaryBgBrush : MutedBgBrush;
+            _voicePrimaryBtn.Foreground = canClick ? PrimaryFgBrush : MutedFgBrush;
         }
 
         if (_voiceBackBtn is not null) _voiceBackBtn.IsEnabled = !busy;
@@ -1037,33 +1038,18 @@ internal sealed class OnboardingWindow : Wpf.Window
         foreach (var b in _parakeetChoiceBtns) b.IsEnabled = !busy;
         if (_voiceFallbackBtn is not null)
         {
-            _voiceFallbackBtn.Visibility = !ready && !busy && keyOk
-                ? Wpf.Visibility.Visible
-                : Wpf.Visibility.Collapsed;
+            _voiceFallbackBtn.Visibility = Wpf.Visibility.Collapsed;
         }
     }
 
     private void OnVoicePrimaryClicked()
     {
-        if (!SaveVoicePreferencesAndMarkCompleted())
+        if (AreRequiredModelsInstalled())
         {
+            CompleteVoiceSetup(fallbackOffline: false);
             return;
         }
-
-        if (!AreRequiredModelsInstalled())
-        {
-            BackgroundVoiceDownloadRequested = true;
-            if (_onStartBackgroundVoiceDownload is not null)
-            {
-                _onStartBackgroundVoiceDownload();
-            }
-            else if (!_isDownloading)
-            {
-                _ = StartVoicePackDownloadFireAndForgetAsync();
-            }
-        }
-
-        GoTo(3);
+        _ = DownloadVoicePackAsync();
     }
 
     private bool SaveVoicePreferencesAndMarkCompleted()

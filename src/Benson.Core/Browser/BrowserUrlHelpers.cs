@@ -456,5 +456,88 @@ public static class BrowserUrlHelpers
         };
     }
 
+    /// <summary>
+    /// Validates a Windows Store / MSIX Application User Model ID (e.g. <c>5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App</c>)
+    /// using a strict character allowlist so it can be passed safely to <c>explorer.exe shell:AppsFolder\&lt;AUMID&gt;</c>.
+    /// </summary>
+    public static bool TryValidateStoreAppUserModelId(string? candidate, out string aumid)
+    {
+        aumid = string.Empty;
+        if (string.IsNullOrWhiteSpace(candidate)) return false;
+        string s = candidate.Trim();
+        if (s.Length < 5 || s.Length > 180) return false;
+        if (s.Contains("..", StringComparison.Ordinal)) return false;
+
+        int bang = s.IndexOf('!');
+        if (bang < 3 || bang >= s.Length - 1 || s.IndexOf('!', bang + 1) >= 0) return false;
+
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '!'))
+                return false;
+        }
+
+        aumid = s;
+        return true;
+    }
+
+    /// <summary>
+    /// Selects the best matching Microsoft Store / MSIX app from enumerated <c>shell:AppsFolder</c> items.
+    /// Prefers exact display-name match, then clean prefix match (e.g. "Outlook (new)"), then package-family fallback.
+    /// </summary>
+    public static (string DisplayName, string Aumid)? SelectBestStoreAppAumid(
+        IEnumerable<(string Name, string Path)> entries,
+        string raw,
+        string canonical)
+    {
+        if (entries is null) return null;
+        string normRaw = (raw ?? string.Empty).Trim().ToLowerInvariant();
+        string normCan = (canonical ?? string.Empty).Trim().ToLowerInvariant();
+        if (normRaw.Length == 0 && normCan.Length == 0) return null;
+
+        string strippedCan = normCan.StartsWith("microsoft ", StringComparison.Ordinal)
+            ? normCan["microsoft ".Length..].Trim()
+            : normCan;
+        string compactTarget = (strippedCan.Length > 0 ? strippedCan : normRaw)
+            .Replace(" ", string.Empty, StringComparison.Ordinal);
+
+        (string DisplayName, string Aumid)? prefixMatch = null;
+        (string DisplayName, string Aumid)? packageMatch = null;
+
+        foreach (var (name, path) in entries)
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            if (!TryValidateStoreAppUserModelId(path, out string aumid)) continue;
+
+            string display = name.Trim();
+            string normName = display.ToLowerInvariant();
+            if (normName.Contains("uninstall", StringComparison.Ordinal)) continue;
+
+            if (normName == normRaw || normName == normCan || (strippedCan.Length > 0 && normName == strippedCan))
+                return (display, aumid);
+
+            if (prefixMatch is null)
+            {
+                bool matchesPrefix =
+                    (normCan.Length >= 3 && (normName.StartsWith(normCan + " ", StringComparison.Ordinal) || normName.StartsWith(normCan + "(", StringComparison.Ordinal))) ||
+                    (strippedCan.Length >= 3 && (normName.StartsWith(strippedCan + " ", StringComparison.Ordinal) || normName.StartsWith(strippedCan + "(", StringComparison.Ordinal))) ||
+                    (normRaw.Length >= 3 && (normName.StartsWith(normRaw + " ", StringComparison.Ordinal) || normName.StartsWith(normRaw + "(", StringComparison.Ordinal)));
+                if (matchesPrefix)
+                    prefixMatch = (display, aumid);
+            }
+
+            if (packageMatch is null && compactTarget.Length >= 5)
+            {
+                int bang = aumid.IndexOf('!');
+                string pkg = bang > 0 ? aumid[..bang].ToLowerInvariant() : aumid.ToLowerInvariant();
+                if (pkg.Contains(compactTarget, StringComparison.Ordinal))
+                    packageMatch = (display, aumid);
+            }
+        }
+
+        return prefixMatch ?? packageMatch;
+    }
+
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];
 }

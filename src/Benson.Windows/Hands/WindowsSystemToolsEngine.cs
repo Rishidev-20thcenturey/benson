@@ -83,6 +83,7 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
     private readonly object _cacheLock = new();
     private (string Name, long ExpiresAt)? _defaultBrowserCache;
     private readonly Dictionary<string, (string Target, long ExpiresAt)> _appPathCache = new(StringComparer.OrdinalIgnoreCase);
+    private (List<(string Name, string Path)> Items, long ExpiresAt)? _storeAppsCache;
     private int _cdpRequestSeq;
     private bool _disposed;
 
@@ -217,6 +218,10 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             string? resolved = ResolveApplicationTarget(raw, canonical);
             if (resolved is null)
             {
+                if (!isRooted && TryLaunchStoreApp(raw, canonical, excluded, out var storeResult))
+                {
+                    return storeResult;
+                }
                 return new ToolExecResult(false, $"Application not found: {canonical}");
             }
 
@@ -1631,6 +1636,21 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
     {
         var exeSet = new HashSet<string>(ExpandExeCandidates(raw, canonical), StringComparer.OrdinalIgnoreCase);
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrEmpty(localAppData))
+        {
+            string windowsApps = Path.Combine(localAppData, "Microsoft", "WindowsApps");
+            if (Directory.Exists(windowsApps))
+            {
+                foreach (string exePath in EnumerateFilesBounded(windowsApps, "*.exe", maxDepth: 0))
+                {
+                    string fileName = Path.GetFileName(exePath);
+                    if (exeSet.Contains(fileName) && IsAllowedTrustedExePath(exePath, out string full))
+                    {
+                        return full;
+                    }
+                }
+            }
+        }
         string[] dirs =
         [
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
@@ -1806,6 +1826,127 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
         }
     }
 
+    private bool TryLaunchStoreApp(
+        string raw,
+        string canonical,
+        IReadOnlySet<string> excluded,
+        out ToolExecResult result)
+    {
+        result = default!;
+        var match = BrowserUrlHelpers.SelectBestStoreAppAumid(GetStoreAppsFolderItems(), raw, canonical);
+        if (match is null) return false;
+
+        var (displayName, aumid) = match.Value;
+        string pkgPrefix = aumid.Split('!')[0];
+        if (PrivacyAppPolicy.IsSystemSecurityOrSelf(displayName) ||
+            PrivacyAppPolicy.IsSystemSecurityOrSelf(pkgPrefix) ||
+            PrivacyAppPolicy.IsPrivacyBlocked(displayName, pkgPrefix, excluded) ||
+            PrivacyAppPolicy.IsPrivacyBlocked(canonical, pkgPrefix, excluded))
+        {
+            result = new ToolExecResult(false, $"Blocked by Privacy Shield: {canonical}");
+            return true;
+        }
+
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string explorerCandidate = string.IsNullOrEmpty(winDir) ? string.Empty : Path.Combine(winDir, "explorer.exe");
+        if (!IsWindowsExplorerPath(explorerCandidate, out string explorerPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = explorerPath,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add($"shell:AppsFolder\\{aumid}");
+            using var proc = Process.Start(psi);
+            result = proc is not null
+                ? new ToolExecResult(true, $"Opened {displayName}")
+                : new ToolExecResult(false, $"Could not open '{canonical}'");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            result = new ToolExecResult(false, $"Could not open '{canonical}': {ex.Message}");
+            return true;
+        }
+    }
+
+    private List<(string Name, string Path)> GetStoreAppsFolderItems()
+    {
+        long now = Environment.TickCount64;
+        lock (_cacheLock)
+        {
+            if (_storeAppsCache is { } cached && now < cached.ExpiresAt)
+            {
+                return cached.Items;
+            }
+        }
+
+        var items = Win32.RunOnSta(() =>
+        {
+            var list = new List<(string Name, string Path)>();
+            object? shellObj = null;
+            object? folderObj = null;
+            object? itemsObj = null;
+            try
+            {
+                var shellType = Type.GetTypeFromProgID("Shell.Application");
+                if (shellType is null) return list;
+                shellObj = Activator.CreateInstance(shellType);
+                if (shellObj is null) return list;
+                folderObj = ((dynamic)shellObj).NameSpace("shell:AppsFolder");
+                if (folderObj is null) return list;
+                itemsObj = ((dynamic)folderObj).Items();
+                if (itemsObj is null) return list;
+                int count = (int)((dynamic)itemsObj).Count;
+                int cap = Math.Min(count, 400);
+                for (int i = 0; i < cap; i++)
+                {
+                    object? itemObj = null;
+                    try
+                    {
+                        itemObj = ((dynamic)itemsObj).Item(i);
+                        if (itemObj is null) continue;
+                        string? name = ((dynamic)itemObj).Name as string;
+                        string? path = ((dynamic)itemObj).Path as string;
+                        if (!string.IsNullOrWhiteSpace(name) &&
+                            BrowserUrlHelpers.TryValidateStoreAppUserModelId(path, out string aumid))
+                        {
+                            list.Add((name.Trim(), aumid));
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        ReleaseComObjectSafe(itemObj);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                ReleaseComObjectSafe(itemsObj);
+                ReleaseComObjectSafe(folderObj);
+                ReleaseComObjectSafe(shellObj);
+            }
+            return list;
+        }, new List<(string Name, string Path)>(), timeoutMs: 2000);
+
+        lock (_cacheLock)
+        {
+            _storeAppsCache = (items, now + AppPathCacheTtlMs);
+        }
+        return items;
+    }
+
     private static List<string> ExpandExeCandidates(string raw, string canonical)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1832,6 +1973,10 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             case "microsoft outlook": Add("outlook"); Add("olk"); break;
             case "microsoft teams": Add("ms-teams"); Add("teams"); break;
             case "windows terminal": Add("wt"); break;
+            case "whatsapp": Add("whatsapp"); break;
+            case "spotify": Add("spotify"); break;
+            case "discord": Add("discord"); break;
+            case "telegram": Add("telegram"); break;
         }
         return [.. set];
     }

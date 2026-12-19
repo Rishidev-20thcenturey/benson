@@ -82,7 +82,12 @@ jobs:
             "dist/release/Benson-${GITHUB_REF_NAME}-win-arm64.zip"
             "dist/release/SHA256SUMS.txt"
           )
-          if [ -f "$NOTES" ]; then
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber
+            if [ -f "$NOTES" ]; then
+              gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES"
+            fi
+          elif [ -f "$NOTES" ]; then
             gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
               --title "$GITHUB_REF_NAME" \
               --notes-file "$NOTES" \

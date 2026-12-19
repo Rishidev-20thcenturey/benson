@@ -447,11 +447,11 @@ public sealed class AppState : INotifyPropertyChanged
 
     /// <summary>
     /// Returns the onboarding step to open automatically on launch (0 = welcome, 2 = voice pack), or null.
+    /// Updaters who already finished onboarding still see Step 2 if their required voice pack is missing.
     /// </summary>
     public static int? AutoPresentOnboardingStep(bool hasCompletedOnboarding, bool needsProvider, bool needsVoicePack)
     {
-        if (hasCompletedOnboarding) return null;
-        if (needsProvider) return 0;
+        if (!hasCompletedOnboarding && needsProvider) return 0;
         if (needsVoicePack) return 2;
         return null;
     }
