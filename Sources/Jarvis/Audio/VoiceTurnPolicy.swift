@@ -425,6 +425,20 @@ public enum OpenMicAddressee {
 
         if requestLeads.contains(where: { rest.hasPrefix($0 + " ") }) { return .addressed }
         if commandVerbs.contains(first) { return .addressed }
+        // Correction lead-ins right before a command ("actually no, click on that video", "wait open that").
+        let correctionLeadIns: Set<String> = ["actually", "no", "nope", "nah", "wait", "sorry", "instead"]
+        var corrIdx = idx
+        while corrIdx < tokens.count - 1, correctionLeadIns.contains(tokens[corrIdx]) || lexicon.leadInWords.contains(tokens[corrIdx]) {
+            corrIdx += 1
+        }
+        if corrIdx > idx {
+            let afterCorr = tokens[corrIdx...].joined(separator: " ") + " "
+            if commandVerbs.contains(tokens[corrIdx])
+                || ["use", "try", "pick", "choose"].contains(tokens[corrIdx])
+                || requestLeads.contains(where: { afterCorr.hasPrefix($0 + " ") }) {
+                return .addressed
+            }
+        }
         // A request buried mid-sentence ("yeah so can you open that") still counts.
         if requestLeads.contains(where: { padded.contains(" " + $0 + " ") }) { return .addressed }
 
@@ -486,8 +500,20 @@ public enum OpenMicAddressee {
             return false
         case .unclear:
             let tokens = words(raw)
-            guard tokens.count <= 8 else { return false }
-            return tokens.contains { correctionCues.contains($0) }
+            if tokens.count <= 8 && tokens.contains(where: { correctionCues.contains($0) }) {
+                return true
+            }
+            // Longer steering corrections that include a title/target ("about actually click on that ... video").
+            let correctionLeadIns: Set<String> = ["actually", "no", "nope", "nah", "wait", "sorry", "instead"]
+            let actionStarters: Set<String> = commandVerbs.union(["use", "try", "pick", "choose"])
+            let scanLimit = min(4, tokens.count)
+            for i in 0..<scanLimit where correctionLeadIns.contains(tokens[i]) {
+                let lookEnd = min(tokens.count, i + 4)
+                for j in (i + 1)..<lookEnd {
+                    if actionStarters.contains(tokens[j]) { return true }
+                }
+            }
+            return false
         }
     }
 

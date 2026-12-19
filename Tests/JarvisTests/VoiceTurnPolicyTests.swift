@@ -210,6 +210,8 @@ final class VoiceTurnPolicyTests: XCTestCase {
         XCTAssertTrue(OpenMicAddressee.allowsSteering("use Safari instead", lexicon: english))
         XCTAssertTrue(OpenMicAddressee.allowsSteering("no the other one", lexicon: english))
         XCTAssertTrue(OpenMicAddressee.allowsSteering("wait", lexicon: english))
+        XCTAssertTrue(OpenMicAddressee.allowsSteering("actually no, click on that video in the top left", lexicon: english))
+        XCTAssertTrue(OpenMicAddressee.allowsSteering("About actually click on that okay, no more thinking tonight video.", lexicon: english))
         XCTAssertFalse(OpenMicAddressee.allowsSteering("I think the pizza is here", lexicon: english))
         XCTAssertFalse(OpenMicAddressee.allowsSteering("the weather looks nice today outside", lexicon: english))
         XCTAssertFalse(OpenMicAddressee.allowsSteering("did you feed the dog", lexicon: english))
