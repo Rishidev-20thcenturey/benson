@@ -46,7 +46,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
     private int _settleHighFpsCount;
     private HashSet<string> _excludedApps = new(StringComparer.OrdinalIgnoreCase);
 
-    private byte[]? _latestBgra;
+    // Newest raw BGRA frame. Readers take it with Share(); the live loop refills only frames nobody took.
+    private readonly FrameBufferSlot _latestFrame = new();
     private int _latestWidth;
     private int _latestHeight;
     private int _latestStride;
@@ -158,7 +159,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
     private void ClearCachedFramesLocked()
     {
-        _latestBgra = null;
+        _latestFrame.Clear();
         _latestWidth = 0;
         _latestHeight = 0;
         _latestStride = 0;
@@ -193,7 +194,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
         lock (_lock)
         {
-            bgra = _latestBgra;
+            bgra = _latestFrame.Share();
             w = _latestWidth;
             h = _latestHeight;
             stride = _latestStride;
@@ -242,7 +243,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         string currentExcludedKey;
         lock (_lock)
         {
-            bgra = _latestBgra;
+            bgra = _latestFrame.Share();
             w = _latestWidth;
             h = _latestHeight;
             stride = _latestStride;
@@ -356,7 +357,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                 if (captureStartTick >= _minValidTickMs)
                 {
                     _lastHash = dHash;
-                    _latestBgra = rawBgra;
+                    // Shared: this method keeps reading rawBgra for OCR below, so it must never be refilled.
+                    _latestFrame.Publish(rawBgra, shared: true);
                     _latestWidth = rw;
                     _latestHeight = rh;
                     _latestStride = rStride;
@@ -838,7 +840,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         {
             excluded = [.. _excludedApps];
             excludedKey = ComputeExcludedKey(excluded);
-            bgra = _latestBgra;
+            bgra = _latestFrame.Share();
             w = _latestWidth;
             h = _latestHeight;
             hash = _latestDHash;
@@ -911,7 +913,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         {
             excluded = [.. _excludedApps];
             excludedKey = ComputeExcludedKey(excluded);
-            bgra = _latestBgra;
+            bgra = _latestFrame.Share();
             w = _latestWidth;
             h = _latestHeight;
             hash = _latestDHash;
@@ -1139,6 +1141,9 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
 
     private async Task LiveCaptureLoopAsync(CancellationToken ct)
     {
+        // A frame this loop published that no reader took, handed back by the slot. Only this loop holds it,
+        // so the next capture is copied into it instead of a new full-screen array.
+        byte[]? spare = null;
         while (!ct.IsCancellationRequested)
         {
             var tickSw = Stopwatch.StartNew();
@@ -1159,7 +1164,9 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                     using var bmp = CaptureRegionToBitmap(gdi, excluded, includePrivacyBlocked: true);
                     if (bmp is not null)
                     {
-                        byte[] bgra = CopyBitmapToBgra(bmp, out int w, out int h, out int stride);
+                        byte[]? reuse = spare;
+                        spare = null;
+                        byte[] bgra = CopyBitmapToBgra(bmp, reuse, out int w, out int h, out int stride);
                         ulong hash = VisionMath.ComputeDHashBgra(bgra, w, h, stride);
                         long now = Environment.TickCount64;
                         lock (_lock)
@@ -1170,7 +1177,7 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
                                 _latestDHash = hash;
                                 _lastHash = hash;
                                 _rawFrameSeq++;
-                                _latestBgra = bgra;
+                                spare = _latestFrame.Publish(bgra, shared: false);
                                 _latestWidth = w;
                                 _latestHeight = h;
                                 _latestStride = stride;
@@ -1518,7 +1525,15 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         }
     }
 
-    internal static byte[] CopyBitmapToBgra(Drawing.Bitmap bmp, out int width, out int height, out int stride)
+    internal static byte[] CopyBitmapToBgra(Drawing.Bitmap bmp, out int width, out int height, out int stride) =>
+        CopyBitmapToBgra(bmp, null, out width, out height, out stride);
+
+    /// <summary>
+    /// Copies <paramref name="bmp"/> into <paramref name="reuse"/> when its length matches, otherwise into a new array.
+    /// Every byte of the result is written, so a reused array holds exactly what a new one would.
+    /// The caller must be the only holder of <paramref name="reuse"/>.
+    /// </summary>
+    internal static byte[] CopyBitmapToBgra(Drawing.Bitmap bmp, byte[]? reuse, out int width, out int height, out int stride)
     {
         width = bmp.Width;
         height = bmp.Height;
@@ -1527,7 +1542,8 @@ public sealed class WindowsScreenVisionEngine : IScreenVisionEngine
         var data = bmp.LockBits(rect, Imaging.ImageLockMode.ReadOnly, Imaging.PixelFormat.Format32bppArgb);
         try
         {
-            var bytes = new byte[height * stride];
+            int length = height * stride;
+            var bytes = reuse is not null && reuse.Length == length ? reuse : new byte[length];
             if (data.Stride == stride)
             {
                 Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
