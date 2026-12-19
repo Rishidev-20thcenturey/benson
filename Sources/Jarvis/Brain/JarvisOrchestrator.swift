@@ -346,6 +346,13 @@ public final class JarvisOrchestrator {
     /// Text typed by the agent that has not been sent yet, with when and where, so Return in a chat or mail
     /// app can be recognized as a send and shown with a countdown.
     private var pendingTypedText: (text: String, at: Date, bundleID: String)?
+    /// Set while the active task is paused because the user took the mouse.
+    private var userPause: (taskID: UUID, since: Date)?
+    /// The paused pipeline waits on this. Resumed with true to carry on, false when the task was cancelled.
+    private var pauseContinuation: CheckedContinuation<Bool, Never>?
+    private var pauseExpiryTask: Task<Void, Never>?
+    /// Counts pauses, so a turn can tell that one happened while its steps were running.
+    private var pauseEventCount = 0
     /// Background check that runs after a task reported done (see `CompletionCheck`). Cancelled by any new work.
     private var completionCheckTask: Task<Void, Never>?
     /// Whether the most recent pointer click landed on an interactive element (from the pre-click hit-test).
@@ -371,6 +378,101 @@ public final class JarvisOrchestrator {
 
     public var hasRunningTask: Bool {
         activeTask != nil
+    }
+
+    /// True while a task is paused because the user took the mouse.
+    public var isPausedByUser: Bool {
+        userPause != nil
+    }
+
+    // MARK: - Pause and resume (mouse takeover)
+
+    /// The user moved the mouse while Benson was acting. Stop acting immediately but keep the task, the
+    /// steering queue and the history, so it can be resumed. Esc twice and the abort hotkey still hard-stop.
+    public func pauseForUserTakeover() {
+        InputInjector.shared.setAgentActing(false)
+        guard activeTask != nil else { return }
+        InputInjector.shared.releaseAllModifiers()
+        guard userPause == nil else { return }
+        userPause = (activeTaskID, Date())
+        pauseEventCount += 1
+        activeWaitTask?.cancel()
+        activeWaitTask = nil
+
+        let state = AppState.shared
+        state.pausedByUserTakeover = true
+        state.liveStatusText = PausePolicy.pausedStatusLabel
+        state.phase = .acting
+        state.hideAgentCursor()
+        StatusPillController.shared.syncNow(appState: state)
+        state.appendLog("Paused: you moved the mouse. Click Resume or say \"continue\".")
+
+        let pausedTaskID = activeTaskID
+        pauseExpiryTask?.cancel()
+        pauseExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(PausePolicy.expirySeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.userPause?.taskID == pausedTaskID else { return }
+            self.expirePausedTask()
+        }
+    }
+
+    /// Carry on with the paused task. The pipeline takes a fresh look at the screen before it acts again.
+    public func resumeFromUserPause() {
+        guard userPause != nil else { return }
+        userPause = nil
+        pauseExpiryTask?.cancel()
+        pauseExpiryTask = nil
+        let state = AppState.shared
+        state.pausedByUserTakeover = false
+        state.liveStatusText = "Thinking"
+        state.phase = .thinking
+        StatusPillController.shared.syncNow(appState: state)
+        SoundCuePlayer.shared.play(.noted)
+        state.appendLog("Resumed after pause")
+        let waiting = pauseContinuation
+        pauseContinuation = nil
+        waiting?.resume(returning: true)
+    }
+
+    /// Nobody resumed: end the paused task quietly so it does not hold the session forever.
+    private func expirePausedTask() {
+        cancelActiveWork()
+        let state = AppState.shared
+        if !state.isScreenRecording && (state.screenRecordingCountdown ?? 0) == 0 {
+            state.liveStatusText = ""
+        }
+        state.phase = .sleeping
+        WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
+        StatusPillController.shared.syncNow(appState: state)
+        state.appendLog("Paused task ended after \(Int(PausePolicy.expirySeconds / 60)) minutes without a resume")
+    }
+
+    /// Clears pause state when the task is cancelled or replaced, and releases a pipeline waiting on it.
+    private func clearPauseForCancellation() {
+        guard userPause != nil || pauseContinuation != nil else { return }
+        userPause = nil
+        pauseExpiryTask?.cancel()
+        pauseExpiryTask = nil
+        AppState.shared.pausedByUserTakeover = false
+        let waiting = pauseContinuation
+        pauseContinuation = nil
+        waiting?.resume(returning: false)
+    }
+
+    /// Suspends the pipeline while its task is paused. Returns false when the task was cancelled meanwhile.
+    private func waitWhilePaused(taskID: UUID) async -> Bool {
+        guard let pause = userPause, pause.taskID == taskID else { return isTaskStillCurrent(taskID) }
+        // Steps that were already in flight may have changed the pill: show the paused state again.
+        let state = AppState.shared
+        state.pausedByUserTakeover = true
+        state.liveStatusText = PausePolicy.pausedStatusLabel
+        state.phase = .acting
+        StatusPillController.shared.syncNow(appState: state)
+        let resumed = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            pauseContinuation?.resume(returning: false)
+            pauseContinuation = cont
+        }
+        return resumed && isTaskStillCurrent(taskID)
     }
 
     /// Perception bundle prepared by a speculative draft before streaming begins (allows promoted live streaming!).
@@ -1298,6 +1400,12 @@ public final class JarvisOrchestrator {
             return
         }
 
+        // "continue" while a task is paused resumes that task instead of starting a new one.
+        if userPause != nil, PausePolicy.isResumeCommand(trimmed, wakeWord: AppState.shared.wakeWord) {
+            resumeFromUserPause()
+            return
+        }
+
         // Ignore tiny 1-word open-mic breath/filler fragments ("or", "um", bare "Jarvis") at $0!
         if fromOpenSession && !untrustedOrigin && WakeAndSTTManager.isTrivialOpenSessionNoise(trimmed, wakeWord: AppState.shared.wakeWord) {
             return
@@ -1422,6 +1530,11 @@ public final class JarvisOrchestrator {
             return
         }
 
+        if userPause != nil, PausePolicy.isResumeCommand(trimmed, wakeWord: AppState.shared.wakeWord) {
+            resumeFromUserPause()
+            return
+        }
+
         if fromOpenSession {
             if WakeAndSTTManager.isTrivialOpenSessionNoise(trimmed, wakeWord: AppState.shared.wakeWord)
                 || WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(trimmed) {
@@ -1491,6 +1604,10 @@ public final class JarvisOrchestrator {
         StatusPillController.shared.syncNow(appState: AppState.shared)
         SoundCuePlayer.shared.play(.noted)
         AppState.shared.appendLog("Steer: \(trimmed)")
+        // A new instruction while paused means "carry on, like this".
+        if userPause != nil {
+            resumeFromUserPause()
+        }
     }
 
     public func clearSession(showConfirmation: Bool = true) {
@@ -1607,6 +1724,7 @@ public final class JarvisOrchestrator {
     }
 
     private func cancelActiveWork() {
+        clearPauseForCancellation()
         completionCheckTask?.cancel()
         completionCheckTask = nil
         activeTaskID = UUID()
@@ -1849,6 +1967,10 @@ public final class JarvisOrchestrator {
             if let line = ClickAccuracyLog.shared.summaryLine(since: clickSamplesAtStart) {
                 state.appendLog(line)
             }
+            // However the task ended (done, error, block), it is no longer paused.
+            if self.userPause?.taskID == taskID {
+                self.clearPauseForCancellation()
+            }
             if self.activeTaskID == taskID {
                 self.pendingZoomRequest = nil
                 self.backgroundCDPTabID = nil
@@ -1931,8 +2053,14 @@ public final class JarvisOrchestrator {
         var pendingToolCallNudge = false
 
         while !Task.isCancelled && isTaskStillCurrent(taskID) && turn < maxTurns {
+            if userPause?.taskID == taskID {
+                guard await waitWhilePaused(taskID: taskID) else { return }
+                forceScreenshot = true
+                lastStepResults.append(PausePolicy.resumeNote)
+            }
             turn += 1
             axIDsRenumberedMidBatch = false
+            let pauseEventsAtTurnStart = pauseEventCount
             // Keep open-session Turn 1 silent ONLY while optional fast triage checks for side chatter;
             // otherwise show the Thinking orb IMMEDIATELY so Benson never looks stuck or invisible!
             if !willTriageOpenSession || turn >= 2 {
@@ -3166,6 +3294,9 @@ public final class JarvisOrchestrator {
             if streamStoppedOnFailure {
                 // A streamed step failed: report the rest as not executed instead of running it post-stream.
                 combinedResults.append(contentsOf: BatchExecutionPolicy.notExecutedLines(for: remainingActions))
+            } else if pauseEventCount != pauseEventsAtTurnStart {
+                // The user took the mouse during this batch: nothing more runs until they resume.
+                combinedResults.append(contentsOf: PausePolicy.notExecutedLines(for: remainingActions))
             } else if !remainingActions.isEmpty && !hitSecureInputBlocker && steeringQueue.isEmpty {
                 if fromOpenSession && !didStreamSay {
                     dismissStaleNonErrorReplyIfNeeded(wasErrorPhase: startedWithErrorReply)
@@ -3224,6 +3355,21 @@ public final class JarvisOrchestrator {
                 SoundCuePlayer.shared.play(.confirm)
                 state.showReply("Password field active — type it manually, then continue.", autoHideAfter: 5.5)
                 return
+            }
+
+            // A turn the user interrupted never finishes the task: wait for Resume, then look again. The plan's
+            // `done` assumed every step ran, and the screen may have changed while the user had the mouse.
+            if pauseEventCount != pauseEventsAtTurnStart {
+                if didStreamSay { state.dismissReply() }
+                guard await waitWhilePaused(taskID: taskID) else { return }
+                lastStepResults.append(PausePolicy.resumeNote)
+                forceScreenshot = true
+                lastClickGlobalPoint = nil
+                lastClickROIUnchanged = false
+                unchangedScreenStreak = 0
+                consecutiveFailedTurns = 0
+                observeOnlyStreak = 0
+                continue
             }
 
             if let pt = lastClickGlobalPoint {
@@ -4985,6 +5131,10 @@ public final class JarvisOrchestrator {
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
                 }
+                if orchestrator.isPausedByUser {
+                    haltedForPostStream = true
+                    break
+                }
                 let idResolved = JarvisOrchestrator.resolveIDTargetedPointerAction(
                     rawAction,
                     node: orchestrator.axIDsRenumberedMidBatch
@@ -4998,7 +5148,7 @@ public final class JarvisOrchestrator {
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
                 }
-                if !orchestrator.steeringQueue.isEmpty {
+                if !orchestrator.steeringQueue.isEmpty || orchestrator.isPausedByUser {
                     haltedForPostStream = true
                     break
                 }
@@ -5014,7 +5164,7 @@ public final class JarvisOrchestrator {
                     guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                         break
                     }
-                    if !orchestrator.steeringQueue.isEmpty {
+                    if !orchestrator.steeringQueue.isEmpty || orchestrator.isPausedByUser {
                         haltedForPostStream = true
                         break
                     }
@@ -5447,6 +5597,10 @@ public final class JarvisOrchestrator {
             if !isTaskStillCurrent(taskID) { break }
             if !steeringQueue.isEmpty {
                 log.append("Paused remaining batch steps to apply live user steering")
+                break
+            }
+            if isPausedByUser {
+                log.append(contentsOf: PausePolicy.notExecutedLines(for: Array(actions[idx...])))
                 break
             }
             let idResolved = Self.resolveIDTargetedPointerAction(

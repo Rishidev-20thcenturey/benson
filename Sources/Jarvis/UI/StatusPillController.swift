@@ -47,7 +47,8 @@ public final class StatusPillController {
 
     /// Fixed, transcription-free set of 1-word action labels permitted in the floating status pill during `.acting`.
     public nonisolated static let allowedActingLabels: Set<String> = [
-        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted"
+        "Opening", "Clicking", "Typing", "Scrolling", "Searching", "Reading", "Waiting", "Working", "Noted",
+        PausePolicy.pausedStatusLabel
     ]
 
     /// Resolves the floating status pill title to a strict fixed-word vocabulary so spoken user transcripts
@@ -773,6 +774,8 @@ private struct SkydiveStatusWidgetView: View {
             }
             .help(canSteer ? "Click to steer Benson" : "")
 
+            PauseResumeButton(appState: appState)
+
             Button {
                 if isRecActive && !JarvisOrchestrator.shared.hasRunningTask {
                     Task { await ScreenRecorderEngine.shared.stopRecording() }
@@ -835,7 +838,7 @@ private struct SkydiveStatusWidgetView: View {
             }
         }
         .shadow(color: Color.black.opacity(0.28), radius: 12, y: 4)
-        .frame(maxWidth: 240)
+        .frame(maxWidth: appState.pausedByUserTakeover ? 336 : 240)
     }
 
     private var guideModePill: some View {

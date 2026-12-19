@@ -461,6 +461,8 @@ public final class AppState: ObservableObject {
     @Published public var liveStatusText: String = ""
     /// Brief (~1 s) emerald stroke flash on the status pill acknowledging a live steering note.
     @Published public var steeringNotedFlash: Bool = false
+    /// True while a task is paused because the user took the mouse (the status pill shows a Resume button).
+    @Published public var pausedByUserTakeover: Bool = false
     /// C13: Compact clickable Mini-PiP preview of background CDP browser actions.
     @Published public var backgroundPiPThumbnail: Data? = nil
     @Published public var backgroundPiPTabID: String? = nil
