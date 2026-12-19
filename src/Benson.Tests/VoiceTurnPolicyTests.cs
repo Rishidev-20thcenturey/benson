@@ -332,6 +332,8 @@ public sealed class VoiceTurnPolicyTests
         Assert.That(OpenMicAddressee.AllowsSteering("use Safari instead", _english), Is.True);
         Assert.That(OpenMicAddressee.AllowsSteering("no the other one", _english), Is.True);
         Assert.That(OpenMicAddressee.AllowsSteering("wait", _english), Is.True);
+        Assert.That(OpenMicAddressee.AllowsSteering("actually no, click on that video in the top left", _english), Is.True);
+        Assert.That(OpenMicAddressee.AllowsSteering("About actually click on that okay, no more thinking tonight video.", _english), Is.True);
         Assert.That(OpenMicAddressee.AllowsSteering("I think the pizza is here", _english), Is.False);
         Assert.That(OpenMicAddressee.AllowsSteering("the weather looks nice today outside", _english), Is.False);
         Assert.That(OpenMicAddressee.AllowsSteering("did you feed the dog", _english), Is.False);

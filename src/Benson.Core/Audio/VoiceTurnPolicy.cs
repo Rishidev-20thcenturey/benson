@@ -1189,6 +1189,22 @@ public static class OpenMicAddressee
         }
         if (CommandVerbs.Contains(first)) return Verdict.Addressed;
 
+        // Correction lead-ins right before a command ("actually no, click on that video", "wait open that").
+        int corrIdx = idx;
+        while (corrIdx < tokens.Count - 1 && (IsCorrectionLeadIn(tokens[corrIdx]) || lex.LeadInWords.Contains(tokens[corrIdx])))
+        {
+            corrIdx++;
+        }
+        if (corrIdx > idx)
+        {
+            var afterCorr = string.Join(' ', tokens.Skip(corrIdx)) + " ";
+            if (IsSteeringActionStarter(tokens[corrIdx])
+                || RequestLeads.Any(lead => afterCorr.StartsWith(lead + " ", StringComparison.Ordinal)))
+            {
+                return Verdict.Addressed;
+            }
+        }
+
         foreach (var lead in RequestLeads)
         {
             if (padded.Contains(" " + lead + " ", StringComparison.Ordinal)) return Verdict.Addressed;
@@ -1294,13 +1310,33 @@ public static class OpenMicAddressee
         return AllowsSteering(raw, lex);
     }
 
+    private static bool IsCorrectionLeadIn(string token) =>
+        token is "actually" or "no" or "nope" or "nah" or "wait" or "sorry" or "instead";
+
+    private static bool IsSteeringActionStarter(string token) =>
+        CommandVerbs.Contains(token) || token is "use" or "try" or "pick" or "choose";
+
     private static bool AllowsUnclearSteering(string raw)
     {
         var tokens = Words(raw);
-        if (tokens.Count == 0 || tokens.Count > 8) return false;
-        for (int i = 0; i < tokens.Count; i++)
+        if (tokens.Count == 0) return false;
+        if (tokens.Count <= 8)
         {
-            if (CorrectionCues.Contains(tokens[i])) return true;
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                if (CorrectionCues.Contains(tokens[i])) return true;
+            }
+        }
+        // Longer steering corrections that include a title/target ("about actually click on that ... video").
+        int scanLimit = Math.Min(4, tokens.Count);
+        for (int i = 0; i < scanLimit; i++)
+        {
+            if (!IsCorrectionLeadIn(tokens[i])) continue;
+            int lookEnd = Math.Min(tokens.Count, i + 4);
+            for (int j = i + 1; j < lookEnd; j++)
+            {
+                if (IsSteeringActionStarter(tokens[j])) return true;
+            }
         }
         return false;
     }
