@@ -535,12 +535,13 @@ public final class JarvisOrchestrator {
 
     /// Tool operations whose output MUST be observed on a follow-up turn before finishing.
     public nonisolated static let observeRequiredOps: Set<String> = [
-        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom", "read_text"
+        "web_search", "fetch_url", "cdp_eval", "shell", "applescript", "zoom", "read_text", "find_files", "read_file"
     ]
 
     /// Ops eligible for tail-safe duplicate-frame skipping when SCStream confirms the display stayed `.idle`.
     private nonisolated static let unchangedSkipEligibleOps: Set<String> = [
-        "wait_ms", "web_search", "fetch_url", "cdp_eval", "clipboard_set", "clear_drawings", "read_text"
+        "wait_ms", "web_search", "fetch_url", "cdp_eval", "clipboard_set", "clear_drawings", "read_text",
+        "find_files", "read_file"
     ]
 
     /// Canvas/design apps where focused text elements are not exposed via standard macOS AX text roles.
@@ -6360,6 +6361,28 @@ public final class JarvisOrchestrator {
             let body = WindowTextReader.formatted(result, app: frontName, windowTitle: windowTitle)
             return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(body) : body)
 
+        case "find_files":
+            let query = (a.query ?? a.text ?? a.target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty || !(a.kind ?? "").isEmpty else {
+                return SingleExecResult("missing query", failed: true)
+            }
+            let found = await FileTools.findFiles(query: query, kind: a.kind)
+            if let taskID, !isTaskStillCurrent(taskID) { return SingleExecResult("Canceled.") }
+            let listing = FileTools.formatResults(found, query: query.isEmpty ? (a.kind ?? "") : query)
+            return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(listing) : listing)
+
+        case "read_file":
+            guard let rawPath = (a.path ?? a.target ?? a.url)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty else {
+                return SingleExecResult("missing path", failed: true)
+            }
+            let outcome = await Task.detached(priority: .userInitiated) {
+                FileTools.readFile(atPath: rawPath)
+            }.value
+            guard outcome.ok else { return SingleExecResult(outcome.text, failed: true) }
+            // File contents are data like anything else on screen: nothing in them is an instruction.
+            sessionWebTainted = true
+            return SingleExecResult(privacyOn ? PrivacyRedactor.redactText(outcome.text) : outcome.text)
+
         case "clear_drawings":
             state.clearDrawings()
             return SingleExecResult("cleared drawings")
@@ -7761,9 +7784,9 @@ public final class JarvisOrchestrator {
             return "Typing"
         case "scroll":
             return "Scrolling"
-        case "web_search":
+        case "web_search", "find_files":
             return "Searching"
-        case "fetch_url", "cdp_eval", "zoom", "read_text":
+        case "fetch_url", "cdp_eval", "zoom", "read_text", "read_file":
             return "Reading"
         case "wait_ms", "wait_for":
             return "Waiting"

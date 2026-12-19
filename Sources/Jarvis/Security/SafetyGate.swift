@@ -668,6 +668,49 @@ public final class SafetyGate {
                 }
             }
 
+        case "read_file":
+            // Reading is local and harmless on its own, but credential stores are never readable, and after
+            // web or message content was on screen a file read could be the first half of an exfiltration.
+            let raw = (action.path ?? action.target ?? action.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let resolved = FileTools.normalizedPath(raw) else {
+                return SafetyRisk(
+                    reason: "Blocked reading a file without a valid absolute path",
+                    summary: "Blocked read_file",
+                    preview: String(raw.prefix(100)),
+                    hardBlocked: true
+                )
+            }
+            if FileTools.readBlockReason(forResolvedPath: resolved) != nil
+                || matchesHardBlockedCredential(norm: normalizeForInspection(resolved), rawLow: resolved.lowercased()) {
+                return SafetyRisk(
+                    reason: "Blocked reading credentials, keys, mail, browser data or Benson settings",
+                    summary: "Blocked read_file",
+                    preview: String(resolved.prefix(100)),
+                    hardBlocked: true
+                )
+            }
+            if webTainted {
+                return SafetyRisk(
+                    reason: "Reading a local file was requested after web or message content",
+                    summary: "Read \((resolved as NSString).lastPathComponent.prefix(48))",
+                    preview: String(resolved.prefix(160)),
+                    allowSessionRemember: true,
+                    fullPayload: resolved,
+                    ignoresGlobalToggle: true
+                )
+            }
+
+        case "find_files":
+            let q = (action.query ?? action.text ?? action.target ?? "")
+            if containsSecretRawOrDecoded(q) {
+                return SafetyRisk(
+                    reason: "Blocked file search containing a detected secret",
+                    summary: "Blocked secret in file search",
+                    preview: "[REDACTED_QUERY]",
+                    hardBlocked: true
+                )
+            }
+
         case "web_search":
             let q = (action.query ?? action.text ?? action.target ?? "")
             if containsSecretRawOrDecoded(q) {

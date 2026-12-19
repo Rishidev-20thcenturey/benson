@@ -1602,10 +1602,10 @@ public enum JarvisPrompts {
                     "properties": [
                         "op": [
                             "type": "string",
-                            "description": "`press {label, role?, near?}` finds the element by its visible name when the step runs (accessibility, then on-screen text), so it still works after the screen changed earlier in the batch; prefer it over pixel clicks for named controls. `click`/`double_click`/`right_click`/`hover` take x,y or an element `id`. `wait_for {text, timeout_ms?}` waits until that text is visible (use it instead of `wait_ms` plus a re-look). `read_text` returns the full text of the focused window, page or PDF (more than fits in a screenshot); use it to read, quote or summarize long content, then answer on the next turn. A batch runs in order and stops at the first failed step.",
+                            "description": "`press {label, role?, near?}` finds the element by its visible name when the step runs (accessibility, then on-screen text), so it still works after the screen changed earlier in the batch; prefer it over pixel clicks for named controls. `click`/`double_click`/`right_click`/`hover` take x,y or an element `id`. `wait_for {text, timeout_ms?}` waits until that text is visible (use it instead of `wait_ms` plus a re-look). `read_text` returns the full text of the focused window, page or PDF (more than fits in a screenshot); use it to read, quote or summarize long content, then answer on the next turn. `find_files {query, kind?}` searches the user's files by name or content (kind: pdf, image, folder, or an extension) and `read_file {path}` returns a file's text; both are read-only. A batch runs in order and stops at the first failed step.",
                             "enum": [
                                 "web_search", "fetch_url",
-                                "press", "wait_for", "read_text",
+                                "press", "wait_for", "read_text", "find_files", "read_file",
                                 "ax_press", "ax_set_value", "ax_menu", "ocr_click",
                                 "click", "hover", "double_click", "right_click", "drag", "scroll", "zoom",
                                 "type_text", "replace_selection", "hotkey", "key",
@@ -1632,6 +1632,7 @@ public enum JarvisPrompts {
                         "keys": ["type": "array", "items": ["type": "string"]],
                         "target": ["type": "string"],
                         "url": ["type": "string"],
+                        "path": ["type": "string", "description": "`read_file`: absolute path or one starting with ~ (as returned by find_files)."],
                         "query": ["type": "string"],
                         "script": ["type": "string"],
                         "command": ["type": "string"],
