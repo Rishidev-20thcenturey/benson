@@ -2133,6 +2133,7 @@ public struct SettingsView: View {
             }
             .labelsHidden()
         }
+        AlwaysShowTypeBarToggleRow(hotkeyName: appState.notchBarHotkey.displayName)
         HStack(spacing: 8) {
             Text("Abort Key")
                 .frame(width: 84, alignment: .leading)

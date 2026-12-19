@@ -166,6 +166,8 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     }
 
     public func show(preferredPreviousApp: NSRunningApplication? = nil) {
+        // The resting "Type to Benson" bar (when that setting is on) hands over to the full bar.
+        defer { RestingTypeBarController.shared.commandBarVisibilityChanged() }
         // Remember whatever app the user was working in BEFORE stealing focus to type.
         if let preferredPreviousApp {
             previousApp = preferredPreviousApp
@@ -290,6 +292,8 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
     }
 
     public func hide(restoreFocus: Bool = false) {
+        // After submit, Esc or losing focus the bar returns to its resting state when that setting is on.
+        defer { RestingTypeBarController.shared.commandBarVisibilityChanged() }
         let wasTargetVisible = isTargetVisible
         if !wasTargetVisible && hideTask != nil {
             if restoreFocus {

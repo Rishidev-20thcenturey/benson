@@ -29,6 +29,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             AppState.shared.setReplyHoverPaused(paused)
         }
         StatusPillController.shared.start(appState: state)
+        RestingTypeBarController.shared.start(appState: state)
 
         WakeAndSTTManager.shared.onCommandReady = { command, fromOpenSession in
             JarvisOrchestrator.shared.handleUserCommand(command, fromOpenSession: fromOpenSession)
