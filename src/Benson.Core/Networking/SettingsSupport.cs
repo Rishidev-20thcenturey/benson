@@ -113,7 +113,8 @@ public sealed record DiagnosticsSnapshot(
     IReadOnlyList<(string Key, string Value)> Permissions,
     IReadOnlyList<VoiceTurnTiming> Timings,
     string? LastError,
-    IReadOnlyList<string> RecentLog);
+    IReadOnlyList<string> RecentLog,
+    IReadOnlyList<(string Key, string Value)>? Memory = null);
 
 /// <summary>
 /// Provider readiness diagnostics and share-safe "Copy Diagnostics" report builder.
@@ -418,6 +419,14 @@ public static class DiagnosticsReport
             sb.AppendLine();
             sb.AppendLine("Permissions:");
             foreach (var (k, v) in snapshot.Permissions)
+                sb.AppendLine($"  {k}: {v}");
+        }
+
+        if (snapshot.Memory is { Count: > 0 })
+        {
+            sb.AppendLine();
+            sb.AppendLine("Memory:");
+            foreach (var (k, v) in snapshot.Memory)
                 sb.AppendLine($"  {k}: {v}");
         }
 
