@@ -212,9 +212,21 @@ final class VoiceTurnPolicyTests: XCTestCase {
         XCTAssertTrue(OpenMicAddressee.allowsSteering("wait", lexicon: english))
         XCTAssertTrue(OpenMicAddressee.allowsSteering("actually no, click on that video in the top left", lexicon: english))
         XCTAssertTrue(OpenMicAddressee.allowsSteering("About actually click on that okay, no more thinking tonight video.", lexicon: english))
+        XCTAssertEqual(OpenMicAddressee.assess("No, I meant X quick.", lexicon: english), .addressed)
         XCTAssertFalse(OpenMicAddressee.allowsSteering("I think the pizza is here", lexicon: english))
         XCTAssertFalse(OpenMicAddressee.allowsSteering("the weather looks nice today outside", lexicon: english))
         XCTAssertFalse(OpenMicAddressee.allowsSteering("did you feed the dog", lexicon: english))
+
+        // Open-mic visual Listening orb promotes immediately for clear commands, never for side talk.
+        XCTAssertTrue(OpenMicAddressee.shouldShowListeningOrb("Click play", shortAnswerWindowOpen: false, lexicon: english))
+        XCTAssertTrue(OpenMicAddressee.shouldShowListeningOrb("Great. Can you take me to X?", shortAnswerWindowOpen: false, lexicon: english))
+        XCTAssertTrue(OpenMicAddressee.shouldShowListeningOrb("Close that other tab", shortAnswerWindowOpen: false, lexicon: english))
+        XCTAssertTrue(OpenMicAddressee.shouldShowListeningOrb("Right click that", shortAnswerWindowOpen: false, lexicon: english))
+        XCTAssertTrue(OpenMicAddressee.shouldShowListeningOrb("yes", shortAnswerWindowOpen: true, lexicon: english))
+        XCTAssertFalse(OpenMicAddressee.shouldShowListeningOrb("Click", shortAnswerWindowOpen: false, lexicon: english))
+        XCTAssertFalse(OpenMicAddressee.shouldShowListeningOrb("Right, so today we are", shortAnswerWindowOpen: false, lexicon: english))
+        XCTAssertFalse(OpenMicAddressee.shouldShowListeningOrb("I think we should leave", shortAnswerWindowOpen: false, lexicon: english))
+        XCTAssertFalse(OpenMicAddressee.shouldShowListeningOrb("yes", shortAnswerWindowOpen: false, lexicon: english))
     }
 
     // MARK: - Voice ID gating (F2)

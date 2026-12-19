@@ -1380,14 +1380,6 @@ private struct SkydiveStatusWidgetView: View {
         .background {
             confirmCardBackground()
         }
-        .overlay(alignment: .bottom) {
-            DrainingHairlineBar(
-                startedAt: SafetyGate.shared.confirmationStartedAt ?? confirmArmedAt,
-                duration: SafetyGate.shared.activeConfirmationTimeoutSeconds,
-                isPaused: !visibility.isVisible,
-                color: Color(red: 1.0, green: 0.74, blue: 0.30).opacity(0.85)
-            )
-        }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: Color.black.opacity(0.44), radius: 24, y: 10)
         // Accessibility: this is the app's safety-critical surface, so it must be visible to

@@ -16,42 +16,58 @@ public final class OnboardingWindowController: NSObject, NSWindowDelegate {
         super.init()
     }
 
-    /// Returns `true` when required default voice-pack downloads are still missing for the selected STT mode.
-    /// Offline modes require both Silero VAD (~2 MB) and Parakeet Ultra (~630 MB); cloud STT only requires Silero VAD.
+    /// Returns `true` when required voice-pack downloads are still missing for the selected STT and VAD settings.
+    /// Earlybird and Parakeet require Parakeet; Apple Speech and cloud modes do not.
+    /// Silero VAD is only required when Smart Speech Detection (`useSileroVAD`) is enabled.
     public nonisolated static func needsVoicePack(
         sttMode: STTProviderMode,
         isParakeetInstalled: Bool,
-        isSileroVADInstalled: Bool
+        isSileroVADInstalled: Bool,
+        useSileroVAD: Bool = true
     ) -> Bool {
+        let needsSilero = useSileroVAD && !isSileroVADInstalled
+        let needsParakeet: Bool
         switch sttMode {
-        case .openAI, .groq:
-            return !isSileroVADInstalled
-        case .earlybird, .parakeet, .appleLocal:
-            return !isParakeetInstalled || !isSileroVADInstalled
+        case .earlybird, .parakeet:
+            needsParakeet = !isParakeetInstalled
+        case .appleLocal, .openAI, .groq:
+            needsParakeet = false
         }
+        return needsSilero || needsParakeet
     }
 
-    /// Title of the voice step's main button. Setup always finishes right away with the bundled
-    /// speech engine; the voice pack (when chosen) downloads in the background.
+    /// Title of the voice step's main button.
+    /// First-run setup requires downloading any missing voice-pack models needed for the active
+    /// STT and VAD settings before finishing setup; once installed, the button finishes setup.
     public nonisolated static func voiceStepPrimaryTitle(
-        useCloudSTT: Bool,
-        downloadVoicePack: Bool,
+        sttMode: STTProviderMode,
         isParakeetInstalled: Bool,
-        isDownloading: Bool
+        isSileroVADInstalled: Bool,
+        useSileroVAD: Bool = true,
+        isDownloading: Bool,
+        hasDownloadError: Bool = false
     ) -> String {
-        if useCloudSTT || isParakeetInstalled { return "Finish Setup" }
-        if isDownloading { return "Finish Setup (download continues)" }
-        return downloadVoicePack ? "Finish Setup and Download (~632 MB)" : "Finish Setup"
+        let missing = needsVoicePack(
+            sttMode: sttMode,
+            isParakeetInstalled: isParakeetInstalled,
+            isSileroVADInstalled: isSileroVADInstalled,
+            useSileroVAD: useSileroVAD
+        )
+        if !missing { return "Finish Setup" }
+        if isDownloading { return "Downloading Voice Pack…" }
+        if hasDownloadError { return "Retry Voice Pack Download" }
+        return "Download Voice Pack"
     }
 
     /// Returns the initial onboarding step to auto-present on launch (`0` = Welcome, `3` = Voice Pack),
     /// or `nil` when onboarding should stay hidden.
+    /// Never reopens onboarding once `hasCompletedOnboarding` is true.
     public nonisolated static func autoPresentStep(
         hasCompletedOnboarding: Bool,
         needsSetup: Bool,
         needsVoicePack: Bool
     ) -> Int? {
-        guard !hasCompletedOnboarding else { return nil }
+        if hasCompletedOnboarding { return nil }
         if needsSetup { return 0 }
         if needsVoicePack { return 3 }
         return nil
@@ -272,11 +288,10 @@ private struct OnboardingRootView: View {
 
     // Step 3 voice pack
     @State private var useCloudSTT: Bool
+    @State private var voiceModeEditedByUser: Bool = false
     @State private var cloudSTT: OnboardingCloudSTT
     @State private var groqKeyInput: String = ""
     @State private var downloadError: String? = nil
-    /// Download the high-accuracy voice pack in the background after setup (default on).
-    @State private var downloadVoicePack: Bool = true
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
     @State private var launchAtLoginNote: String? = nil
 
@@ -329,14 +344,28 @@ private struct OnboardingRootView: View {
         appState.permissions.microphone && appState.permissions.accessibility && appState.permissions.screenRecording
     }
 
-    private var requiresParakeet: Bool { !useCloudSTT }
+    private var effectiveSTTMode: STTProviderMode {
+        guard voiceModeEditedByUser else { return appState.sttMode }
+        if useCloudSTT { return cloudSTT == .groq ? .groq : .openAI }
+        return EarlybirdLocalSTT.isAvailableOnDisk() ? .earlybird : .parakeet
+    }
+
+    private var requiresParakeet: Bool {
+        effectiveSTTMode == .earlybird || effectiveSTTMode == .parakeet
+    }
+
+    private var requiresSilero: Bool {
+        appState.useSileroVAD
+    }
 
     private var cloudKeyReady: Bool {
-        guard useCloudSTT else { return true }
-        switch cloudSTT {
+        guard effectiveSTTMode == .openAI || effectiveSTTMode == .groq else { return true }
+        switch effectiveSTTMode {
         case .openAI: return appState.hasOpenAIKey
         case .groq:
             return appState.hasGroqKey || groqKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).count >= 6
+        default:
+            return true
         }
     }
 
@@ -907,21 +936,36 @@ private struct OnboardingRootView: View {
         }
     }
 
-    // MARK: - Step 3: Voice (finishes right away; the voice pack downloads in the background)
+    // MARK: - Step 3: Voice (required offline voice pack so every user gets accurate voice from command #1)
+
+    private var areRequiredVoiceModelsReady: Bool {
+        !OnboardingWindowController.needsVoicePack(
+            sttMode: effectiveSTTMode,
+            isParakeetInstalled: appState.isParakeetInstalled,
+            isSileroVADInstalled: appState.isSileroVADInstalled,
+            useSileroVAD: appState.useSileroVAD
+        )
+    }
+
+    private var isVoicePackBusy: Bool {
+        (requiresSilero && appState.isSileroVADDownloading)
+            || (requiresParakeet && appState.isParakeetDownloading)
+    }
 
     private var voicePackStep: some View {
-        let parakeetBusy = appState.isParakeetDownloading
         let primaryTitle = OnboardingWindowController.voiceStepPrimaryTitle(
-            useCloudSTT: useCloudSTT,
-            downloadVoicePack: downloadVoicePack,
+            sttMode: effectiveSTTMode,
             isParakeetInstalled: appState.isParakeetInstalled,
-            isDownloading: parakeetBusy
+            isSileroVADInstalled: appState.isSileroVADInstalled,
+            useSileroVAD: appState.useSileroVAD,
+            isDownloading: isVoicePackBusy,
+            hasDownloadError: downloadError != nil
         )
 
         return VStack(alignment: .leading, spacing: 0) {
             stepHeader(
                 title: "Set up your voice",
-                subtitle: "Benson works right away with its built-in speech engine. The voice pack makes it more accurate and downloads in the background."
+                subtitle: "Benson uses a one-time offline voice pack (Silero VAD + Parakeet, $0) for fast, accurate speech recognition."
             )
             .padding(.top, 16)
 
@@ -929,21 +973,26 @@ private struct OnboardingRootView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if requiresParakeet {
                         voicePackRow
+                    } else if !useCloudSTT {
+                        appleSpeechRow
                     } else {
                         cloudSTTSection
                     }
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            useCloudSTT.toggle()
+                            let switchToCloud = requiresParakeet
+                            voiceModeEditedByUser = true
+                            useCloudSTT = switchToCloud
                             downloadError = nil
                         }
                     } label: {
-                        Text(useCloudSTT ? "Use on-device speech instead ($0)" : "Use cloud transcription instead (OpenAI / Groq)")
+                        Text(requiresParakeet ? "Use cloud transcription instead (OpenAI / Groq)" : "Use on-device speech instead ($0)")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(p.textSecondary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isVoicePackBusy)
 
                     wakePhraseRow
 
@@ -965,17 +1014,29 @@ private struct OnboardingRootView: View {
             }
 
             footerNav(
-                backStep: initialStep == 0 ? 2 : nil,
+                backStep: (initialStep == 0 && !isVoicePackBusy) ? 2 : nil,
                 primaryTitle: primaryTitle,
-                primaryHighlighted: cloudKeyReady,
-                primaryDisabled: !cloudKeyReady,
+                primaryHighlighted: cloudKeyReady && !isVoicePackBusy,
+                primaryDisabled: !cloudKeyReady || isVoicePackBusy,
                 primaryAction: { finishVoiceSetup() }
             )
             .padding(.top, 6)
         }
+        .onChange(of: appState.isParakeetInstalled) { _, _ in
+            advanceIfVoicePackFinished()
+        }
+        .onChange(of: appState.isSileroVADInstalled) { _, _ in
+            advanceIfVoicePackFinished()
+        }
+        .onChange(of: appState.isParakeetDownloading) { _, downloading in
+            if !downloading && requiresParakeet && !appState.isParakeetInstalled {
+                let note = appState.parakeetStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                downloadError = note.isEmpty ? "Download did not finish. Check your connection and try again." : note
+            }
+        }
     }
 
-    /// The recommended on-device voice pack, with real download progress.
+    /// The required on-device voice pack, with real download progress.
     private var voicePackRow: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -990,20 +1051,21 @@ private struct OnboardingRootView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                if appState.isParakeetInstalled {
+                if areRequiredVoiceModelsReady {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 18))
                         .foregroundStyle(Color.green)
                         .accessibilityLabel("Installed")
-                } else if !appState.isParakeetDownloading {
-                    Toggle("Download the voice pack", isOn: $downloadVoicePack)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .accessibilityLabel("Download the voice pack")
+                } else {
+                    Text(isVoicePackBusy ? "Downloading…" : "Required")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.badgeFg)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(p.badgeBg))
                 }
             }
-            if appState.isParakeetDownloading {
+            if isVoicePackBusy {
                 if let fraction = appState.parakeetDownloadFraction {
                     ProgressView(value: fraction)
                         .controlSize(.small)
@@ -1024,12 +1086,52 @@ private struct OnboardingRootView: View {
         .shadow(color: p.cardShadow, radius: 2, y: 1)
     }
 
+    private var appleSpeechRow: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Apple Speech")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+                Text(areRequiredVoiceModelsReady
+                    ? "Active in Settings (no Parakeet download needed)."
+                    : "Active in Settings. Downloading Smart Speech Detection (~2 MB).")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.textSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if areRequiredVoiceModelsReady {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(Color.green)
+                    .accessibilityLabel("Ready")
+            } else {
+                Text(isVoicePackBusy ? "Downloading…" : "Required")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.badgeFg)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(p.badgeBg))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(p.surface)
+                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(p.border, lineWidth: 0.8))
+        )
+        .shadow(color: p.cardShadow, radius: 2, y: 1)
+    }
+
     private var cloudSTTSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 3) {
                 ForEach(OnboardingCloudSTT.allCases) { item in
                     let selected = cloudSTT == item
                     Button {
+                        voiceModeEditedByUser = true
                         cloudSTT = item
                         downloadError = nil
                     } label: {
@@ -1209,26 +1311,33 @@ private struct OnboardingRootView: View {
     }
 
     private var parakeetDetailLine: String {
-        if appState.isParakeetInstalled {
+        if areRequiredVoiceModelsReady {
             return "Installed. Runs on the Apple Neural Engine ($0, offline)."
         }
         let note = appState.parakeetStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
-        if appState.isParakeetDownloading {
-            return note.isEmpty ? "Downloading in the background…" : note
+        if isVoicePackBusy {
+            return note.isEmpty ? "Downloading voice pack…" : note
         }
         if !note.isEmpty {
             return note
         }
-        return downloadVoicePack
-            ? "About 2.5x more accurate on casual speech (~632 MB once, $0). Downloads in the background after you finish."
-            : "Skipped for now. You can add it any time in Settings."
+        if requiresSilero {
+            return "Silero VAD + \(appState.parakeetModelChoice.shortName) ($0 offline, one-time download)."
+        }
+        return "\(appState.parakeetModelChoice.shortName) ($0 offline, one-time download)."
     }
 
-    /// Finishes setup immediately. The speech-detection model (~2 MB) and, when chosen, the voice
-    /// pack download in the background; Benson uses the bundled engine until they are ready and
-    /// switches over by itself.
+    private func advanceIfVoicePackFinished() {
+        guard step == 3, areRequiredVoiceModelsReady else { return }
+        downloadError = nil
+        appState.hasCompletedOnboarding = true
+        go(to: 4)
+    }
+
+    /// Downloads any missing required voice-pack models before advancing to Done.
+    /// Never overwrites existing STT or Silero preferences unless the user explicitly changed mode here.
     private func finishVoiceSetup() {
-        if useCloudSTT && cloudSTT == .groq && !appState.hasGroqKey {
+        if effectiveSTTMode == .groq && !appState.hasGroqKey {
             let trimmed = groqKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 let status = KeychainStore.saveWithStatus(trimmed, for: .groq)
@@ -1241,20 +1350,20 @@ private struct OnboardingRootView: View {
             }
         }
         downloadError = nil
-        appState.useSileroVAD = true
-        if useCloudSTT {
-            appState.sttMode = cloudSTT == .groq ? .groq : .openAI
-        } else {
-            appState.sttMode = EarlybirdLocalSTT.isAvailableOnDisk() ? .earlybird : .parakeet
+        if voiceModeEditedByUser {
+            appState.sttMode = effectiveSTTMode
         }
-        if !appState.isSileroVADInstalled && !appState.isSileroVADDownloading {
+        if areRequiredVoiceModelsReady {
+            appState.hasCompletedOnboarding = true
+            go(to: 4)
+            return
+        }
+        if requiresSilero && !appState.isSileroVADInstalled && !appState.isSileroVADDownloading {
             SileroVADController.shared.downloadAndLoad()
         }
-        if requiresParakeet && downloadVoicePack && !appState.isParakeetInstalled && !appState.isParakeetDownloading {
+        if requiresParakeet && !appState.isParakeetInstalled && !appState.isParakeetDownloading {
             ParakeetLocalSTT.shared.downloadModel()
         }
-        appState.hasCompletedOnboarding = true
-        go(to: 4)
     }
 
     private func toggleLaunchAtLogin(_ enabled: Bool) {
@@ -1319,29 +1428,6 @@ private struct OnboardingRootView: View {
                 )
             }
             .padding(.top, 14)
-
-            if appState.isParakeetDownloading {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let fraction = appState.parakeetDownloadFraction {
-                        ProgressView(value: fraction)
-                            .controlSize(.small)
-                            .accessibilityLabel("Voice pack download")
-                    }
-                    Text(appState.parakeetStatusNote.isEmpty
-                         ? "The voice pack is downloading in the background."
-                         : "\(appState.parakeetStatusNote). You can start using Benson now.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(p.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 10)
-            } else if !appState.parakeetStatusNote.isEmpty && !appState.isParakeetInstalled && requiresParakeet {
-                Text("\(appState.parakeetStatusNote) Benson keeps working with the built-in engine; retry in Settings.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 10)
-            }
 
             Spacer(minLength: 8)
 

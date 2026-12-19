@@ -1401,11 +1401,15 @@ public final class AppState: ObservableObject {
             ? Self.replyWithHeardLine(spokenText, heard: recentHeardCommand())
             : spokenText
 
-        if let rect = Self.replySamplingRect(for: anchor),
-           let luma = ScreenVisionEngine.shared.regionLuminance(in: rect) {
-            self.replyUseLightSurface = Self.shouldUseLightReplyCard(backgroundLuminance: luma)
-        } else {
-            self.replyUseLightSurface = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        let isStreamContinuation = isReplyStreaming
+            || (replyText.map { !$0.isEmpty && (trimmed.hasPrefix($0) || $0.hasPrefix(trimmed)) } ?? false)
+        if !isStreamContinuation {
+            if let rect = Self.replySamplingRect(for: anchor),
+               let luma = ScreenVisionEngine.shared.regionLuminance(in: rect) {
+                self.replyUseLightSurface = Self.shouldUseLightReplyCard(backgroundLuminance: luma)
+            } else {
+                self.replyUseLightSurface = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+            }
         }
         let cleanedActionLabel = resolvedActionLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasValidAction = (cleanedActionLabel?.isEmpty == false) && resolvedAction != nil

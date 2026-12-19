@@ -696,12 +696,12 @@ public final class SafetyGate {
                         )
                     }
                     return SafetyRisk(
-                        reason: "Link to a site you did not ask for, opened after reading web content. It opens in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel.",
+                        reason: "Link to a site you did not ask for, opened after reading web content.",
                         summary: "Open \(url.host ?? "link")",
                         preview: String(normalized.prefix(100)),
                         allowSessionRemember: false,
                         fullPayload: normalized,
-                        autoProceedSeconds: autoProceedCountdownSeconds,
+                        autoProceedSeconds: nil,
                         ignoresGlobalToggle: true
                     )
                 }
@@ -1010,17 +1010,16 @@ public final class SafetyGate {
         guard !typed.isEmpty, isMessagingContext(app: app, windowTitle: outbound.windowTitle) else { return nil }
         let title = outbound.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let place = title.isEmpty ? app : "\(app): \(title.prefix(44))"
-        let autoProceed: Double? = webTainted ? nil : autoProceedCountdownSeconds
         let reason = webTainted
             ? "Sending this message after viewing web or message content requires explicit confirmation."
-            : "Sends this message. It goes out in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel."
+            : "Sends this message. Confirm before sending."
         return SafetyRisk(
             reason: reason,
             summary: "Send in \(place)",
             preview: String(typed.prefix(280)),
             allowSessionRemember: false,
             fullPayload: "\(trigger)|\(typed)",
-            autoProceedSeconds: autoProceed,
+            autoProceedSeconds: nil,
             ignoresGlobalToggle: outbound.confirmSends || webTainted
         )
     }
@@ -1479,25 +1478,25 @@ public final class SafetyGate {
             allowSessionRemember: risk.allowSessionRemember
         )
         SoundCuePlayer.shared.play(.confirm)
-        // A 3-second countdown is over before a spoken prompt would finish, so only full confirmations are read out.
-        if state.voiceReplyChoice != .off && risk.autoProceedSeconds == nil {
+        if state.voiceReplyChoice != .off {
             DarianTTSPlayer.shared.speak("Please confirm: \(risk.summary)", voice: state.voiceReplyChoice)
         }
 
-        // A countdown risk proceeds when its time runs out; everything else cancels safely after 15 s.
-        let proceedsOnTimeout = risk.autoProceedSeconds != nil
-        let timeoutSeconds = risk.autoProceedSeconds ?? Self.confirmationTimeoutSeconds
-        activeConfirmationTimeoutSeconds = timeoutSeconds
-        let timeoutNs = UInt64(timeoutSeconds * 1_000_000_000)
-        let approved = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            self.confirmationContinuation?.resume(returning: false)
-            self.confirmationContinuation = cont
-
-            self.timeoutTask?.cancel()
-            self.timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                guard !Task.isCancelled else { return }
-                self?.resolveConfirmation(approved: proceedsOnTimeout)
+        // Wait until the user explicitly confirms or cancels (no countdown timer, no auto-confirm).
+        let gate = self
+        let approved = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                self.confirmationContinuation?.resume(returning: false)
+                self.confirmationContinuation = cont
+                self.timeoutTask?.cancel()
+                self.timeoutTask = nil
+                if Task.isCancelled {
+                    self.resolveConfirmation(approved: false)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                gate.resolveConfirmation(approved: false)
             }
         }
 

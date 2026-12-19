@@ -37,7 +37,10 @@ public final class HUDOverlayController {
     private var replyPanel: HUDPassthroughPanel?
     private var replyHideTask: Task<Void, Never>?
     private var measuredReplyCardSize: CGSize = .zero
+    private var measuredReplyCharCount: Int = 0
     private var lastSampledReplyRect: CGRect?
+    private var hasLockedReplySurface: Bool = false
+    private var lockedReplyBaseText: String = ""
     private var isReplyHovered: Bool = false
     private var replyDodgeDepth: Int = 0
     private var primaryScreenHeight: CGFloat = 0
@@ -63,7 +66,10 @@ public final class HUDOverlayController {
             replyPanel?.close()
             replyPanel = nil
             measuredReplyCardSize = .zero
+            measuredReplyCharCount = 0
             lastSampledReplyRect = nil
+            hasLockedReplySurface = false
+            lockedReplyBaseText = ""
             replyDodgeDepth = 0
             if isReplyHovered {
                 isReplyHovered = false
@@ -313,6 +319,37 @@ public final class HUDOverlayController {
         return height > maxBodyHeight
     }
 
+    /// Synchronously estimates the rendered reply card size before SwiftUI's first layout pass so
+    /// the floating panel opens at its final height and samples surface contrast behind the exact card rect.
+    internal static func estimatedReplyCardSize(
+        for text: String,
+        maxCardWidth: CGFloat = 350,
+        maxBodyHeight: CGFloat = 280,
+        hasAction: Bool = false
+    ) -> CGSize {
+        let measuredText = plainTextForMeasurement(text)
+        guard !measuredText.isEmpty else { return CGSize(width: maxCardWidth, height: 40) }
+        let isCompactSingleLine = measuredText.count <= 44 && !measuredText.contains("\n") && !hasAction
+        let hPad: CGFloat = isCompactSingleLine ? 28 : 32
+        let vPad: CGFloat = isCompactSingleLine ? 17 : 24
+        let innerWidth = max(1, maxCardWidth - hPad)
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2.5
+        style.lineBreakMode = .byWordWrapping
+        let font = NSFont.systemFont(ofSize: 13.8, weight: .medium)
+        let attr = NSAttributedString(string: measuredText, attributes: [.font: font, .paragraphStyle: style])
+        let rect = attr.boundingRect(
+            with: CGSize(width: innerWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        )
+        let bodyH = min(maxBodyHeight, ceil(rect.height))
+        let extraActionH: CGFloat = hasAction ? 28 : 0
+        let w = min(maxCardWidth, max(72, ceil(rect.width) + hPad + 8))
+        let h = min(replyMaxCardHeight, max(34, bodyH + vPad + extraActionH))
+        return CGSize(width: w, height: h)
+    }
+
     private var visibleReplyCGFrame: CGRect? {
         guard let panel = replyPanel, panel.isVisible else { return nil }
         let primaryH = primaryScreenHeight > 0
@@ -439,6 +476,7 @@ public final class HUDOverlayController {
             return
         }
         measuredReplyCardSize = clamped
+        measuredReplyCharCount = boundAppState?.replyText?.count ?? 0
         if let appState = boundAppState {
             syncReplyPanelFromCurrentState(appState: appState)
         }
@@ -526,7 +564,10 @@ public final class HUDOverlayController {
             }
             guard let panel = replyPanel, panel.isVisible else {
                 measuredReplyCardSize = .zero
-            lastSampledReplyRect = nil
+                measuredReplyCharCount = 0
+                lastSampledReplyRect = nil
+                hasLockedReplySurface = false
+                lockedReplyBaseText = ""
                 return
             }
             // Immediately release mouse events so fading reply cards never intercept clicks.
@@ -536,7 +577,10 @@ public final class HUDOverlayController {
                 replyHideTask = nil
                 panel.orderOut(nil)
                 measuredReplyCardSize = .zero
-            lastSampledReplyRect = nil
+                measuredReplyCharCount = 0
+                lastSampledReplyRect = nil
+                hasLockedReplySurface = false
+                lockedReplyBaseText = ""
             } else if replyHideTask == nil {
                 replyHideTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 280_000_000)
@@ -546,7 +590,10 @@ public final class HUDOverlayController {
                     if !stillHasReply {
                         self.replyPanel?.orderOut(nil)
                         self.measuredReplyCardSize = .zero
+                        self.measuredReplyCharCount = 0
                         self.lastSampledReplyRect = nil
+                        self.hasLockedReplySurface = false
+                        self.lockedReplyBaseText = ""
                     }
                 }
             }
@@ -556,19 +603,64 @@ public final class HUDOverlayController {
         replyHideTask?.cancel()
         replyHideTask = nil
 
+        let currentReply = replyText ?? ""
+        let isContinuation = !lockedReplyBaseText.isEmpty
+            && (currentReply.hasPrefix(lockedReplyBaseText) || lockedReplyBaseText.hasPrefix(currentReply))
+        if !isContinuation {
+            hasLockedReplySurface = false
+            lockedReplyBaseText = currentReply
+            measuredReplyCardSize = .zero
+            measuredReplyCharCount = 0
+        } else {
+            lockedReplyBaseText = currentReply
+            // Allow a growing streamed reply to widen cleanly past an earlier narrow single-line width.
+            if currentReply.count > measuredReplyCharCount && measuredReplyCardSize.width < Self.replyMaxCardWidth - 4 {
+                measuredReplyCardSize = .zero
+            }
+        }
+
+        let hasAction = (appState.replyActionLabel?.isEmpty == false) && appState.replyAction != nil
         let cardSize = (measuredReplyCardSize.width > 1 && measuredReplyCardSize.height > 1)
             ? measuredReplyCardSize
-            : CGSize(width: Self.replyMaxCardWidth, height: 96)
+            : Self.estimatedReplyCardSize(for: currentReply, maxCardWidth: Self.replyMaxCardWidth, hasAction: hasAction)
 
         let localCenter: CGPoint
         if isAnchoredOnTarget, let anchor = replyAnchor {
             localCenter = contextualReplyPosition(for: anchor, in: entry, drawings: drawings, cardSize: cardSize)
         } else {
             let statusActive = HUDCanvasView.isStatusWidgetActive(appState: appState, guideActive: guideActive)
+            let undoOnly = StatusPillController.showsUndoChipOnly(
+                phase: appState.phase,
+                canUndoLastTask: appState.canUndoLastTask,
+                hasPendingConfirmation: pendingConfirm != nil,
+                isScreenRecording: appState.isScreenRecording,
+                recordingCountdown: appState.screenRecordingCountdown,
+                isGuideActive: guideActive,
+                errorPillLabel: appState.errorPillLabel,
+                pausedByUserTakeover: appState.pausedByUserTakeover
+            )
+            let openMicActive = StatusPillController.showsOpenMicIndicator(
+                phase: appState.phase,
+                isSessionAwake: appState.isSessionAwake,
+                isListeningEnabled: appState.isWakeListeningEnabled,
+                isPausedForLock: appState.isListeningPausedForLock,
+                hasOtherPillContent: StatusPillController.hasBlockingPillContent(
+                    phase: appState.phase,
+                    hasPendingConfirmation: pendingConfirm != nil,
+                    isScreenRecording: appState.isScreenRecording,
+                    recordingCountdown: appState.screenRecordingCountdown,
+                    canUndoLastTask: appState.canUndoLastTask,
+                    errorPillLabel: appState.errorPillLabel,
+                    pausedByUserTakeover: appState.pausedByUserTakeover,
+                    isGuideActive: guideActive
+                )
+            )
             let desiredTop = HUDCanvasView.topReplyOffset(
                 notchHeight: entry.notchHeight,
                 statusWidgetActive: statusActive,
-                hasBackgroundPiP: appState.backgroundPiPThumbnail != nil
+                hasBackgroundPiP: appState.backgroundPiPThumbnail != nil,
+                openMicIndicatorActive: openMicActive,
+                undoChipOnly: undoOnly
             )
             let avoidLocal: CGRect? = replyAvoidRect.flatMap { rect in
                 let local = CGRect(
@@ -599,30 +691,24 @@ public final class HUDOverlayController {
             shadowPad: Self.replyShadowPad
         )
 
-        let panel = ensureReplyPanel(appState: appState)
-        panel.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
-        panel.ignoresMouseEvents = (replyDodgeDepth > 0)
-        if panel.frame != targetFrame {
-            panel.setFrame(targetFrame, display: true)
-        }
         let cardCGRect = CGRect(
             x: entry.cgFrame.minX + localCenter.x - cardSize.width * 0.5,
             y: entry.cgFrame.minY + localCenter.y - cardSize.height * 0.5,
             width: cardSize.width,
             height: cardSize.height
         )
-        let shouldResample: Bool = {
-            guard let prev = lastSampledReplyRect else { return true }
-            return abs(prev.midX - cardCGRect.midX) > 16
-                || abs(prev.midY - cardCGRect.midY) > 16
-                || abs(prev.width - cardCGRect.width) > 32
-                || abs(prev.height - cardCGRect.height) > 32
-        }()
-        if shouldResample {
+        // Lock dark/light contrast ONCE synchronously before showing the reply so a visible card never flips mid-display.
+        if !hasLockedReplySurface {
+            hasLockedReplySurface = true
             lastSampledReplyRect = cardCGRect
-            Task { @MainActor in
-                appState.refreshReplySurfaceLuminance(in: cardCGRect)
-            }
+            appState.refreshReplySurfaceLuminance(in: cardCGRect)
+        }
+
+        let panel = ensureReplyPanel(appState: appState)
+        panel.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
+        panel.ignoresMouseEvents = (replyDodgeDepth > 0)
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: true)
         }
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -873,13 +959,21 @@ public struct HUDCanvasView: View {
     public nonisolated static func topReplyOffset(
         notchHeight: CGFloat,
         statusWidgetActive: Bool,
-        hasBackgroundPiP: Bool
+        hasBackgroundPiP: Bool,
+        openMicIndicatorActive: Bool = false,
+        undoChipOnly: Bool = false
     ) -> CGFloat {
         let notch = max(notchHeight, 26)
         if statusWidgetActive {
-            return notch + (hasBackgroundPiP ? 248 : 112)
+            if undoChipOnly {
+                return notch + 44
+            }
+            return notch + (hasBackgroundPiP ? 236 : 86)
         }
-        return notch + 20
+        if openMicIndicatorActive {
+            return notch + 38
+        }
+        return notch + 16
     }
 
     private var statusWidgetActive: Bool {
@@ -1361,7 +1455,7 @@ private struct HUDReplyPanelView: View {
                 .transition(.scale(scale: 0.94).combined(with: .opacity))
             }
         }
-        .frame(width: maxCardWidth, height: maxCardHeight, alignment: .center)
+        .frame(maxWidth: maxCardWidth, alignment: .center)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.replyText != nil)
     }
@@ -1466,7 +1560,7 @@ private struct TypewriterReplyCardView: View {
         fullAttr: AttributedString,
         totalDisplayChars: Int
     ) -> some View {
-        let activeLimit: Int? = (!isStreaming && revealedCount < totalDisplayChars) ? max(1, revealedCount) : nil
+        let activeLimit: Int? = (revealedCount < totalDisplayChars) ? max(1, revealedCount) : nil
         // Measure tightly against the full text (hugging short replies snugly instead of stretching to 350pt)
         // while revealing smoothly with zero horizontal jitter or word-wrap jumps.
         replyTextContent(
@@ -1527,8 +1621,8 @@ private struct TypewriterReplyCardView: View {
                             endPoint: .bottom
                         )
                     )
-                    .onChange(of: fullText.count) { _, _ in
-                        guard isStreaming && !isHovered else { return }
+                    .onChange(of: revealedCount) { _, _ in
+                        guard !isHovered else { return }
                         proxy.scrollTo("reply-bottom-anchor", anchor: .bottom)
                     }
                 }
@@ -1643,7 +1737,7 @@ private struct TypewriterReplyCardView: View {
             copyResetTask?.cancel()
             copyResetTask = nil
         }
-        .task(id: fullText) {
+        .task(id: "\(fullText)\u{0}\(isStreaming ? 1 : 0)") {
             let total = isStreaming ? fullText.count : HUDOverlayController.plainTextForMeasurement(fullText).count
             guard total > 0 else {
                 revealedCount = 0
@@ -1651,26 +1745,24 @@ private struct TypewriterReplyCardView: View {
                 didCopy = false
                 return
             }
-            if isStreaming {
-                revealedCount = total
-                lastFullText = fullText
-                return
-            }
-            // When finalizing a previously streamed reply, keep all text revealed instead of restarting from 2 chars
-            if !lastFullText.isEmpty && (fullText.hasPrefix(lastFullText) || lastFullText.hasPrefix(fullText)) {
-                revealedCount = total
-                lastFullText = fullText
-                return
-            }
+            let isContinuation = !lastFullText.isEmpty
+                && (fullText.hasPrefix(lastFullText) || lastFullText.hasPrefix(fullText))
             lastFullText = fullText
-            didCopy = false
+            if !isContinuation {
+                didCopy = false
+            }
             // Reduce Motion: show the whole reply at once instead of the typewriter reveal.
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 revealedCount = total
                 return
             }
-            // Start cleanly with first 2 chars so card opens with substance, then stream at ~200 chars/sec (2 chars / 10ms)
-            revealedCount = min(total, 2)
+            // New reply starts with first 2 chars; streaming updates and finalization smoothly
+            // continue from the current reveal point at ~200 chars/sec (2 chars / 10ms) with zero jump.
+            if !isContinuation {
+                revealedCount = min(total, 2)
+            } else {
+                revealedCount = min(max(revealedCount, min(total, 2)), total)
+            }
             while revealedCount < total {
                 try? await Task.sleep(nanoseconds: 10_000_000)
                 if Task.isCancelled { return }

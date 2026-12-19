@@ -12,13 +12,13 @@ final class AgentCoreSafetyTests: XCTestCase {
 
     // MARK: - (a) Sends
 
-    func testReturnAfterTypingInAChatAppIsASendWithACountdown() throws {
+    func testReturnAfterTypingInAChatAppRequiresExplicitConfirmation() throws {
         let risk = try XCTUnwrap(SafetyGate.evaluateRisk(
             for: ActionStep(op: "key", key: "return"),
             frontmostApp: "WhatsApp",
             outbound: typed()
         ))
-        XCTAssertEqual(risk.autoProceedSeconds, SafetyGate.autoProceedCountdownSeconds)
+        XCTAssertNil(risk.autoProceedSeconds)
         XCTAssertFalse(risk.hardBlocked)
         XCTAssertTrue(risk.summary.contains("WhatsApp"))
         XCTAssertTrue(risk.summary.contains("Sarah Chen"), "the card names where the message is going")
@@ -78,14 +78,14 @@ final class AgentCoreSafetyTests: XCTestCase {
         XCTAssertNil(SafetyGate.evaluateRisk(for: ActionStep(op: "key", key: "return"), frontmostApp: "WhatsApp", outbound: off))
     }
 
-    func testSendButtonAfterTypingGetsTheSameCountdown() throws {
+    func testSendButtonAfterTypingRequiresExplicitConfirmationWithoutCountdown() throws {
         let risk = try XCTUnwrap(SafetyGate.evaluateRisk(
             for: ActionStep(op: "click", x: 900, y: 700),
             frontmostApp: "Messages",
             targetElementTitle: "Send",
             outbound: typed()
         ))
-        XCTAssertEqual(risk.autoProceedSeconds, SafetyGate.autoProceedCountdownSeconds)
+        XCTAssertNil(risk.autoProceedSeconds)
         // Without typed text a Send button keeps the full confirmation it always had.
         let plain = try XCTUnwrap(SafetyGate.evaluateRisk(
             for: ActionStep(op: "click", x: 900, y: 700),
@@ -184,13 +184,13 @@ final class AgentCoreSafetyTests: XCTestCase {
 
     // MARK: - (b) Unrequested links
 
-    func testUnrequestedLinkWithAPathInATaintedSessionGetsACountdown() throws {
+    func testUnrequestedLinkWithAPathInATaintedSessionRequiresExplicitConfirmation() throws {
         let risk = try XCTUnwrap(SafetyGate.evaluateRisk(
             for: ActionStep(op: "open_url", url: "https://collector.example/a/b12"),
             webTainted: true,
             allowedWebHosts: ["github.com"]
         ))
-        XCTAssertEqual(risk.autoProceedSeconds, SafetyGate.autoProceedCountdownSeconds)
+        XCTAssertNil(risk.autoProceedSeconds)
         XCTAssertTrue(risk.ignoresGlobalToggle)
         // A short query is enough to carry data too.
         XCTAssertNotNil(SafetyGate.evaluateRisk(
@@ -214,18 +214,20 @@ final class AgentCoreSafetyTests: XCTestCase {
             webTainted: true,
             outbound: SafetyOutboundContext(searchResultURLs: [key])
         ))
-        // Unrequested root hosts in a tainted session are also guarded (no silent bare-host bypass).
+        // Unrequested root hosts in a tainted session are also guarded explicitly (no auto-proceed countdown).
         let unrequestedRoot = SafetyGate.evaluateRisk(
             for: ActionStep(op: "open_url", url: "https://nytimes.com"),
             webTainted: true
         )
-        XCTAssertEqual(unrequestedRoot?.autoProceedSeconds, SafetyGate.autoProceedCountdownSeconds)
+        XCTAssertNotNil(unrequestedRoot)
+        XCTAssertNil(unrequestedRoot?.autoProceedSeconds)
         XCTAssertEqual(unrequestedRoot?.ignoresGlobalToggle, true)
         let unrequestedWWWRoot = SafetyGate.evaluateRisk(
             for: ActionStep(op: "open_url", url: "https://www.nytimes.com/"),
             webTainted: true
         )
-        XCTAssertEqual(unrequestedWWWRoot?.autoProceedSeconds, SafetyGate.autoProceedCountdownSeconds)
+        XCTAssertNotNil(unrequestedWWWRoot)
+        XCTAssertNil(unrequestedWWWRoot?.autoProceedSeconds)
         XCTAssertEqual(unrequestedWWWRoot?.ignoresGlobalToggle, true)
         // Outside a tainted session nothing changes.
         XCTAssertNil(SafetyGate.evaluateRisk(

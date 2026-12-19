@@ -2256,6 +2256,8 @@ public final class JarvisOrchestrator {
         var taskUsesAutoToolChoice = false
         /// True once a step that changes the screen or an app's state ran: only such tasks are checked after done.
         var taskChangedSomething = false
+        /// True once an information-gathering tool ran in this task (so the final answer should be shown).
+        var taskRanInfoTool = false
         /// Steps that had to use the front window even though Background Mode is on.
         var foregroundStepsInBackgroundMode = 0
         var toolCallNudges = 0
@@ -2344,6 +2346,7 @@ public final class JarvisOrchestrator {
                     )
                     let allowMidStreamExec = !ignoreHonorable || hasDecisionTriage
                     let wantsLiveSay = !Self.looksLikeAnnotateCommand(command)
+                        && !(taskChangedSomething && !taskRanInfoTool && !Self.commandAsksForAnswer(activeUserCommand))
                     let sayGate = LiveSayStreamGate(
                         initiallyAllowed: allowMidStreamExec && wantsLiveSay,
                         pausedForTriage: !allowMidStreamExec && wantsLiveSay
@@ -3369,6 +3372,7 @@ public final class JarvisOrchestrator {
                     )
                     let allowMidStreamExec = !ignoreHonorable || hasDecisionTriage
                     let wantsLiveSay = !Self.looksLikeAnnotateCommand(command)
+                        && !(taskChangedSomething && !taskRanInfoTool && !Self.commandAsksForAnswer(activeUserCommand))
                     let sayGate = LiveSayStreamGate(
                         initiallyAllowed: allowMidStreamExec && wantsLiveSay,
                         pausedForTriage: !allowMidStreamExec && wantsLiveSay
@@ -3487,6 +3491,7 @@ public final class JarvisOrchestrator {
             }
             if llmResult.serverWebSearches > 0 {
                 sessionWebTainted = true
+                taskRanInfoTool = true
                 state.appendLog("Server-side web search: \(llmResult.serverWebSearches) search\(llmResult.serverWebSearches == 1 ? "" : "es") in this turn")
             }
 
@@ -3729,9 +3734,13 @@ public final class JarvisOrchestrator {
                 )
                 guard isTaskStillCurrent(taskID) else { return }
             }
-            if (streamExecutedCount > 0 || !remainingActions.isEmpty)
-                && plan.actions.contains(where: { Self.isScreenMutatingOp($0.op) }) {
-                taskChangedSomething = true
+            if streamExecutedCount > 0 || !remainingActions.isEmpty {
+                if plan.actions.contains(where: { Self.isScreenMutatingOp($0.op) }) {
+                    taskChangedSomething = true
+                }
+                if plan.actions.contains(where: { Self.infoGatheringOps.contains($0.op) }) {
+                    taskRanInfoTool = true
+                }
             }
             if state.backgroundModeEnabled {
                 foregroundStepsInBackgroundMode += BackgroundModePolicy.foregroundSteps(inResultLines: combinedResults)
@@ -3927,7 +3936,14 @@ public final class JarvisOrchestrator {
                 if let say = sayForFinish,
                    !say.isEmpty,
                    stalledOut
-                    || shouldDisplayReply(say, actionsRan: !plan.actions.isEmpty, hasDrawings: drewThisTurn)
+                    || shouldDisplayReply(
+                        say,
+                        actionsRan: !plan.actions.isEmpty,
+                        hasDrawings: drewThisTurn,
+                        taskChangedSomething: taskChangedSomething,
+                        taskRanInfoTool: taskRanInfoTool,
+                        userCommand: activeUserCommand
+                    )
                     || Self.looksLikeClarificationOrWait(say) {
                     if IgnorePolicy.assistantInvitedAReply(say) {
                         lastEngagementAt = Date()
@@ -8991,13 +9007,32 @@ public final class JarvisOrchestrator {
         "stripe": "stripe.com"
     ]
 
-    private nonisolated static func extractHosts(from text: String) -> Set<String> {
+    private nonisolated static let openPrefixRealBrands: Set<String> = [
+        "ai", "router", "source", "streetmap", "collective", "vpn", "ssl", "jdk", "sea", "table", "office"
+    ]
+
+    public nonisolated static func extractHosts(from text: String) -> Set<String> {
         var hosts = Set(HoistedLinkDetector.shared.extractURLHosts(from: text))
+        // Handle STT merging a navigation verb onto a domain ("Openchess.com" -> "chess.com").
+        for host in Array(hosts) {
+            let lowerHost = host.lowercased()
+            guard let dotIdx = lowerHost.firstIndex(of: ".") else { continue }
+            let firstLabel = String(lowerHost[..<dotIdx])
+            let rest = String(lowerHost[dotIdx...])
+            for verb in ["open", "visit", "goto"] where firstLabel.hasPrefix(verb) {
+                let stripped = String(firstLabel.dropFirst(verb.count))
+                guard !stripped.isEmpty,
+                      !(verb == "open" && openPrefixRealBrands.contains(stripped)) else { continue }
+                hosts.insert(stripped + rest)
+            }
+        }
         // Also seed canonical hosts for spoken brand names ("go to youtube", "open github", "check reddit")
         let lower = text.lowercased()
         let words = Set(lower.split { !$0.isLetter && !$0.isNumber }.map(String.init))
-        for (keyword, host) in spokenBrandHosts where words.contains(keyword) {
-            hosts.insert(host)
+        for (keyword, host) in spokenBrandHosts {
+            if words.contains(keyword) || words.contains("open" + keyword) || words.contains("goto" + keyword) {
+                hosts.insert(host)
+            }
         }
         if lower.contains(" x ") || lower.hasSuffix(" x") || lower.contains("x.com") {
             hosts.insert("x.com")
@@ -9202,7 +9237,8 @@ public final class JarvisOrchestrator {
             "opening ", "opened ", "clicking ", "clicked ", "scrolling ", "scrolled ",
             "typing ", "typed ", "closing ", "closed ", "switching ", "switched ",
             "navigating ", "navigated ", "searching ", "i've ", "i have ", "i just ",
-            "i'll ", "i will ", "let me "
+            "i'll ", "i will ", "let me ", "you're on ", "you are on ", "you're now ",
+            "you are now ", "now on ", "it's open", "that's open", "that is open"
         ]
         return !trivialPrefixes.contains { low.hasPrefix($0) }
     }
@@ -9584,19 +9620,73 @@ public final class JarvisOrchestrator {
         }.value
     }
 
-    /// Suppresses redundant "I opened X / Done / Clicked Y" confirmations after visible UI actions,
+    /// Tools that read or fetch data whose result the user expects Benson to report back.
+    public nonisolated static let infoGatheringOps: Set<String> = [
+        "web_search", "fetch_url", "read_text", "find_files", "read_file",
+        "cdp_eval", "shell", "applescript", "mcp_call"
+    ]
+
+    /// True when the user's command asks for information, reading, explanation, or a spoken answer
+    /// (as opposed to a pure action request like "Can you take me to X?" or "Click play").
+    public nonisolated static func commandAsksForAnswer(_ command: String) -> Bool {
+        let low = command
+            .replacingOccurrences(of: "’", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !low.isEmpty else { return false }
+        let padded = " \(low) "
+        let infoPhrases = [
+            " what ", " what's ", " whats ", " who ", " who's ", " whos ",
+            " when ", " when's ", " where ", " where's ", " why ", " how ",
+            " which ", " tell me", " explain", " summarize", " summarise",
+            " read ", " check if", " check whether", " check my", " check the",
+            " is there", " are there", " do you know", " do you see",
+            " can you see", " can you tell", " can you read", " can you hear",
+            " find out", " list ", " count ", " translate", " define ", " compare ",
+            " recommend"
+        ]
+        return infoPhrases.contains { padded.contains($0) }
+    }
+
+    /// Suppresses redundant "I opened X / You're on X now / Done" confirmations after visible UI actions
+    /// (including multi-turn tasks whose final verification turn has `actions: []`),
     /// while ALWAYS displaying clarifying questions, factual answers, drawings explanations, or errors.
-    public nonisolated static func shouldDisplayReply(_ text: String, actionsRan: Bool, hasDrawings: Bool) -> Bool {
-        if !actionsRan || hasDrawings { return true }
+    public nonisolated static func shouldDisplayReply(
+        _ text: String,
+        actionsRan: Bool,
+        hasDrawings: Bool,
+        taskChangedSomething: Bool = false,
+        taskRanInfoTool: Bool = false,
+        userCommand: String = ""
+    ) -> Bool {
+        if hasDrawings { return true }
         if text.contains("?") { return true }
         let low = text.lowercased()
         let errorCues = ["couldn't", "could not", "unable", "failed", "error", "need ", "please ", "which ", "sorry", "not found", "password", "blocked"]
         if errorCues.contains(where: { low.contains($0) }) { return true }
-        return false
+        if actionsRan { return false }
+        if taskChangedSomething && !taskRanInfoTool && !commandAsksForAnswer(userCommand) {
+            return false
+        }
+        return true
     }
 
-    private func shouldDisplayReply(_ text: String, actionsRan: Bool, hasDrawings: Bool) -> Bool {
-        Self.shouldDisplayReply(text, actionsRan: actionsRan, hasDrawings: hasDrawings)
+    private func shouldDisplayReply(
+        _ text: String,
+        actionsRan: Bool,
+        hasDrawings: Bool,
+        taskChangedSomething: Bool = false,
+        taskRanInfoTool: Bool = false,
+        userCommand: String = ""
+    ) -> Bool {
+        Self.shouldDisplayReply(
+            text,
+            actionsRan: actionsRan,
+            hasDrawings: hasDrawings,
+            taskChangedSomething: taskChangedSomething,
+            taskRanInfoTool: taskRanInfoTool,
+            userCommand: userCommand
+        )
     }
 
     /// Instant zero-LLM voice parser for changing reasoning / effort level hands-free.

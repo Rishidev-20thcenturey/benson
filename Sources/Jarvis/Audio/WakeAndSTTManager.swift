@@ -3074,6 +3074,20 @@ public final class WakeAndSTTManager {
                 let contentActuallyChanged = (normalized != lastNormalizedCommand)
                 latestCommandText = cmd
 
+                // Promote the small open-mic pill to the active Listening orb the instant live speech
+                // reads as addressed to Benson, so open-mic follow-ups feel just as snappy as wake word.
+                if !isSteeringCapture,
+                   !capturedViaWakeWord,
+                   !capturedViaManualTrigger,
+                   !requiresVerificationBeforeLiveActions,
+                   appState.phase == .sleeping,
+                   !JarvisOrchestrator.shared.hasRunningTask,
+                   !Self.isTrivialOpenSessionNoise(cmd, wakeWord: appState.wakeWord),
+                   OpenMicAddressee.shouldShowListeningOrb(cmd) {
+                    appState.phase = .listening
+                    StatusPillController.shared.syncNow(appState: appState)
+                }
+
                 if contentActuallyChanged {
                     lastNormalizedCommand = normalized
                     lastCommandChangedAt = CFAbsoluteTimeGetCurrent()
@@ -3441,12 +3455,22 @@ public final class WakeAndSTTManager {
             SoundCuePlayer.shared.play(.wake)
         }
 
-        // Show the status orb INSTANTLY (0ms delay) on explicit "Jarvis" wake or manual trigger,
-        // while keeping passive open-session capture silent so side chatter with friends NEVER flashes the pill!
-        if !asSteering && (viaWakeWord || manualTrigger) {
-            if viaWakeWord { AppState.shared.dismissReply() }
-            AppState.shared.phase = .listening
-            StatusPillController.shared.syncNow(appState: AppState.shared)
+        // Show the status orb INSTANTLY (0ms delay) on explicit wake or manual trigger, and on
+        // open-session partials that already read as addressed to Benson, while keeping side chatter silent.
+        if !asSteering {
+            if viaWakeWord || manualTrigger {
+                if viaWakeWord { AppState.shared.dismissReply() }
+                AppState.shared.phase = .listening
+                StatusPillController.shared.syncNow(appState: AppState.shared)
+            } else if !latestCommandText.isEmpty,
+                      !requiresVerificationBeforeLiveActions,
+                      AppState.shared.phase == .sleeping,
+                      !JarvisOrchestrator.shared.hasRunningTask,
+                      !Self.isTrivialOpenSessionNoise(latestCommandText, wakeWord: AppState.shared.wakeWord),
+                      OpenMicAddressee.shouldShowListeningOrb(latestCommandText) {
+                AppState.shared.phase = .listening
+                StatusPillController.shared.syncNow(appState: AppState.shared)
+            }
         }
 
         let waitMs: UInt64 = latestCommandText.isEmpty
@@ -3882,7 +3906,11 @@ public final class WakeAndSTTManager {
                 hasFiredPerceptionWarmup = true
                 onPerceptionWarmup?(cmd)
             }
-            if !fromOpenSession {
+            let promoteOpenSessionThinking = fromOpenSession
+                && !shouldVerifySpeaker
+                && !isTentativeOpenNoise
+                && !Self.shouldDropOpenMicCommand(cmd, filterEnabled: AppState.shared.useLocalAddresseeFilter)
+            if !fromOpenSession || promoteOpenSessionThinking {
                 AppState.shared.phase = .thinking
                 StatusPillController.shared.syncNow(appState: AppState.shared)
             }
@@ -4171,7 +4199,10 @@ public final class WakeAndSTTManager {
                 hasFiredPerceptionWarmup = true
                 onPerceptionWarmup?(cmd)
             }
-            if !fromOpenSession {
+            let promoteOpenSessionThinking = fromOpenSession
+                && !shouldVerifySpeaker
+                && !Self.shouldDropOpenMicCommand(cmd, filterEnabled: AppState.shared.useLocalAddresseeFilter)
+            if !fromOpenSession || promoteOpenSessionThinking {
                 AppState.shared.phase = .thinking
                 StatusPillController.shared.syncNow(appState: AppState.shared)
             }

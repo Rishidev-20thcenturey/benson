@@ -349,33 +349,93 @@ final class AppLifecyclePolicyTests: XCTestCase {
 
 final class OnboardingVoiceStepTests: XCTestCase {
 
-    /// Setup never blocks on the 632 MB download any more: the button always finishes.
-    func testVoiceStepAlwaysFinishesSetup() {
+    /// First-run offline setup requires downloading the missing voice-pack models for the active
+    /// STT/VAD configuration before finishing, while Apple Speech and cloud modes exempt Parakeet
+    /// and disabling Smart Speech Detection exempts Silero VAD.
+    func testVoiceStepRequiresMissingPackBeforeFinishing() {
         XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: true, isParakeetInstalled: false, isDownloading: false),
-            "Finish Setup and Download (~632 MB)"
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .earlybird,
+                isParakeetInstalled: false,
+                isSileroVADInstalled: false,
+                isDownloading: false
+            ),
+            "Download Voice Pack"
         )
         XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: false, isParakeetInstalled: false, isDownloading: false),
-            "Finish Setup",
-            "Skipping the voice pack is allowed: the bundled engine works on its own"
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .earlybird,
+                isParakeetInstalled: false,
+                isSileroVADInstalled: true,
+                isDownloading: true
+            ),
+            "Downloading Voice Pack…"
         )
         XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: true, isParakeetInstalled: false, isDownloading: true),
-            "Finish Setup (download continues)"
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .earlybird,
+                isParakeetInstalled: false,
+                isSileroVADInstalled: true,
+                isDownloading: false,
+                hasDownloadError: true
+            ),
+            "Retry Voice Pack Download"
         )
         XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: false, downloadVoicePack: true, isParakeetInstalled: true, isDownloading: false),
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .earlybird,
+                isParakeetInstalled: true,
+                isSileroVADInstalled: true,
+                isDownloading: false
+            ),
             "Finish Setup"
         )
         XCTAssertEqual(
-            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: true, downloadVoicePack: true, isParakeetInstalled: false, isDownloading: false),
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .earlybird,
+                isParakeetInstalled: true,
+                isSileroVADInstalled: false,
+                useSileroVAD: false,
+                isDownloading: false
+            ),
             "Finish Setup"
         )
-        for title in [true, false].flatMap({ cloud in [true, false].map { dl in
-            OnboardingWindowController.voiceStepPrimaryTitle(useCloudSTT: cloud, downloadVoicePack: dl, isParakeetInstalled: false, isDownloading: false)
-        } }) {
-            XCTAssertTrue(title.hasPrefix("Finish Setup"))
-        }
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .appleLocal,
+                isParakeetInstalled: false,
+                isSileroVADInstalled: true,
+                isDownloading: false
+            ),
+            "Finish Setup"
+        )
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .openAI,
+                isParakeetInstalled: false,
+                isSileroVADInstalled: false,
+                isDownloading: false
+            ),
+            "Download Voice Pack"
+        )
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .openAI,
+                isParakeetInstalled: false,
+                isSileroVADInstalled: true,
+                isDownloading: false
+            ),
+            "Finish Setup"
+        )
+        XCTAssertEqual(
+            OnboardingWindowController.voiceStepPrimaryTitle(
+                sttMode: .openAI,
+                isParakeetInstalled: false,
+                isSileroVADInstalled: false,
+                useSileroVAD: false,
+                isDownloading: false
+            ),
+            "Finish Setup"
+        )
     }
 }

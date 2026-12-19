@@ -133,7 +133,8 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             let needsVoicePack = OnboardingWindowController.needsVoicePack(
                 sttMode: state.sttMode,
                 isParakeetInstalled: state.isParakeetInstalled,
-                isSileroVADInstalled: state.isSileroVADInstalled
+                isSileroVADInstalled: state.isSileroVADInstalled,
+                useSileroVAD: state.useSileroVAD
             )
             if let startStep = OnboardingWindowController.autoPresentStep(
                 hasCompletedOnboarding: state.hasCompletedOnboarding,

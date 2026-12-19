@@ -374,7 +374,7 @@ public enum OpenMicAddressee {
     /// Openers that mark conversation with another person when no request follows.
     private static let chatterOpeners: [String] = [
         "i think", "i thought", "i know", "i knew", "i don't", "i dont", "i didn't", "i didnt",
-        "i was", "i am", "i'm", "im ", "i've", "i had", "i have", "i guess", "i mean", "i told",
+        "i was", "i am", "i'm", "im ", "i've", "i had", "i have", "i guess", "i mean ", "i told",
         "i said", "i just", "i can't", "i cant", "i could", "i would", "i'll", "i feel", "i love",
         "i hate", "i saw", "i heard", "i went", "i got", "i never", "i always", "i really",
         "we ", "we're", "we've", "we'll", "he ", "he's", "she ", "she's", "they ", "they're",
@@ -435,10 +435,13 @@ public enum OpenMicAddressee {
             let afterCorr = tokens[corrIdx...].joined(separator: " ") + " "
             if commandVerbs.contains(tokens[corrIdx])
                 || ["use", "try", "pick", "choose"].contains(tokens[corrIdx])
-                || requestLeads.contains(where: { afterCorr.hasPrefix($0 + " ") }) {
+                || requestLeads.contains(where: { afterCorr.hasPrefix($0 + " ") })
+                || afterCorr.hasPrefix("i meant ")
+                || afterCorr.hasPrefix("i mean ") {
                 return .addressed
             }
         }
+        if rest.hasPrefix("i meant ") { return .addressed }
         // A request buried mid-sentence ("yeah so can you open that") still counts.
         if requestLeads.contains(where: { padded.contains(" " + $0 + " ") }) { return .addressed }
 
@@ -485,6 +488,39 @@ public enum OpenMicAddressee {
             return .sideChatter
         }
         return .unclear
+    }
+
+    /// True when a live open-mic partial clearly reads as addressed to Benson so the status pill
+    /// can expand from the small mic icon into the glowing Listening orb right away, without
+    /// falsely flashing on side conversation or video audio.
+    public static func shouldShowListeningOrb(
+        _ raw: String,
+        shortAnswerWindowOpen: Bool = ShortAnswerWindow.isOpenNow,
+        lexicon: VoiceLexicon.Resolved = VoiceLexicon.active
+    ) -> Bool {
+        guard !WakeAndSTTManager.looksLikeThirdPersonOrHypothetical(raw) else { return false }
+        if shortAnswerWindowOpen && ShortAnswerWindow.isShortAnswer(raw, lexicon: lexicon) { return true }
+        if VoiceEndpointPolicy.isCompleteInstantCommand(raw, lexicon: lexicon) { return true }
+        let tokens = words(raw)
+        guard tokens.count >= 2 else { return false }
+
+        var idx = 0
+        while idx < tokens.count - 1, lexicon.leadInWords.contains(tokens[idx]) {
+            idx += 1
+        }
+        let first = tokens[idx]
+        let next = idx + 1 < tokens.count ? tokens[idx + 1] : nil
+        // Guard single-word conversational openers that share a token with compound UI commands
+        // ("right, so today..." vs "right click that") so video/chat speech never flashes the orb.
+        if (first == "right" || first == "double") && next != "click" { return false }
+        if first == "full" && next != "screen" { return false }
+        if (first == "dark" || first == "light") && next != "mode" { return false }
+        if first == "page" && next != "up" && next != "down" { return false }
+        if first == "new" || first == "next" || first == "previous" {
+            let uiTargets: Set<String> = ["tab", "window", "track", "page", "chat", "note", "email", "message", "song", "video"]
+            guard let next, uiTargets.contains(next) else { return false }
+        }
+        return assess(raw, lexicon: lexicon) == .addressed
     }
 
     /// Mid-task steering derails a running job, so it needs more than "not obviously chatter":
