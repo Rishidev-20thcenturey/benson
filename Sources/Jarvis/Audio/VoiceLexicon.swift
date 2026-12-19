@@ -81,6 +81,9 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
         public var emptyWakeListenMs: Int
         /// Open-session idle time before the mic goes back to wake-word only.
         public var openSessionIdleSeconds: Int
+        /// Speech that arrives this soon after the user's own command is the rest of a sentence
+        /// that was cut at a pause, so it may steer the running task without reading as a command.
+        public var steeringContinuationGraceMs: Int
         /// Complete, safe commands that commit after `instantCommandMs` instead of the short-fragment wait.
         /// Nothing destructive belongs here, and nothing that is the start of a longer common command.
         public var instantCommands: [String]
@@ -318,8 +321,9 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
             ],
             titleWords: [
                 "mr", "mrs", "ms", "miss", "mister", "dr", "doctor", "detective", "officer", "captain",
-                "sergeant", "lieutenant", "agent", "professor", "president", "senator", "judge",
-                "coach", "uncle", "aunt", "sir", "lord", "lady"
+                "sergeant", "sargent", "sarge", "lieutenant", "agent", "professor", "president", "senator",
+                "judge", "coach", "uncle", "aunt", "sir", "lord", "lady", "chief", "inspector",
+                "commander", "colonel", "general", "major", "mayor", "governor", "madam", "cousin"
             ],
             coreActionVerbs: [
                 "open", "scroll", "close", "pause", "play", "search", "stop", "sleep", "type", "click", "go",
@@ -362,6 +366,7 @@ public struct VoiceLexicon: Codable, Equatable, Sendable {
             fallbackTrailingMs: 2500,
             emptyWakeListenMs: 3800,
             openSessionIdleSeconds: 60,
+            steeringContinuationGraceMs: 6000,
             instantCommands: [
                 "new tab", "open new tab", "open a new tab", "next tab", "previous tab",
                 "reopen tab", "reopen closed tab", "refresh", "reload", "reload page", "go forward",

@@ -95,6 +95,7 @@
     "openSessionIdleSeconds" : 60,
     "perceptionWarmupMs" : 220,
     "pureScrollMs" : 240,
+    "steeringContinuationGraceMs" : 6000,
     "steeringMs" : 440,
     "steeringShortMs" : 620,
     "steeringTrailingMs" : 1800,
@@ -668,6 +669,8 @@
       "officer",
       "captain",
       "sergeant",
+      "sargent",
+      "sarge",
       "lieutenant",
       "agent",
       "professor",
@@ -679,7 +682,17 @@
       "aunt",
       "sir",
       "lord",
-      "lady"
+      "lady",
+      "chief",
+      "inspector",
+      "commander",
+      "colonel",
+      "general",
+      "major",
+      "mayor",
+      "governor",
+      "madam",
+      "cousin"
     ],
     "variants" : {
       "benson" : [

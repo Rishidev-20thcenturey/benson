@@ -420,6 +420,26 @@ public enum OpenMicAddressee {
             return tokens.contains { correctionCues.contains($0) }
         }
     }
+
+    /// Steering check that also knows how long ago the user's own command was handed off.
+    ///
+    /// A pause mid-sentence ends the utterance, and the rest ("... saying I am late") arrives as
+    /// its own utterance a moment later. It does not read as a command, but it is the same person
+    /// finishing the same sentence, so within the grace window anything that is not plainly side
+    /// conversation is accepted.
+    public static func allowsSteering(
+        _ raw: String,
+        secondsSinceOwnCommand: Double?,
+        lexicon: VoiceLexicon.Resolved = VoiceLexicon.active
+    ) -> Bool {
+        if let elapsed = secondsSinceOwnCommand,
+           elapsed >= 0,
+           elapsed * 1000.0 <= Double(lexicon.endpoint.steeringContinuationGraceMs),
+           assess(raw, lexicon: lexicon) != .sideChatter {
+            return true
+        }
+        return allowsSteering(raw, lexicon: lexicon)
+    }
 }
 
 // MARK: - Transcript to intent (golden vectors)

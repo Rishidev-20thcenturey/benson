@@ -9,6 +9,10 @@ struct JarvisEntry {
             JarvisMCPServer.runStdio()
             exit(0)
         }
+        // Headless voice regression report (no mic, no network): see VoiceRegressionHarness.
+        if CommandLine.arguments.contains("--voice-regression") {
+            exit(VoiceRegressionHarness.runCommandLine(arguments: CommandLine.arguments))
+        }
         JarvisApp.main()
     }
 }

@@ -3475,6 +3475,7 @@ public final class WakeAndSTTManager {
         StageTimingRecorder.shared.mark(.dispatch)
         AppState.shared.noteHeardCommand(text)
         ShortAnswerWindow.close()
+        lastOwnCommandHandedOffAt = CFAbsoluteTimeGetCurrent()
         self.onCommandReady?(text, openSession)
     }
 
@@ -3492,13 +3493,21 @@ public final class WakeAndSTTManager {
     /// Mid-task steering from the open mic must read as addressed to Benson, because a stray
     /// sentence from someone else would otherwise halt the running job.
     private func deliverSteeringNote(_ note: String, fromOpenSession: Bool) {
-        if fromOpenSession, AppState.shared.useLocalAddresseeFilter, !OpenMicAddressee.allowsSteering(note) {
+        let sinceOwnCommand: Double? = lastOwnCommandHandedOffAt > 0
+            ? CFAbsoluteTimeGetCurrent() - lastOwnCommandHandedOffAt
+            : nil
+        if fromOpenSession, AppState.shared.useLocalAddresseeFilter,
+           !OpenMicAddressee.allowsSteering(note, secondsSinceOwnCommand: sinceOwnCommand) {
             AppState.shared.appendLog("Mid-task: ignored speech not addressed to Benson (say \"\(AppState.shared.wakeWord)\" to steer)")
             return
         }
+        lastOwnCommandHandedOffAt = CFAbsoluteTimeGetCurrent()
         AppState.shared.noteHeardCommand(note)
         onSteeringNote?(note, fromOpenSession)
     }
+
+    /// When the user's last command or accepted steering note was handed to the orchestrator.
+    private var lastOwnCommandHandedOffAt: CFAbsoluteTime = 0
 
     private func resetPhaseToSleepingIfIdle() {
         StageTimingRecorder.shared.discardActiveTurn()
