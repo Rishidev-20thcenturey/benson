@@ -5285,7 +5285,7 @@ public final class JarvisOrchestrator {
                         preClickFrontPID: lastClickPrePID,
                         preClickWindowFrame: lastClickPreWindowFrame
                     ) {
-                        results.append("ERR type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
+                        results.append("ERR type_text: SKIPPED: focused element is not a text input after the preceding click (no window change); click inside the text field first.")
                         anyActionFailed = true
                         executedCount += 1
                         stoppedOnFailure = true
@@ -5728,7 +5728,7 @@ public final class JarvisOrchestrator {
                     preClickFrontPID: lastClickPrePID,
                     preClickWindowFrame: lastClickPreWindowFrame
                 ) {
-                    log.append("ERR type_text: SKIPPED — focused element is not a text input after the preceding click (no window change); click inside the text field first.")
+                    log.append("ERR type_text: SKIPPED: focused element is not a text input after the preceding click (no window change); click inside the text field first.")
                     stopBatch(afterIndex: idx)
                     break
                 }
