@@ -65,6 +65,10 @@ public enum ErrorPresenter {
         }
     }
 
+    /// A 401 from a custom endpoint is as often a missing key (a local server started with one, such
+    /// as oMLX `--api-key`) as a wrong key, so the message covers both.
+    static let customKeyRejectedMessage = "Your custom endpoint rejected the request. If the server needs an API key, save the right one in Settings."
+
     /// Extracts the HTTP status from "API HTTP 401: ..." style text.
     public static func httpStatus(in text: String) -> Int? {
         let low = text.lowercased()
@@ -111,7 +115,9 @@ public enum ErrorPresenter {
             || low.contains("incorrect api key") || low.contains("authentication_error") {
             return FriendlyError(
                 kind: .rejectedKey,
-                message: "Your \(name) API key was rejected. Check that the key is correct and still active.",
+                message: provider == .custom
+                    ? customKeyRejectedMessage
+                    : "Your \(name) API key was rejected. Check that the key is correct and still active.",
                 pillLabel: "Key rejected",
                 actionLabel: "Fix Key",
                 action: .openSettings
@@ -221,7 +227,9 @@ public enum ErrorPresenter {
         case .invalidKey:
             return FriendlyError(
                 kind: .rejectedKey,
-                message: message(fallback: "Your \(name) API key was rejected. Check that the key is correct and still active."),
+                message: provider == .custom
+                    ? customKeyRejectedMessage
+                    : message(fallback: "Your \(name) API key was rejected. Check that the key is correct and still active."),
                 pillLabel: "Key rejected",
                 actionLabel: "Fix Key",
                 action: .openSettings
@@ -387,10 +395,15 @@ public enum APIKeyValidator {
             request.setValue("Benson", forHTTPHeaderField: "X-Title")
             request.setValue("https://github.com/kenveroworks/benson", forHTTPHeaderField: "HTTP-Referer")
         case .custom(let baseURL):
-            let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !base.isEmpty,
-                  let url = URL(string: base.hasSuffix("/") ? base + "models" : base + "/models"),
-                  let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            // Same rule as the chat client: HTTPS anywhere, plain HTTP only to this Mac. A key is
+            // never sent in plaintext across a network, not even to check it.
+            guard let url = CustomOpenAIClient.modelsURL(from: baseURL),
+                  (try? CustomOpenAIClient.validateEndpointSecurity(url)) != nil,
+                  CustomOpenAIClient.shouldAttachBearerKey(
+                      trimmedKey,
+                      scheme: url.scheme,
+                      isLocal: CustomOpenAIClient.isLocalEndpoint(url)
+                  ) else {
                 return nil
             }
             request = URLRequest(url: url)

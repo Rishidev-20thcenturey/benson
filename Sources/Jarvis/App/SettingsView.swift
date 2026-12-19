@@ -1625,11 +1625,13 @@ public struct SettingsView: View {
                         if isDetectingModels {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Text("Detect Models")
+                            // Named for what it will do: with no server set it looks for Ollama.
+                            Text(CustomOpenAIClient.modelDetectionTarget(configuredBaseURL: appState.customBaseURL).isFallback
+                                 ? "Detect Ollama" : "Detect Models")
                                 .font(.caption2.weight(.medium))
                         }
                     }
-                    .help("Probe the Base URL above for models (falls back to Ollama on localhost:11434). Sends your saved Custom API key only over HTTPS or loopback.")
+                    .help("Lists the models served at the Base URL above. With no URL, or the default OpenRouter URL, it looks for Ollama on localhost:11434 instead. Your saved key only goes to the Base URL you set.")
                     .controlSize(.mini)
                     .disabled(isDetectingModels)
                 }
@@ -1655,7 +1657,7 @@ public struct SettingsView: View {
                                     appState.customModelID = model
                                     endpointStatusNote = "Selected model: \(model)"
                                 }
-                                .help("Benson's brain sends screenshots — pick a vision model (e.g. Qwen-VL, GLM-4V, Pixtral) if unsure.")
+                                .help("Benson sends screenshots, so pick a vision model (for example Qwen-VL, GLM-4V or Pixtral).")
                                 .font(.caption2.weight(.medium))
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
@@ -1737,6 +1739,12 @@ public struct SettingsView: View {
                         dismissFocus()
                     }
                 )
+                if appState.hasCustomKey, customEndpointIsLocalHTTP {
+                    Text("The saved key is sent to this local server. Remove it if the server does not need one.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -2508,66 +2516,84 @@ public struct SettingsView: View {
         .controlSize(.mini)
     }
 
-    /// Probes the configured Custom endpoint (or Ollama on localhost:11434 as a fallback) with
-    /// `GET {base}/models` and lists what it serves. Works for Ollama, LM Studio, MLX servers,
-    /// and oMLX — including oMLX started with `--api-key`, where a 401 is surfaced as a hint to
-    /// fix the saved key instead of a generic failure. The saved Custom key is only attached over
-    /// HTTPS or loopback (`shouldAttachBearerKey`), matching the LLM client's rule.
+    /// True when the Custom endpoint is plain HTTP on this Mac, the one case where a saved key is
+    /// sent without TLS.
+    private var customEndpointIsLocalHTTP: Bool {
+        guard let url = CustomOpenAIClient.resolvedEndpointURL(from: appState.customBaseURL) else { return false }
+        return url.scheme?.lowercased() == "http" && CustomOpenAIClient.isLocalEndpoint(url)
+    }
+
+    /// Lists the models a Custom endpoint serves with `GET {base}/models`. Works for Ollama,
+    /// LM Studio, MLX servers and oMLX. Probes the Base URL the user set; with none set (or the
+    /// untouched OpenRouter default) it looks for Ollama on localhost:11434, as "Detect Ollama" did.
+    /// The saved Custom key follows the chat client's rule (`shouldAttachBearerKey`) and is never
+    /// sent to the Ollama fallback, a server the user did not point Benson at.
     private func detectEndpointModels() {
         guard !isDetectingModels else { return }
         isDetectingModels = true
         endpointStatusNote = ""
         Task { @MainActor in
             defer { isDetectingModels = false }
-            let configured = appState.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let probeBase = configured.isEmpty ? "http://localhost:11434/v1" : configured
-            guard let url = CustomOpenAIClient.modelsURL(from: probeBase) else {
-                endpointStatusNote = "Enter a valid Base URL first"
+            func fail(_ note: String) {
+                detectedModels = []
+                detectedModelsBaseURL = ""
+                endpointStatusNote = note
+            }
+            let target = CustomOpenAIClient.modelDetectionTarget(configuredBaseURL: appState.customBaseURL)
+            let probeBase = target.baseURL
+            guard let url = CustomOpenAIClient.modelsURL(from: probeBase),
+                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  let host = url.host, !host.isEmpty else {
+                fail("Enter a valid Base URL first")
                 return
             }
             var req = URLRequest(url: url)
             req.timeoutInterval = 3.0
-            let apiKey = KeychainStore.load(.custom) ?? ""
-            if CustomOpenAIClient.shouldAttachBearerKey(apiKey, scheme: url.scheme, isLocal: CustomOpenAIClient.isLocalEndpoint(url)) {
+            let apiKey = target.isFallback ? "" : (KeychainStore.load(.custom) ?? "")
+            let sentKey = CustomOpenAIClient.shouldAttachBearerKey(apiKey, scheme: scheme, isLocal: CustomOpenAIClient.isLocalEndpoint(url))
+            if sentKey {
                 req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             }
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
                 guard let http = resp as? HTTPURLResponse else {
-                    detectedModels = []
-                    detectedModelsBaseURL = ""
-                    endpointStatusNote = "Unexpected response from \(url.host ?? "server")"
+                    fail("Unexpected response from \(host)")
                     return
                 }
                 if http.statusCode == 401 || http.statusCode == 403 {
-                    detectedModels = []
-                    detectedModelsBaseURL = ""
-                    endpointStatusNote = "Server detected at \(url.host ?? "localhost") but rejected the saved API key — save the correct key below (for oMLX, the key passed to --api-key)."
+                    fail(sentKey
+                        ? "The server at \(host) rejected the saved API key. Save the correct key below (for oMLX, the one passed to --api-key)."
+                        : "The server at \(host) needs an API key. Save it below (for oMLX, the one passed to --api-key).")
                     return
                 }
                 guard (200..<300).contains(http.statusCode),
                       let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let models = obj["data"] as? [[String: Any]] else {
-                    detectedModels = []
-                    detectedModelsBaseURL = ""
-                    endpointStatusNote = http.statusCode == 200
+                    fail(http.statusCode == 200
                         ? "Server responded, but no OpenAI-style model list"
-                        : "Server responded HTTP \(http.statusCode)"
+                        : "Server responded HTTP \(http.statusCode)")
                     return
                 }
                 let ids = models.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
                 detectedModels = ids
                 detectedModelsBaseURL = probeBase
-                if let first = ids.first, appState.customModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    appState.customModelID = first
+                if let first = ids.first {
+                    let currentModel = appState.customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if target.isFallback {
+                        // "Detect Ollama" found one: point Benson at it, so URL and model match.
+                        appState.customBaseURL = probeBase
+                        if !ids.contains(currentModel) { appState.customModelID = first }
+                    } else if currentModel.isEmpty {
+                        appState.customModelID = first
+                    }
                 }
                 endpointStatusNote = ids.isEmpty
                     ? "Server is running, but no models are loaded yet"
-                    : "Found \(ids.count) model(s) on \(url.host ?? "server")"
+                    : "Found \(ids.count) model(s) on \(host)"
             } catch {
-                detectedModels = []
-                detectedModelsBaseURL = ""
-                endpointStatusNote = "No server reachable at \(probeBase)"
+                fail(target.isFallback
+                    ? "No Ollama on localhost:11434. Set a Base URL above to check another server."
+                    : "No server reachable at \(probeBase)")
             }
         }
     }

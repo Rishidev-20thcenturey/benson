@@ -56,11 +56,11 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
     }
 
     /// True when the saved API key should be attached as a `Bearer` header for this endpoint.
-    /// Keys are always sent over HTTPS; they are ALSO sent over plain HTTP for loopback-only
-    /// endpoints (localhost/127.0.0.1/::1), where traffic never leaves the machine — this is what
-    /// makes keyed local servers like `omlx serve --api-key ...` (default `http://127.0.0.1:8000/v1`)
-    /// authenticate correctly. Non-local HTTP endpoints are rejected outright by
-    /// `validateEndpointSecurity`, so a key can never travel in plaintext across a network.
+    /// Keys are always sent over HTTPS. They are also sent over plain HTTP to loopback endpoints
+    /// (localhost / 127.0.0.1 / ::1), where traffic never leaves the machine, so keyed local servers
+    /// such as `omlx serve --api-key ...` (default `http://127.0.0.1:8000/v1`) authenticate.
+    /// Non-local HTTP endpoints are rejected outright by `validateEndpointSecurity`, so a key can
+    /// never travel in plaintext across a network. The key check in Settings follows the same rule.
     public static func shouldAttachBearerKey(_ apiKey: String, scheme: String?, isLocal: Bool) -> Bool {
         guard !apiKey.isEmpty, let scheme = scheme?.lowercased() else { return false }
         return scheme == "https" || (isLocal && scheme == "http")
@@ -78,16 +78,34 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         return URL(string: "\(base)/models")
     }
 
-    /// User-facing guidance for 401/403 responses from Custom endpoints — typically a local
-    /// oMLX server started with `--api-key` (or a wrong/rotated key).
-    public static func authenticationFailureHint(status: Int) -> String? {
-        guard status == 401 || status == 403 else { return nil }
-        return "Authentication failed (HTTP \(status)). If this server requires an API key (e.g. oMLX started with --api-key), save the correct key in Settings → Advanced → API Key."
+    public static let ollamaBaseURL = "http://localhost:11434/v1"
+
+    /// Which server Settings' "Detect Models" should probe. A blank Base URL, or the untouched
+    /// default (OpenRouter, which has its own tab and model picker), falls back to Ollama so one
+    /// click still finds a local Ollama. `isFallback` means the user did not point Benson at this
+    /// server, so the saved key must not be sent to it.
+    public static func modelDetectionTarget(configuredBaseURL: String?) -> (baseURL: String, isFallback: Bool) {
+        let trimmed = (configuredBaseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return (ollamaBaseURL, true) }
+        if let host = URL(string: trimmed)?.host?.lowercased(),
+           host == "openrouter.ai" || host.hasSuffix(".openrouter.ai") {
+            return (ollamaBaseURL, true)
+        }
+        return (trimmed, false)
     }
 
-    /// Sanitized error body plus an auth-specific hint for 401/403 failures.
-    public static func describeHTTPFailure(status: Int, body: String) -> String {
-        guard let hint = authenticationFailureHint(status: status) else { return body }
+    /// Guidance for a 401/403 from a local endpoint, where the usual cause is a server started with
+    /// an API key (oMLX `--api-key`, LM Studio, llama.cpp) and no matching key saved in Benson.
+    /// Cloud endpoints get no hint: their own error body already says what is wrong, and their key
+    /// may live on a different Settings tab.
+    public static func authenticationFailureHint(status: Int, isLocal: Bool) -> String? {
+        guard isLocal, status == 401 || status == 403 else { return nil }
+        return "Authentication failed (HTTP \(status)). If this local server requires an API key (for example oMLX started with --api-key), save the matching key in Settings → Advanced → API Key."
+    }
+
+    /// Sanitized error body, plus the hint above for a 401/403 from a local endpoint.
+    public static func describeHTTPFailure(status: Int, body: String, isLocal: Bool) -> String {
+        guard let hint = authenticationFailureHint(status: status, isLocal: isLocal) else { return body }
         return body.isEmpty ? hint : "\(hint)\n\(body)"
     }
 
@@ -138,14 +156,14 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             )
             guard (200..<300).contains(retry.status) else {
                 let errText = LLMNetworking.scrubErrorBody(String(decoding: retry.data, as: UTF8.self), secretKey: payload.apiKey)
-                throw LLMClientError.httpError(retry.status, Self.describeHTTPFailure(status: retry.status, body: errText))
+                throw LLMClientError.httpError(retry.status, Self.describeHTTPFailure(status: retry.status, body: errText, isLocal: isLocal))
             }
             finalData = retry.data
         } else if (200..<300).contains(status) {
             finalData = data
         } else {
             let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText))
+            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
         }
 
         let parsed = try parseChatCompletionsResponse(
@@ -249,7 +267,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         guard (200..<300).contains(status) else {
             let errBytes = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
             let errText = LLMNetworking.scrubErrorBody(String(decoding: errBytes, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText))
+            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
         }
 
         var sseDecoder = SSELineDecoder()

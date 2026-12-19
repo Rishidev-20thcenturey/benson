@@ -380,14 +380,14 @@ final class JarvisTests: XCTestCase {
         XCTAssertEqual(CustomOpenAIClient.modelsURL(from: "http://127.0.0.1:8000/v1/chat/completions")?.absoluteString, "http://127.0.0.1:8000/v1/models")
         XCTAssertNil(CustomOpenAIClient.modelsURL(from: "   "))
 
-        // 401/403 get an auth-specific hint naming oMLX; other statuses pass through unchanged
-        let hint = CustomOpenAIClient.authenticationFailureHint(status: 401)
+        // A 401/403 from a local server gets a hint naming oMLX; other statuses pass through unchanged
+        let hint = CustomOpenAIClient.authenticationFailureHint(status: 401, isLocal: true)
         XCTAssertNotNil(hint)
         XCTAssertTrue(hint?.contains("oMLX") ?? false)
-        XCTAssertNil(CustomOpenAIClient.authenticationFailureHint(status: 500))
-        XCTAssertEqual(CustomOpenAIClient.describeHTTPFailure(status: 500, body: "boom"), "boom")
-        XCTAssertTrue(CustomOpenAIClient.describeHTTPFailure(status: 401, body: "").contains("Authentication failed"))
-        let describedWithBody = CustomOpenAIClient.describeHTTPFailure(status: 403, body: "invalid key")
+        XCTAssertNil(CustomOpenAIClient.authenticationFailureHint(status: 500, isLocal: true))
+        XCTAssertEqual(CustomOpenAIClient.describeHTTPFailure(status: 500, body: "boom", isLocal: true), "boom")
+        XCTAssertTrue(CustomOpenAIClient.describeHTTPFailure(status: 401, body: "", isLocal: true).contains("Authentication failed"))
+        let describedWithBody = CustomOpenAIClient.describeHTTPFailure(status: 403, body: "invalid key", isLocal: true)
         XCTAssertTrue(describedWithBody.hasPrefix("Authentication failed"))
         XCTAssertTrue(describedWithBody.contains("invalid key"))
     }

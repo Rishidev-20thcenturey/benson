@@ -646,12 +646,15 @@ private struct OnboardingRootView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     inputField(label: "Endpoint URL", placeholder: "http://localhost:11434/v1", text: $localHostInput, isSecure: false)
                     inputField(label: "Model ID", placeholder: "qwen3.5:9b", text: $localModelInput, isSecure: false)
-                    inputField(label: "API Key (optional)", placeholder: "Needed only if your server requires one (e.g. oMLX --api-key)", text: $localKeyInput, isSecure: true)
-                    Text(isGemini
-                         ? "Experimental. Gemini uses 0-1000 click coordinates automatically. Benson is tuned best for Claude Haiku 5.5."
-                         : "Experimental. No key needed for localhost (Ollama, LM Studio, MLX); keyed local servers (e.g. oMLX with --api-key) do need one — it stays on this Mac and is only sent to this endpoint. Smaller local models miss clicks more often than Haiku 5.5.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(p.textTertiary)
+                    inputField(label: "API Key (optional)", placeholder: "Only if your server requires one", text: $localKeyInput, isSecure: true)
+                    // With three fields the page is full, so an error takes the hint's place.
+                    if keyError == nil {
+                        Text(isGemini
+                             ? "Experimental. Gemini uses 0-1000 click coordinates automatically. Benson is tuned best for Claude Haiku 5.5."
+                             : "Experimental. Ollama, LM Studio and MLX need no key. Smaller local models miss clicks more often than Haiku 5.5.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(p.textTertiary)
+                    }
                 }
                 .padding(.top, 20)
             } else {
