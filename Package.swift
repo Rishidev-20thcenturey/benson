@@ -11,7 +11,11 @@ let package = Package(
         .library(name: "JarvisCore", targets: ["JarvisCore"])
     ],
     dependencies: [
-        // Pure ASR + VAD traits only (`traits: []` drops TTS, Diarizer & the 8 MB Rust xcframework)
+        // Pure ASR + VAD traits only (`traits: []` drops TTS, Diarizer & the 8 MB Rust xcframework).
+        // The `TTS` trait was tried for spoken replies and left out: it builds, but adds about 5 MB
+        // to the binary plus a 1 MB resource bundle, and every backend downloads its models on
+        // first use (PocketTTS English is about 550 MB). The macOS system voice already gives
+        // spoken replies with no download (Audio/SystemVoiceSpeaker.swift).
         .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.18.4", traits: [])
     ],
     targets: [
