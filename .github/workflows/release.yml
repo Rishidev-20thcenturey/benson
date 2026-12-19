@@ -114,9 +114,9 @@ jobs:
             exit 1
           fi
 
-          # A self-signed certificate is not trusted by default. Signing works without trust, but
-          # `codesign --verify` can report CSSMERR_TP_NOT_TRUSTED, so trust it for code signing on
-          # this throwaway runner. Best effort: the probe below decides what happens next.
+          # A self-signed certificate is not trusted by default, and codesign refuses an untrusted
+          # identity ("no identity found", checked locally with a throwaway certificate). So trust it
+          # for code signing on this throwaway runner. If that fails, the probe below fails the job.
           if security find-certificate -c "${SIGN_IDENTITY}" -p "${KEYCHAIN}" > "${CERT_FILE}" 2> /dev/null && [ -s "${CERT_FILE}" ]; then
             sudo security authorizationdb write com.apple.trust-settings.admin allow > /dev/null 2>&1 || true
             sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "${CERT_FILE}" > /dev/null 2>&1 \

@@ -174,7 +174,10 @@ Every release signed with this certificate should print this designated requirem
 
 To sign local builds with the same identity (so local and release builds share permissions):
   security import "${P12_PATH}" -k ~/Library/Keychains/login.keychain-db -P "\$(cat "${PASS_PATH}")" -T /usr/bin/codesign
+  security add-trusted-cert -r trustRoot -p codeSign -k ~/Library/Keychains/login.keychain-db "${CERT_PATH}"
   BENSON_SIGN_IDENTITY="${NAME}" ./scripts/build_app.sh
+The second line asks for your login password. It is required: codesign answers "no identity found"
+for a self-signed certificate until it is trusted for code signing on the Mac doing the signing.
 
 Back these files up somewhere safe. If they are lost, the next release needs a new certificate
 and every user has to grant Accessibility and Screen Recording again.
