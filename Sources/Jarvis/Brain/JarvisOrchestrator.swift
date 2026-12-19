@@ -5224,20 +5224,7 @@ public final class JarvisOrchestrator {
                     haltedForPostStream = true
                     break
                 }
-                let idResolved = JarvisOrchestrator.resolveIDTargetedPointerAction(
-                    rawAction,
-                    node: orchestrator.axIDsRenumberedMidBatch
-                        ? nil
-                        : rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
-                    frame: frame,
-                    coordinateSpace: coordinateSpace
-                )
-                let snapped = await orchestrator.snapNearMissClick(idResolved, frame: frame, coordinateSpace: coordinateSpace)
-                let action = snapped.action
-                guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
-                    break
-                }
-                if !orchestrator.steeringQueue.isEmpty || orchestrator.isPausedByUser {
+                if !orchestrator.steeringQueue.isEmpty {
                     haltedForPostStream = true
                     break
                 }
@@ -5257,6 +5244,26 @@ public final class JarvisOrchestrator {
                         haltedForPostStream = true
                         break
                     }
+                }
+
+                // Resolve id targets and near-miss snaps only now, after the previous step has settled, so the
+                // live hit-tests see the screen this step will actually act on.
+                let idResolved = JarvisOrchestrator.resolveIDTargetedPointerAction(
+                    rawAction,
+                    node: orchestrator.axIDsRenumberedMidBatch
+                        ? nil
+                        : rawAction.id.flatMap { AccessibilityEngine.shared.cachedNode(id: $0) },
+                    frame: frame,
+                    coordinateSpace: coordinateSpace
+                )
+                let snapped = await orchestrator.snapNearMissClick(idResolved, frame: frame, coordinateSpace: coordinateSpace)
+                let action = snapped.action
+                guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
+                    break
+                }
+                if !orchestrator.steeringQueue.isEmpty || orchestrator.isPausedByUser {
+                    haltedForPostStream = true
+                    break
                 }
 
                 if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {
