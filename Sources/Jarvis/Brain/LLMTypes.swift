@@ -2,7 +2,7 @@ import Foundation
 
 public enum ModelTier: String, Sendable {
     case fast    // gpt-6-luna / claude-haiku-5-5 / custom
-    case vision  // gpt-6.1-terra / claude-haiku-5-5 / custom
+    case vision  // gpt-6-luna (gpt-6.1-terra when opted in) / claude-haiku-5-5 / custom
     case deep    // gpt-6.1-sol / claude-sonnet-5-5 / custom
 }
 

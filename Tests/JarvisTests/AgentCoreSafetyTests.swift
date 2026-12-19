@@ -249,3 +249,51 @@ final class AgentCoreMCPTests: XCTestCase {
         ))
     }
 }
+
+/// Finding 16: MCP act-then-observe and the Terra option on the OpenAI route.
+final class AgentCoreProviderAndMCPTests: XCTestCase {
+
+    func testActingToolsAdvertiseObserveAndReadOnlyToolsDoNot() throws {
+        let tools = JarvisMCPServer.toolDefinitions
+        func properties(_ name: String) throws -> [String: Any] {
+            let tool = try XCTUnwrap(tools.first { ($0["name"] as? String) == name }, name)
+            return try XCTUnwrap((tool["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])
+        }
+        for name in ["benson_click", "benson_type", "benson_hotkey", "benson_scroll", "benson_open_app", "benson_open_url"] {
+            XCTAssertNotNil(try properties(name)["observe"], name)
+        }
+        for name in ["benson_desktop_context", "benson_screenshot", "benson_web_search", "benson_fetch_url"] {
+            XCTAssertNil(try properties(name)["observe"], name)
+        }
+        // Existing arguments are untouched.
+        XCTAssertNotNil(try properties("benson_click")["ax_id"])
+    }
+
+    func testObservationIsAppendedOnlyWhenAskedAndOnlyOnSuccess() {
+        let ok: [String: Any] = ["content": [["type": "text", "text": "Clicked (10,10)"]]]
+        let failed: [String: Any] = ["content": [["type": "text", "text": "Blocked"]], "isError": true]
+        XCTAssertTrue(JarvisMCPServer.shouldObserveAfter(toolName: "benson_click", args: ["observe": true], result: ok))
+        XCTAssertTrue(JarvisMCPServer.shouldObserveAfter(toolName: "jarvis_click", args: ["observe": true], result: ok), "legacy tool names behave the same")
+        XCTAssertFalse(JarvisMCPServer.shouldObserveAfter(toolName: "benson_click", args: [:], result: ok))
+        XCTAssertFalse(JarvisMCPServer.shouldObserveAfter(toolName: "benson_click", args: ["observe": false], result: ok))
+        XCTAssertFalse(JarvisMCPServer.shouldObserveAfter(toolName: "benson_click", args: ["observe": true], result: failed))
+        XCTAssertFalse(JarvisMCPServer.shouldObserveAfter(toolName: "benson_web_search", args: ["observe": true], result: ok))
+
+        let combined = JarvisMCPServer.appendingObservation(to: ok, observation: "App: Notes")
+        let content = combined["content"] as? [[String: Any]]
+        XCTAssertEqual(content?.count, 2)
+        XCTAssertEqual(content?.first?["text"] as? String, "Clicked (10,10)")
+        XCTAssertEqual(content?.last?["text"] as? String, "AFTER THE ACTION:\nApp: Notes")
+        XCTAssertNil(combined["isError"])
+    }
+
+    func testOpenAIVisionModelIsLunaUnlessTerraIsChosen() {
+        XCTAssertEqual(JarvisOrchestrator.openAIVisionModel(useTerra: false), "gpt-6-luna")
+        XCTAssertEqual(JarvisOrchestrator.openAIVisionModel(useTerra: true), "gpt-6.1-terra")
+        // Terra takes "none" effort at the lowest setting, like Luna, and is priced as Terra.
+        XCTAssertEqual(ReasoningEffortLevel.lowest.openAIValue(modelID: "gpt-6.1-terra", tier: .vision), "none")
+        let terra = JarvisPrompts.estimateCostUSD(modelID: "gpt-6.1-terra", uncachedInput: 1_000_000, cachedRead: 0, output: 0)
+        let luna = JarvisPrompts.estimateCostUSD(modelID: "gpt-6-luna", uncachedInput: 1_000_000, cachedRead: 0, output: 0)
+        XCTAssertEqual(terra / luna, 10, accuracy: 0.001)
+    }
+}

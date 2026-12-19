@@ -29,6 +29,13 @@ public extension AppState {
         set { setAgentCoreBool(newValue, key: "jarvis.confirmSends") }
     }
 
+    /// Use GPT-6.1 Terra instead of GPT-6 Luna for screenshot turns on the OpenAI route. Terra is the stronger
+    /// vision model and costs about ten times more per token. Default OFF.
+    var openAIUseTerraForVision: Bool {
+        get { agentCoreBool("jarvis.openAIUseTerraForVision", default: false) }
+        set { setAgentCoreBool(newValue, key: "jarvis.openAIUseTerraForVision") }
+    }
+
     /// Attach a screenshot on every interactive turn (except pure factual first-turn commands), not only in the
     /// visual-first apps. Native apps such as TextEdit, Notes, Mail and Finder failed without one. Default ON.
     var screenshotEveryTurn: Bool {
@@ -120,6 +127,11 @@ public struct AgentCoreSettingsRows: View {
             "High-Resolution Screenshots",
             "Experimental: native resolution on Claude models. Sharper small text, bigger uploads; compare timings in the log",
             isOn: $appState.highResScreenshots
+        )
+        row(
+            "OpenAI: Use GPT-6.1 Terra for Screenshots",
+            "Stronger vision on the OpenAI route, about 10x the token price of Luna",
+            isOn: $appState.openAIUseTerraForVision
         )
         row(
             "Check Finished Tasks",

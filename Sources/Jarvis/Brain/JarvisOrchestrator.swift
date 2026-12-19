@@ -7269,6 +7269,11 @@ public final class JarvisOrchestrator {
         return (action.retargeted(op: action.op, x: Double(modelPoint.x), y: Double(modelPoint.y)), note)
     }
 
+    /// Vision-tier model on the OpenAI route: Luna by default, Terra when the user opted in.
+    nonisolated static func openAIVisionModel(useTerra: Bool) -> String {
+        useTerra ? "gpt-6.1-terra" : "gpt-6-luna"
+    }
+
     nonisolated static func renumberedIDDetail(_ id: Int) -> String {
         "element #\(id) can no longer be trusted: an earlier step in this batch took a fresh look, which renumbers ids. Use `press` with a label, or re-check the screen."
     }
@@ -7349,7 +7354,7 @@ public final class JarvisOrchestrator {
                 customBaseURL: nil,
                 client: OpenAIClient.shared,
                 fastModel: "gpt-6-luna",
-                visionModel: "gpt-6-luna",
+                visionModel: Self.openAIVisionModel(useTerra: state.openAIUseTerraForVision),
                 deepModel: state.useDeepEscalation ? "gpt-6.1-sol" : "gpt-6-luna",
                 coordinateSpace: .pixels
             )

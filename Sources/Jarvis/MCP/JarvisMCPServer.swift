@@ -203,12 +203,55 @@ public enum JarvisMCPServer {
                 return encodeJSONRPCError(id: reqID, code: -32602, message: "Missing tool name")
             }
             let args = params["arguments"] as? [String: Any] ?? [:]
-            let toolResult = await executeTool(name: toolName, args: args)
+            var toolResult = await executeTool(name: toolName, args: args)
+            // Act-then-observe: an acting tool called with `observe: true` also returns what the screen looks
+            // like afterwards, so the client does not need a second call to find out.
+            if shouldObserveAfter(toolName: toolName, args: args, result: toolResult) {
+                try? await Task.sleep(nanoseconds: observeSettleNanoseconds)
+                toolResult = appendingObservation(to: toolResult, observation: desktopContextText(maxElements: 60))
+            }
             return encodeJSONRPCResult(id: reqID, result: toolResult)
 
         default:
             return encodeJSONRPCError(id: reqID, code: -32601, message: "Method not found: \(method)")
         }
+    }
+
+    // MARK: - Act-then-observe
+
+    /// Tools that change the screen and can return the desktop context afterwards.
+    static let observableToolNames: Set<String> = [
+        "benson_click", "benson_type", "benson_hotkey", "benson_scroll", "benson_open_app", "benson_open_url"
+    ]
+
+    static let observeSettleNanoseconds: UInt64 = 350_000_000
+
+    static func canonicalToolName(_ name: String) -> String {
+        name.hasPrefix("jarvis_") ? "benson_" + name.dropFirst("jarvis_".count) : name
+    }
+
+    /// True when the call asked for an observation, the tool is one that acts, and the action did not fail.
+    static func shouldObserveAfter(toolName: String, args: [String: Any], result: [String: Any]) -> Bool {
+        guard (args["observe"] as? Bool) == true,
+              observableToolNames.contains(canonicalToolName(toolName)) else {
+            return false
+        }
+        return (result["isError"] as? Bool) != true
+    }
+
+    static func appendingObservation(to result: [String: Any], observation: String) -> [String: Any] {
+        var out = result
+        var content = (result["content"] as? [[String: Any]]) ?? []
+        content.append(["type": "text", "text": "AFTER THE ACTION:\n" + observation])
+        out["content"] = content
+        return out
+    }
+
+    private static func desktopContextText(maxElements: Int) -> String {
+        let prefs = privacySettings()
+        let snap = AccessibilityEngine.shared.captureFrontmostSnapshot(maxElements: maxElements, excludedAppNames: prefs.excludedApps)
+        let cursor = InputInjector.shared.currentMouseLocation()
+        return "Cursor: (\(Int(cursor.x)), \(Int(cursor.y)))\n" + snap.compactPromptSummary(redactSecrets: prefs.enabled)
     }
 
     // MARK: - Tool Execution (Protected by Privacy Shield + SafetyGate)
@@ -230,10 +273,7 @@ public enum JarvisMCPServer {
         switch name {
         case "benson_desktop_context", "jarvis_desktop_context":
             let maxEl = min(max((args["max_elements"] as? NSNumber)?.intValue ?? 60, 5), 120)
-            let snap = AccessibilityEngine.shared.captureFrontmostSnapshot(maxElements: maxEl, excludedAppNames: prefs.excludedApps)
-            let cursor = InputInjector.shared.currentMouseLocation()
-            let text = "Cursor: (\(Int(cursor.x)), \(Int(cursor.y)))\n" + snap.compactPromptSummary(redactSecrets: prefs.enabled)
-            return textContent(text)
+            return textContent(desktopContextText(maxElements: maxEl))
 
         case "benson_screenshot", "jarvis_screenshot":
             let cropWindow = (args["active_window_only"] as? Bool) ?? false
@@ -643,7 +683,26 @@ public enum JarvisMCPServer {
 
     // MARK: - Tool Schema Registry
 
-    private static var toolDefinitions: [[String: Any]] {
+    /// Tool list as advertised: the acting tools gain an optional `observe` flag.
+    static var toolDefinitions: [[String: Any]] {
+        baseToolDefinitions.map { tool in
+            guard let name = tool["name"] as? String, observableToolNames.contains(name),
+                  var schema = tool["inputSchema"] as? [String: Any] else {
+                return tool
+            }
+            var properties = (schema["properties"] as? [String: Any]) ?? [:]
+            properties["observe"] = [
+                "type": "boolean",
+                "description": "If true, also return the desktop context (frontmost window and its controls) after the action, saving a second call."
+            ]
+            schema["properties"] = properties
+            var out = tool
+            out["inputSchema"] = schema
+            return out
+        }
+    }
+
+    private static var baseToolDefinitions: [[String: Any]] {
         [
             [
                 "name": "benson_desktop_context",
