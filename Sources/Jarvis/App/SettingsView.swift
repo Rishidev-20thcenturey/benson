@@ -34,9 +34,10 @@ public struct SettingsView: View {
     @State private var showAdvVoice: Bool = false
     @State private var showAdvAutomation: Bool = false
     @State private var showAdvSystem: Bool = false
-    @State private var ollamaDetectedModels: [String] = []
-    @State private var ollamaStatusNote: String = ""
-    @State private var isDetectingOllama: Bool = false
+    @State private var detectedModels: [String] = []
+    @State private var detectedModelsBaseURL: String = ""
+    @State private var endpointStatusNote: String = ""
+    @State private var isDetectingModels: Bool = false
     @State private var memoryClearedNote: Bool = false
     @State private var shortcutsClearedNote: Bool = false
     @State private var launchAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
@@ -139,6 +140,9 @@ public struct SettingsView: View {
             groqKeyInput = ""
             groqStatusNote = ""
             keyStatusNote = ""
+            detectedModels = []
+            detectedModelsBaseURL = ""
+            endpointStatusNote = ""
         }
         .task {
             try? await Task.sleep(nanoseconds: 40_000_000)
@@ -1592,7 +1596,7 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var advCustomEndpointSection: some View {
-        // Optional Local / Custom Model Endpoint (Vercel AI Gateway / Ollama / LM Studio / MLX / vLLM)
+        // Optional Local / Custom Model Endpoint (Vercel AI Gateway / Ollama / LM Studio / MLX / vLLM / oMLX)
         Toggle("Use Local / Custom Endpoint (Experimental)", isOn: Binding(
             get: { appState.providerChoice == .custom },
             set: { enabled in
@@ -1612,19 +1616,22 @@ public struct SettingsView: View {
                     presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen3.5:9b")
                     presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
                     presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen3.5-4B-4bit")
+                    presetChip("oMLX", url: "http://127.0.0.1:8000/v1", model: "")
+                        .help("oMLX (github.com/jundot/omlx) · run `omlx serve`, then Detect Models. If you started it with --api-key, paste that key below.")
                     Spacer()
                     Button {
-                        detectOllamaModels()
+                        detectEndpointModels()
                     } label: {
-                        if isDetectingOllama {
+                        if isDetectingModels {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Text("Detect Ollama")
+                            Text("Detect Models")
                                 .font(.caption2.weight(.medium))
                         }
                     }
+                    .help("Probe the Base URL above for models (falls back to Ollama on localhost:11434). Sends your saved Custom API key only over HTTPS or loopback.")
                     .controlSize(.mini)
-                    .disabled(isDetectingOllama)
+                    .disabled(isDetectingModels)
                 }
                 HStack(spacing: 5) {
                     presetChip("vLLM", url: "http://localhost:8000/v1", model: "Qwen/Qwen3.8-27B")
@@ -1637,23 +1644,26 @@ public struct SettingsView: View {
                     .help("Vercel AI Gateway · deepseek-v4.1-flash-1017-ultrafast (~1,000 tok/s, requires Vercel AI Gateway API key)")
                     Spacer()
                 }
-                if !ollamaDetectedModels.isEmpty {
+                if !detectedModels.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
-                            ForEach(ollamaDetectedModels, id: \.self) { model in
+                            ForEach(detectedModels, id: \.self) { model in
                                 Button(model) {
-                                    appState.customBaseURL = "http://localhost:11434/v1"
+                                    if !detectedModelsBaseURL.isEmpty {
+                                        appState.customBaseURL = detectedModelsBaseURL
+                                    }
                                     appState.customModelID = model
-                                    ollamaStatusNote = "Selected Ollama model: \(model)"
+                                    endpointStatusNote = "Selected model: \(model)"
                                 }
+                                .help("Benson's brain sends screenshots — pick a vision model (e.g. Qwen-VL, GLM-4V, Pixtral) if unsure.")
                                 .font(.caption2.weight(.medium))
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
                             }
                         }
                     }
-                } else if !ollamaStatusNote.isEmpty {
-                    Text(ollamaStatusNote)
+                } else if !endpointStatusNote.isEmpty {
+                    Text(endpointStatusNote)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -2487,7 +2497,9 @@ public struct SettingsView: View {
         return Button(title) {
             appState.customBaseURL = url
             appState.customModelID = model
-            ollamaStatusNote = ""
+            detectedModels = []
+            detectedModelsBaseURL = ""
+            endpointStatusNote = ""
             dismissFocus()
         }
         .font(.caption2.weight(isSelected ? .semibold : .medium))
@@ -2496,38 +2508,66 @@ public struct SettingsView: View {
         .controlSize(.mini)
     }
 
-    private func detectOllamaModels() {
-        guard !isDetectingOllama else { return }
-        isDetectingOllama = true
-        ollamaStatusNote = ""
+    /// Probes the configured Custom endpoint (or Ollama on localhost:11434 as a fallback) with
+    /// `GET {base}/models` and lists what it serves. Works for Ollama, LM Studio, MLX servers,
+    /// and oMLX — including oMLX started with `--api-key`, where a 401 is surfaced as a hint to
+    /// fix the saved key instead of a generic failure. The saved Custom key is only attached over
+    /// HTTPS or loopback (`shouldAttachBearerKey`), matching the LLM client's rule.
+    private func detectEndpointModels() {
+        guard !isDetectingModels else { return }
+        isDetectingModels = true
+        endpointStatusNote = ""
         Task { @MainActor in
-            defer { isDetectingOllama = false }
-            guard let url = URL(string: "http://localhost:11434/api/tags") else { return }
+            defer { isDetectingModels = false }
+            let configured = appState.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let probeBase = configured.isEmpty ? "http://localhost:11434/v1" : configured
+            guard let url = CustomOpenAIClient.modelsURL(from: probeBase) else {
+                endpointStatusNote = "Enter a valid Base URL first"
+                return
+            }
             var req = URLRequest(url: url)
             req.timeoutInterval = 3.0
+            let apiKey = KeychainStore.load(.custom) ?? ""
+            if CustomOpenAIClient.shouldAttachBearerKey(apiKey, scheme: url.scheme, isLocal: CustomOpenAIClient.isLocalEndpoint(url)) {
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
             do {
                 let (data, resp) = try await URLSession.shared.data(for: req)
-                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let models = obj["models"] as? [[String: Any]] else {
-                    ollamaDetectedModels = []
-                    ollamaStatusNote = "Ollama not reachable at localhost:11434"
+                guard let http = resp as? HTTPURLResponse else {
+                    detectedModels = []
+                    detectedModelsBaseURL = ""
+                    endpointStatusNote = "Unexpected response from \(url.host ?? "server")"
                     return
                 }
-                let names = models.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
-                ollamaDetectedModels = names
-                if let first = names.first {
-                    appState.customBaseURL = "http://localhost:11434/v1"
-                    if appState.customModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        appState.customModelID = first
-                    }
-                    ollamaStatusNote = "Found \(names.count) Ollama model(s)"
-                } else {
-                    ollamaStatusNote = "Ollama running, but no models pulled yet"
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    detectedModels = []
+                    detectedModelsBaseURL = ""
+                    endpointStatusNote = "Server detected at \(url.host ?? "localhost") but rejected the saved API key — save the correct key below (for oMLX, the key passed to --api-key)."
+                    return
                 }
+                guard (200..<300).contains(http.statusCode),
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let models = obj["data"] as? [[String: Any]] else {
+                    detectedModels = []
+                    detectedModelsBaseURL = ""
+                    endpointStatusNote = http.statusCode == 200
+                        ? "Server responded, but no OpenAI-style model list"
+                        : "Server responded HTTP \(http.statusCode)"
+                    return
+                }
+                let ids = models.compactMap { $0["id"] as? String }.filter { !$0.isEmpty }
+                detectedModels = ids
+                detectedModelsBaseURL = probeBase
+                if let first = ids.first, appState.customModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    appState.customModelID = first
+                }
+                endpointStatusNote = ids.isEmpty
+                    ? "Server is running, but no models are loaded yet"
+                    : "Found \(ids.count) model(s) on \(url.host ?? "server")"
             } catch {
-                ollamaDetectedModels = []
-                ollamaStatusNote = "Ollama not running on localhost:11434"
+                detectedModels = []
+                detectedModelsBaseURL = ""
+                endpointStatusNote = "No server reachable at \(probeBase)"
             }
         }
     }

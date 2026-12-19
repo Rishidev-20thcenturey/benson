@@ -3,7 +3,9 @@ import Foundation
 /// Universal OpenAI-compatible Chat Completions client (`/chat/completions`):
 /// - SSE streaming tool calls (`"stream": true`) with cached per-(host, model) capability negotiation
 /// - Zero-cost TLS pre-warming + cached base64 images
-/// - Works out-of-the-box with OpenRouter, Google Gemini OpenAI-compat, Groq, Cerebras, & local Ollama / MLX
+/// - Works out-of-the-box with OpenRouter, Google Gemini OpenAI-compat, Groq, Cerebras, & local
+///   Ollama / LM Studio / MLX / oMLX servers (a saved API key is attached over plain HTTP for
+///   loopback-only endpoints, e.g. `omlx serve --api-key ...` on 127.0.0.1)
 public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
     public static let shared = CustomOpenAIClient()
 
@@ -53,6 +55,42 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         throw LLMClientError.invalidEndpoint("HTTPS is required for non-local Custom endpoints to protect your API key")
     }
 
+    /// True when the saved API key should be attached as a `Bearer` header for this endpoint.
+    /// Keys are always sent over HTTPS; they are ALSO sent over plain HTTP for loopback-only
+    /// endpoints (localhost/127.0.0.1/::1), where traffic never leaves the machine — this is what
+    /// makes keyed local servers like `omlx serve --api-key ...` (default `http://127.0.0.1:8000/v1`)
+    /// authenticate correctly. Non-local HTTP endpoints are rejected outright by
+    /// `validateEndpointSecurity`, so a key can never travel in plaintext across a network.
+    public static func shouldAttachBearerKey(_ apiKey: String, scheme: String?, isLocal: Bool) -> Bool {
+        guard !apiKey.isEmpty, let scheme = scheme?.lowercased() else { return false }
+        return scheme == "https" || (isLocal && scheme == "http")
+    }
+
+    /// OpenAI-compatible `/models` URL for a base URL such as `http://127.0.0.1:8000/v1`
+    /// (oMLX / LM Studio / Ollama `/v1` / mlx servers). Accepts a full `/chat/completions` URL too.
+    public static func modelsURL(from rawBaseURL: String?) -> URL? {
+        guard let trimmed = rawBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        let stripped = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let suffix = "/chat/completions"
+        let base = stripped.hasSuffix(suffix) ? String(stripped.dropLast(suffix.count)) : stripped
+        guard !base.isEmpty else { return nil }
+        return URL(string: "\(base)/models")
+    }
+
+    /// User-facing guidance for 401/403 responses from Custom endpoints — typically a local
+    /// oMLX server started with `--api-key` (or a wrong/rotated key).
+    public static func authenticationFailureHint(status: Int) -> String? {
+        guard status == 401 || status == 403 else { return nil }
+        return "Authentication failed (HTTP \(status)). If this server requires an API key (e.g. oMLX started with --api-key), save the correct key in Settings → Advanced → API Key."
+    }
+
+    /// Sanitized error body plus an auth-specific hint for 401/403 failures.
+    public static func describeHTTPFailure(status: Int, body: String) -> String {
+        guard let hint = authenticationFailureHint(status: status) else { return body }
+        return body.isEmpty ? hint : "\(hint)\n\(body)"
+    }
+
     private func capKey(url: URL, modelID: String) -> String {
         "\(url.host?.lowercased() ?? "")|\(modelID.lowercased())"
     }
@@ -100,14 +138,14 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             )
             guard (200..<300).contains(retry.status) else {
                 let errText = LLMNetworking.scrubErrorBody(String(decoding: retry.data, as: UTF8.self), secretKey: payload.apiKey)
-                throw LLMClientError.httpError(retry.status, errText)
+                throw LLMClientError.httpError(retry.status, Self.describeHTTPFailure(status: retry.status, body: errText))
             }
             finalData = retry.data
         } else if (200..<300).contains(status) {
             finalData = data
         } else {
             let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, errText)
+            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText))
         }
 
         let parsed = try parseChatCompletionsResponse(
@@ -211,7 +249,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         guard (200..<300).contains(status) else {
             let errBytes = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
             let errText = LLMNetworking.scrubErrorBody(String(decoding: errBytes, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, errText)
+            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText))
         }
 
         var sseDecoder = SSELineDecoder()
@@ -357,7 +395,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         var req = URLRequest(url: endpointURL)
         req.httpMethod = "POST"
         req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
-        if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
+        if Self.shouldAttachBearerKey(payload.apiKey, scheme: endpointURL.scheme, isLocal: isLocal) {
             req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
         }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
