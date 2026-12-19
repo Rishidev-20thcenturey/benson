@@ -252,4 +252,15 @@ final class AgentCoreIgnoreTests: XCTestCase {
         XCTAssertTrue(JarvisPrompts.systemPrompt.contains("it erases the message"))
         XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
     }
+
+    func testSendButtonCandidateDetectsWholeWordSendOnly() {
+        XCTAssertTrue(JarvisOrchestrator.isSendButtonCandidate("Send"))
+        XCTAssertTrue(JarvisOrchestrator.isSendButtonCandidate("Button \"Send\""))
+        XCTAssertTrue(JarvisOrchestrator.isSendButtonCandidate("Send Message"))
+        XCTAssertFalse(JarvisOrchestrator.isSendButtonCandidate("Resend"))
+        XCTAssertFalse(JarvisOrchestrator.isSendButtonCandidate("Sender"))
+        XCTAssertFalse(JarvisOrchestrator.isSendButtonCandidate(nil))
+        XCTAssertFalse(JarvisOrchestrator.isSendButtonCandidate(""))
+        XCTAssertFalse(JarvisOrchestrator.isSendButtonCandidate("Please click send on this very long paragraph description exceeding forty-eight characters"))
+    }
 }

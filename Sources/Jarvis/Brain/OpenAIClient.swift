@@ -330,6 +330,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         req.httpBody = try LLMNetworking.serializeRequestBody(body)
 
         let (data, response) = try await session.data(for: req)
+        LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
     }
@@ -501,8 +502,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         ]
 
         let effort = effortOverride ?? reasoningEffort.openAIValue(modelID: modelID, tier: tier)
-        let maxOut = (effort == "high" || effort == "xhigh") ? 4096 : 2048
-        body["max_output_tokens"] = maxOut
+        body["max_output_tokens"] = Self.maxOutputTokens(forEffort: effort)
         body["reasoning"] = ["effort": effort]
 
         if fastModeOverride ?? useFastMode {
@@ -510,6 +510,64 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
 
         return body
+    }
+
+    public static func maxOutputTokens(forEffort effort: String) -> Int {
+        switch effort.lowercased() {
+        case "none", "low":
+            return 4096
+        case "medium":
+            return 8192
+        case "high":
+            return 16384
+        case "xhigh", "max":
+            return 32000
+        default:
+            return 4096
+        }
+    }
+
+    static func extractStreamError(from event: [String: Any], secretKey: String) -> (type: String, message: String) {
+        let respErr = (event["response"] as? [String: Any])?["error"] as? [String: Any]
+        let directErr = event["error"] as? [String: Any]
+        let errObj = respErr ?? directErr
+        let rawCode = (errObj?["code"] as? String) ?? (event["code"] as? String)
+        let rawType = (errObj?["type"] as? String)
+            ?? ((event["type"] as? String).flatMap { ($0 == "error" || $0 == "response.failed") ? nil : $0 })
+        let rawMsg = (errObj?["message"] as? String)
+            ?? (event["message"] as? String)
+            ?? "OpenAI stream error"
+        let cleanedMsg = LLMNetworking.scrubErrorBody(rawMsg, secretKey: secretKey)
+        let resolvedType = normalizeStreamErrorType(rawCode: rawCode, rawType: rawType, message: cleanedMsg)
+        return (resolvedType, cleanedMsg)
+    }
+
+    private static func normalizeStreamErrorType(rawCode: String?, rawType: String?, message: String) -> String {
+        let code = (rawCode ?? "").lowercased()
+        let type = (rawType ?? "").lowercased()
+        let lowMsg = message.lowercased()
+        if code == "insufficient_quota" || code.contains("billing") || type == "billing_error"
+            || LLMRetryPolicy.bodySaysDoNotRetry(message) {
+            return "billing_error"
+        }
+        if code == "invalid_api_key" || type == "authentication_error" {
+            return "authentication_error"
+        }
+        if code.contains("rate_limit") || type == "rate_limit_error" {
+            return "rate_limit_error"
+        }
+        if code.contains("overload") || type == "overloaded_error" || lowMsg.contains("overloaded") {
+            return "overloaded_error"
+        }
+        if code.contains("timeout") || type == "timeout_error" {
+            return "timeout_error"
+        }
+        if code == "server_error" || type == "server_error" || type == "api_error" {
+            return "api_error"
+        }
+        if !type.isEmpty { return type }
+        if !code.isEmpty { return code }
+        return "api_error"
     }
 
     private static var executeBatchTools: [[String: Any]] {
@@ -572,6 +630,28 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     return (try JarvisPrompts.decodePlan(from: args), usage)
                 }
             }
+            var refusalTexts: [String] = []
+            for item in output {
+                if (item["type"] as? String) == "refusal" {
+                    let r = (item["refusal"] as? String) ?? (item["text"] as? String) ?? ""
+                    refusalTexts.append(r)
+                }
+                if let content = item["content"] as? [[String: Any]] {
+                    for part in content {
+                        if (part["type"] as? String) == "refusal" {
+                            let r = (part["refusal"] as? String) ?? (part["text"] as? String) ?? ""
+                            refusalTexts.append(r)
+                        }
+                    }
+                }
+            }
+            if !refusalTexts.isEmpty {
+                let combined = refusalTexts
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                throw LLMClientError.refusal(combined)
+            }
             for item in output {
                 if let content = item["content"] as? [[String: Any]] {
                     for part in content {
@@ -623,7 +703,7 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
 }
 
 /// Shared incremental event accumulator used by both REST SSE and WebSocket Responses API transports.
-private struct ResponsesStreamAccumulator {
+struct ResponsesStreamAccumulator {
     private var scanner = StreamingActionScanner()
     private var sayScanner = StreamingSayScanner()
     private var ignoreScanner = StreamingIgnoreFlagScanner()
@@ -632,6 +712,8 @@ private struct ResponsesStreamAccumulator {
     private var argBuffer = ""
     private var activeItemID: String?
     private var textBuffer = ""
+    private var refusalBuffer = ""
+    private var sawRefusal = false
     private var usage: LLMTokenUsage?
     private var completedObj: [String: Any]?
 
@@ -687,6 +769,24 @@ private struct ResponsesStreamAccumulator {
             if let delta = event["delta"] as? String {
                 textBuffer += delta
             }
+        case "response.refusal.delta":
+            sawRefusal = true
+            if let delta = event["delta"] as? String {
+                refusalBuffer += delta
+            }
+        case "response.refusal.done":
+            sawRefusal = true
+            if let full = event["refusal"] as? String, !full.isEmpty {
+                refusalBuffer = full
+            }
+        case "response.content_part.added", "response.content_part.done":
+            if let part = event["part"] as? [String: Any],
+               (part["type"] as? String) == "refusal" {
+                sawRefusal = true
+                if let txt = (part["refusal"] as? String) ?? (part["text"] as? String), !txt.isEmpty {
+                    refusalBuffer = txt
+                }
+            }
         case "response.completed":
             isTerminal = true
             if let respObj = event["response"] as? [String: Any] {
@@ -698,10 +798,8 @@ private struct ResponsesStreamAccumulator {
             }
         case "response.failed":
             isTerminal = true
-            let respObj = event["response"] as? [String: Any]
-            let errObj = respObj?["error"] as? [String: Any]
-            let errMsg = (errObj?["message"] as? String) ?? "OpenAI response failed"
-            throw LLMClientError.invalidResponse(LLMNetworking.scrubErrorBody(errMsg, secretKey: secretKey))
+            let err = OpenAIClient.extractStreamError(from: event, secretKey: secretKey)
+            throw LLMClientError.serverStreamError(type: err.type, message: err.message)
         case "response.incomplete":
             isTerminal = true
             let respObj = event["response"] as? [String: Any]
@@ -709,9 +807,8 @@ private struct ResponsesStreamAccumulator {
             throw LLMClientError.invalidResponse("OpenAI response incomplete (\(reason))")
         case "error":
             isTerminal = true
-            let nestedErr = (event["error"] as? [String: Any])?["message"] as? String
-            let errMsg = nestedErr ?? (event["message"] as? String) ?? "OpenAI stream error"
-            throw LLMClientError.invalidResponse(LLMNetworking.scrubErrorBody(errMsg, secretKey: secretKey))
+            let err = OpenAIClient.extractStreamError(from: event, secretKey: secretKey)
+            throw LLMClientError.serverStreamError(type: err.type, message: err.message)
         default:
             break
         }
@@ -726,11 +823,22 @@ private struct ResponsesStreamAccumulator {
         let plan: ModelPlanResponse
         if !argBuffer.isEmpty {
             plan = try JarvisPrompts.decodePlan(from: argBuffer)
+        } else if sawRefusal {
+            throw LLMClientError.refusal(refusalBuffer.trimmingCharacters(in: .whitespacesAndNewlines))
         } else if let completedObj,
-                  let data = try? JSONSerialization.data(withJSONObject: completedObj),
-                  let parsed = try? client.parseResponsesAPIResponse(data, modelID: modelID, fastMode: fastMode) {
-            plan = parsed.plan
-            if resolvedUsage == nil { resolvedUsage = parsed.usage }
+                  let data = try? JSONSerialization.data(withJSONObject: completedObj) {
+            do {
+                let parsed = try client.parseResponsesAPIResponse(data, modelID: modelID, fastMode: fastMode)
+                plan = parsed.plan
+                if resolvedUsage == nil { resolvedUsage = parsed.usage }
+            } catch let refusalErr as LLMClientError {
+                if case .refusal = refusalErr { throw refusalErr }
+                if !textBuffer.isEmpty {
+                    plan = (try? JarvisPrompts.decodePlan(from: textBuffer)) ?? ModelPlanResponse(say: textBuffer, actions: [], done: true)
+                } else {
+                    throw refusalErr
+                }
+            }
         } else if !textBuffer.isEmpty {
             plan = (try? JarvisPrompts.decodePlan(from: textBuffer)) ?? ModelPlanResponse(say: textBuffer, actions: [], done: true)
         } else {

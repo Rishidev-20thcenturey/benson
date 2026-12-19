@@ -19,8 +19,25 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
 
     private init() {}
 
-    public func prewarmConnection() {
-        LLMNetworking.prewarmStream(url: Self.endpointURL)
+    /// Resolves the Messages API endpoint. Nil/empty targets direct Anthropic; non-empty requires HTTPS and appends `/messages` if missing.
+    public static func resolvedEndpointURL(from customBaseURL: String?) -> URL? {
+        let trimmed = (customBaseURL ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return endpointURL }
+        let candidate = trimmed.hasSuffix("/messages") ? trimmed : "\(trimmed)/messages"
+        guard let url = URL(string: candidate),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    public func prewarmConnection(rawBaseURL: String? = nil) {
+        guard let url = Self.resolvedEndpointURL(from: rawBaseURL) else { return }
+        LLMNetworking.prewarmStream(url: url)
     }
 
     /// Per-request switches the 400 fallbacks can flip without touching the payload.
@@ -54,7 +71,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     }
 
     static func usesServerWebSearch(_ payload: LLMRequestPayload, options: RequestOptions) -> Bool {
-        payload.serverWebSearch && options.includeServerWebSearch && !serverWebSearchDisabled
+        let isDirectAnthropic = (payload.customBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return isDirectAnthropic && payload.serverWebSearch && options.includeServerWebSearch && !serverWebSearchDisabled
     }
 
     static func bodyRejectsServerWebSearch(_ body: String) -> Bool {
@@ -87,19 +105,76 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         runtimeFlags.withLock { $0 = RuntimeFlags() }
     }
 
-    /// The API says forced tool use is not supported for this model.
+    /// The API says forced tool use is not supported for this model or incompatible with thinking.
     static func bodyRejectsForcedToolChoice(_ body: String) -> Bool {
         let low = body.lowercased()
-        return low.contains("tool_choice") && low.contains("not supported")
+        guard low.contains("tool_choice") || low.contains("forces tool use") else { return false }
+        let cues = [
+            "not supported",
+            "may not be enabled",
+            "forces tool use",
+            "cannot be used",
+            "incompatible",
+            "only auto",
+            "unsupported"
+        ]
+        return cues.contains { low.contains($0) }
     }
 
-    /// Whether this payload would be sent with per-message effort messages.
+    /// True when the 400 body specifically rejects per-message effort / mid-conversation system output_config.
+    static func bodyRejectsPerMessageEffort(_ body: String) -> Bool {
+        let low = body.lowercased()
+        return low.contains("output_config")
+            || low.contains("mid-conversation")
+            || low.contains("system")
+            || low.contains("beta")
+    }
+
+    /// Whether this payload would emit at least one mid-conversation per-message effort system entry (`idx > 0`).
     public static func usesPerMessageEffort(_ payload: LLMRequestPayload) -> Bool {
         guard !perMessageEffortDisabled,
               TurnReasoningPolicy.supportsPerMessageEffort(modelID: payload.modelID) else {
             return false
         }
-        return payload.messages.contains { $0.role == .user && !($0.effortMarker ?? "").isEmpty }
+        let normalized = Self.normalizeAlternatingMessages(payload.messages)
+        return normalized.enumerated().contains { idx, msg in
+            idx > 0 && msg.role == .user && !(msg.effortMarker ?? "").isEmpty
+        }
+    }
+
+    /// Effective effort level for the latest user turn after applying top-level effort and any active markers.
+    func effectiveEffort(
+        for payload: LLMRequestPayload,
+        options: RequestOptions,
+        normalizedMessages: [ConversationMessage]? = nil
+    ) -> String {
+        let top = resolvedTopLevelEffort(payload, options: options)
+        let emitEffortMessages = options.perMessageEffort
+            && !Self.perMessageEffortDisabled
+            && TurnReasoningPolicy.supportsPerMessageEffort(modelID: payload.modelID)
+        guard emitEffortMessages else { return top }
+        let normalized = normalizedMessages ?? Self.normalizeAlternatingMessages(payload.messages)
+        var inEffect: String? = nil
+        for msg in normalized where msg.role == .user {
+            if let marker = msg.effortMarker, !marker.isEmpty {
+                inEffect = (options.effortOverride == "high" && marker.lowercased() == "max") ? "high" : marker
+            }
+        }
+        return inEffect ?? top
+    }
+
+    /// Shared decision for whether `tool_choice` is `auto` instead of forced `execute_batch`.
+    func resolvedAutoToolChoice(
+        _ payload: LLMRequestPayload,
+        options: RequestOptions,
+        effortInEffect: String? = nil
+    ) -> Bool {
+        let activeEffort = effortInEffect ?? effectiveEffort(for: payload, options: options)
+        return options.forceAutoToolChoice
+            || payload.toolChoiceAuto
+            || Self.usesServerWebSearch(payload, options: options)
+            || Self.modelRejectsForcedToolChoice(payload.modelID)
+            || TurnReasoningPolicy.effortAllowsThinking(activeEffort)
     }
 
     enum FallbackStep {
@@ -113,7 +188,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     }
 
     /// Decides the next request shape after a 400, one change at a time: `auto` tool choice for models that
-    /// reject a forced call, then top-level effort instead of per-message effort, then `high` instead of `max`.
+    /// reject a forced call, dropping rejected server web search, stepping `max` down to `high`, and only
+    /// dropping per-message effort when the error body implicates it.
     func nextFallback(
         after body: String,
         payload: LLMRequestPayload,
@@ -121,7 +197,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         tried: inout Set<String>
     ) -> FallbackStep {
         var next = options
-        let usedAuto = options.forceAutoToolChoice || payload.toolChoiceAuto || Self.modelRejectsForcedToolChoice(payload.modelID)
+        let usedAuto = resolvedAutoToolChoice(payload, options: options)
         if !usedAuto, !tried.contains("auto"), Self.bodyRejectsForcedToolChoice(body) {
             tried.insert("auto")
             Self.rememberForcedToolChoiceRejected(payload.modelID)
@@ -133,15 +209,21 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             next.includeServerWebSearch = false
             return .retry(next)
         }
-        if options.perMessageEffort, Self.usesPerMessageEffort(payload), !tried.contains("perMessage") {
-            tried.insert("perMessage")
-            next.perMessageEffort = false
-            return .retry(next)
-        }
         let top = resolvedTopLevelEffort(payload, options: options)
-        if top == "max", !tried.contains("max") {
+        let hasMaxMarker = options.perMessageEffort
+            && Self.usesPerMessageEffort(payload)
+            && payload.messages.contains { $0.role == .user && $0.effortMarker?.lowercased() == "max" }
+        if (top == "max" || hasMaxMarker), !tried.contains("max") {
             tried.insert("max")
             next.effortOverride = "high"
+            return .retry(next)
+        }
+        if options.perMessageEffort,
+           Self.usesPerMessageEffort(payload),
+           !tried.contains("perMessage"),
+           Self.bodyRejectsPerMessageEffort(body) {
+            tried.insert("perMessage")
+            next.perMessageEffort = false
             return .retry(next)
         }
         return .giveUp
@@ -182,7 +264,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             throw LLMClientError.httpError(status, errText)
         }
 
-        let parsed: (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool)
+        let parsed: (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool, serverWebSearches: Int)
         do {
             parsed = try parseMessagesAPIResponseDetailed(finalData, modelID: payload.modelID)
         } catch let pausedError as ServerSearchPausedError {
@@ -208,6 +290,10 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             usage: parsed.usage
         )
         result.repliedWithoutTool = parsed.repliedWithoutTool
+        result.serverWebSearches = parsed.serverWebSearches
+        if parsed.serverWebSearches > 0 {
+            payload.onServerSearchStarted?()
+        }
         return result
     }
 
@@ -273,11 +359,26 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         }
     }
 
-    private func makeRequest(body: [String: Any], apiKey: String, streaming: Bool) throws -> URLRequest {
-        var req = URLRequest(url: Self.endpointURL)
+    func makeRequest(
+        body: [String: Any],
+        apiKey: String,
+        customBaseURL: String? = nil,
+        streaming: Bool
+    ) throws -> URLRequest {
+        guard let url = Self.resolvedEndpointURL(from: customBaseURL) else {
+            throw LLMClientError.invalidEndpoint(customBaseURL ?? "(empty)")
+        }
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.assumesHTTP3Capable = true
-        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        let isCustom = !(customBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if isCustom {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            req.setValue(OpenRouterCatalog.appTitle, forHTTPHeaderField: "X-Title")
+            req.setValue(OpenRouterCatalog.appReferer, forHTTPHeaderField: "HTTP-Referer")
+        } else {
+            req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        }
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if streaming {
@@ -308,7 +409,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     ) async throws -> LLMResponseResult {
         var body = buildRequestBody(payload, options: options)
         body["stream"] = true
-        let req = try makeRequest(body: body, apiKey: payload.apiKey, streaming: true)
+        let req = try makeRequest(body: body, apiKey: payload.apiKey, customBaseURL: payload.customBaseURL, streaming: true)
 
         let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
         guard (200..<300).contains(status) else {
@@ -326,6 +427,8 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         // Block types by index, so input for a server tool (web search) is never mistaken for the plan.
         var blockTypes: [Int: String] = [:]
         var serverSearches = 0
+        var serverToolUseBlocks = 0
+        var webSearchResultBlocks = 0
         var pausedTurn = false
         var textBuffer = ""
         var uncachedIn = 0
@@ -358,7 +461,12 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                     blockTypes[idx] = blockType
                     if blockType == "tool_use", activeToolBlockIndex == nil {
                         activeToolBlockIndex = idx
+                    } else if blockType == "server_tool_use" {
+                        serverToolUseBlocks += 1
+                        payload.onServerSearchStarted?()
                     } else if blockType == "web_search_tool_result" {
+                        webSearchResultBlocks += 1
+                        payload.onServerSearchStarted?()
                         // Text written before the search ("I'll look that up") is not part of the answer.
                         textBuffer = ""
                     }
@@ -394,6 +502,15 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             case "message_delta":
                 if let u = event["usage"] as? [String: Any] {
                     sawUsage = true
+                    if let inp = (u["input_tokens"] as? NSNumber)?.intValue {
+                        uncachedIn = inp
+                    }
+                    if let cr = (u["cache_read_input_tokens"] as? NSNumber)?.intValue {
+                        cacheRead = cr
+                    }
+                    if let cw = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue {
+                        cacheWrite = cw
+                    }
                     if let out = (u["output_tokens"] as? NSNumber)?.intValue {
                         outputTokens = out
                     }
@@ -461,6 +578,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         } else {
             throw LLMClientError.invalidResponse("Empty Anthropic streaming response")
         }
+        let totalSearches = max(serverSearches, max(serverToolUseBlocks, webSearchResultBlocks))
         let usage: LLMTokenUsage? = sawUsage ? LLMTokenUsage(
             inputTokens: uncachedIn + cacheWrite,
             cachedReadTokens: cacheRead,
@@ -472,7 +590,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 cachedRead: cacheRead,
                 cacheWrite: cacheWrite,
                 output: outputTokens
-            ) + Double(serverSearches) * Self.serverWebSearchUSDPerSearch
+            ) + Double(totalSearches) * Self.serverWebSearchUSDPerSearch
         ) : nil
 
         let elapsed = start.duration(to: clock.now)
@@ -485,7 +603,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             usage: usage
         )
         result.repliedWithoutTool = repliedWithoutTool
-        result.serverWebSearches = serverSearches
+        result.serverWebSearches = totalSearches
         return result
     }
 
@@ -504,7 +622,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         options: RequestOptions
     ) async throws -> (data: Data, status: Int) {
         let body = buildRequestBody(payload, options: options)
-        let req = try makeRequest(body: body, apiKey: payload.apiKey, streaming: false)
+        let req = try makeRequest(body: body, apiKey: payload.apiKey, customBaseURL: payload.customBaseURL, streaming: false)
         let (data, response) = try await session.data(for: req)
         LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -530,15 +648,21 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         return tools
     }
 
-    /// Top-level `output_config.effort` for this request. With per-message effort available it is the session's
-    /// constant base level; otherwise it is this turn's level from the tier mapping.
+    /// Top-level `output_config.effort` for this request. With per-message effort available it is the first
+    /// message's marker if set, else the session's constant base level; otherwise this turn's tier mapping.
     func resolvedTopLevelEffort(_ payload: LLMRequestPayload, options: RequestOptions) -> String {
         if let override = options.effortOverride { return override }
         let perMessageAvailable = options.perMessageEffort
             && !Self.perMessageEffortDisabled
             && TurnReasoningPolicy.supportsPerMessageEffort(modelID: payload.modelID)
-        if perMessageAvailable, let base = payload.topLevelEffortToken, !base.isEmpty {
-            return base
+        if perMessageAvailable {
+            let normalized = Self.normalizeAlternatingMessages(payload.messages)
+            if let first = normalized.first, first.role == .user, let marker = first.effortMarker, !marker.isEmpty {
+                return marker
+            }
+            if let base = payload.topLevelEffortToken, !base.isEmpty {
+                return base
+            }
         }
         return payload.reasoningEffort.anthropicValue(modelID: payload.modelID, tier: payload.tier)
     }
@@ -559,6 +683,21 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         apiMessages.reserveCapacity(normalized.count)
 
         for (idx, msg) in normalized.enumerated() {
+            // Per-message effort: emit an effort-only system message BEFORE `msg` only when `idx > 0`,
+            // so `messages` always starts and ends with `user`. If `idx == 0` has a marker, it is applied
+            // to top-level `output_config.effort` instead.
+            if emitEffortMessages, msg.role == .user, let marker = msg.effortMarker, !marker.isEmpty {
+                let effectiveMarker = (options.effortOverride == "high" && marker.lowercased() == "max") ? "high" : marker
+                if idx > 0 {
+                    apiMessages.append([
+                        "role": "system",
+                        "content": [[String: Any]](),
+                        "output_config": ["effort": effectiveMarker]
+                    ])
+                }
+                effortInEffect = effectiveMarker
+            }
+
             // Order user blocks strictly as [text, image] so text prefixes cache cleanly across turns
             var blocks: [[String: Any]] = [
                 [
@@ -583,16 +722,6 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 "role": msg.role.rawValue,
                 "content": blocks
             ])
-            // Per-message effort: an effort-only system message right after the user turn it applies from.
-            // It stays at the same position on every later request, so the cached prefix is unchanged.
-            if emitEffortMessages, msg.role == .user, let marker = msg.effortMarker, !marker.isEmpty {
-                apiMessages.append([
-                    "role": "system",
-                    "content": [[String: Any]](),
-                    "output_config": ["effort": marker]
-                ])
-                effortInEffect = marker
-            }
         }
 
         let effort = resolvedTopLevelEffort(payload, options: options)
@@ -601,13 +730,10 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         // who configured Medium, High or Max wants the thinking that a forced call would skip.
         // The server-side web search tool can only be called when the tool is not forced.
         let offerServerSearch = Self.usesServerWebSearch(payload, options: options)
-        let autoToolChoice = options.forceAutoToolChoice
-            || payload.toolChoiceAuto
-            || offerServerSearch
-            || Self.modelRejectsForcedToolChoice(payload.modelID)
-            || TurnReasoningPolicy.effortAllowsThinking(effortInEffect ?? effort)
+        let activeEffort = effortInEffect ?? effort
+        let autoToolChoice = resolvedAutoToolChoice(payload, options: options, effortInEffect: activeEffort)
         let maxTokens = TurnReasoningPolicy.anthropicMaxTokens(
-            effort: effortInEffect ?? effort,
+            effort: activeEffort,
             thinkingPossible: autoToolChoice
         )
         let toolChoice: [String: Any] = autoToolChoice
@@ -673,7 +799,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     func parseMessagesAPIResponseDetailed(
         _ data: Data,
         modelID: String
-    ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool) {
+    ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool, serverWebSearches: Int) {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LLMClientError.invalidResponse("Missing content blocks in Anthropic response")
         }
@@ -685,14 +811,19 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             throw LLMClientError.invalidResponse("Missing content blocks in Anthropic response")
         }
 
-        let usage = Self.parseUsage(from: root, modelID: modelID)
+        let usageSearches = (((root["usage"] as? [String: Any])?["server_tool_use"] as? [String: Any])?["web_search_requests"] as? NSNumber)?.intValue ?? 0
+        let serverToolBlocks = content.filter { ($0["type"] as? String) == "server_tool_use" }.count
+        let searchResultBlocks = content.filter { ($0["type"] as? String) == "web_search_tool_result" }.count
+        let serverWebSearches = max(usageSearches, max(serverToolBlocks, searchResultBlocks))
+
+        let usage = Self.parseUsage(from: root, modelID: modelID, serverWebSearches: serverWebSearches)
 
         for block in content {
             if (block["type"] as? String) == "tool_use",
                let inputObj = block["input"] {
                 let inputData = try JSONSerialization.data(withJSONObject: inputObj)
                 let plan = try JarvisPrompts.decodePlan(from: inputData)
-                return (plan, usage, false)
+                return (plan, usage, false, serverWebSearches)
             }
         }
 
@@ -706,9 +837,9 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             .joined()
         if !answerText.isEmpty {
             if let decoded = try? JarvisPrompts.decodePlan(from: answerText) {
-                return (decoded, usage, false)
+                return (decoded, usage, false, serverWebSearches)
             }
-            return (ModelPlanResponse(say: answerText, actions: [], done: true), usage, true)
+            return (ModelPlanResponse(say: answerText, actions: [], done: true), usage, true, serverWebSearches)
         }
         if (root["stop_reason"] as? String) == "pause_turn" {
             throw ServerSearchPausedError()
@@ -720,13 +851,14 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         throw LLMClientError.invalidResponse("No tool_use or text block found")
     }
 
-    private static func parseUsage(from root: [String: Any], modelID: String) -> LLMTokenUsage? {
+    private static func parseUsage(from root: [String: Any], modelID: String, serverWebSearches: Int = 0) -> LLMTokenUsage? {
         guard let u = root["usage"] as? [String: Any] else { return nil }
         let uncachedIn = (u["input_tokens"] as? NSNumber)?.intValue ?? 0
         let cacheRead = (u["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0
         let cacheWrite = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue ?? 0
         let output = (u["output_tokens"] as? NSNumber)?.intValue ?? 0
-        let searches = ((u["server_tool_use"] as? [String: Any])?["web_search_requests"] as? NSNumber)?.intValue ?? 0
+        let usageSearches = ((u["server_tool_use"] as? [String: Any])?["web_search_requests"] as? NSNumber)?.intValue ?? 0
+        let searches = max(usageSearches, serverWebSearches)
         let usd = JarvisPrompts.estimateCostUSD(
             modelID: modelID,
             uncachedInput: uncachedIn,

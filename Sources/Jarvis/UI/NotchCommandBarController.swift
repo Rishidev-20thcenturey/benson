@@ -26,10 +26,10 @@ private final class KeyableNotchPanel: NSPanel {
 enum NotchBarLayout {
     static let barWidth: CGFloat = 456
     static let cornerRadius: CGFloat = 20
-    /// Transparent margin on each side of the bar, wide enough for the SwiftUI shadow blur.
-    static let sidePadding: CGFloat = 28
-    /// Transparent margin below the bar (shadow blur plus its downward offset).
-    static let bottomPadding: CGFloat = 34
+    /// Transparent margin on each side of the bar, wide enough for the full 3-sigma SwiftUI shadow blur.
+    static let sidePadding: CGFloat = 46
+    /// Transparent margin below the bar (full 3-sigma shadow blur plus its downward offset).
+    static let bottomPadding: CGFloat = 54
     /// How far the bar extends past the top of the screen so no gap shows against the bezel.
     static let topBleed: CGFloat = 1
     /// Height at the top of the outline where no stroke is drawn, so the bar meets the bezel
@@ -199,6 +199,7 @@ public final class NotchCommandBarController: NSObject, NSWindowDelegate {
                 defer: false
             )
             p.level = Self.panelWindowLevel
+            p.appearance = NSAppearance(named: .darkAqua)
             p.sharingType = .none // Keep silent public Notch Bar hidden from Zoom/Meet/Discord screen shares!
             p.backgroundColor = .clear
             p.isOpaque = false
@@ -493,7 +494,7 @@ private struct NotchCommandBarView: View {
         // Clicks on the bar's own empty area stay with the bar (and focus the field) instead of
         // falling through to the dismiss handler behind it.
         .onTapGesture { isFieldFocused = true }
-        .shadow(color: Color.black.opacity(0.34), radius: 14, y: 6)
+        .shadow(color: Color.black.opacity(0.32), radius: 12, y: 5)
         .padding(.horizontal, NotchBarLayout.sidePadding)
         .padding(.bottom, NotchBarLayout.bottomPadding)
         .background {
@@ -525,5 +526,6 @@ private struct NotchCommandBarView: View {
         .onExitCommand {
             onDismiss()
         }
+        .environment(\.colorScheme, .dark)
     }
 }

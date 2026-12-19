@@ -166,26 +166,15 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let start = clock.now
 
         func makeStreamingRequest(for c: EndpointCapabilities) throws -> URLRequest {
-            var body = buildRequestBody(
-                payload,
+            try makeURLRequest(
+                payload: payload,
+                endpointURL: endpointURL,
                 forceToolChoice: c.forceToolChoice,
                 includeReasoningEffort: c.includeReasoningEffort,
                 includeThinkingToggle: c.includeThinkingToggle,
-                isLocal: isLocal
+                isLocal: isLocal,
+                streaming: true
             )
-            body["stream"] = true
-
-            var req = URLRequest(url: endpointURL)
-            req.httpMethod = "POST"
-            req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
-            if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
-                req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
-            }
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-            req.httpBody = try LLMNetworking.serializeRequestBody(body)
-            return req
         }
 
         var activeCaps = caps
@@ -238,9 +227,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 return
             }
 
-            if let errObj = root["error"] as? [String: Any] {
-                let msg = (errObj["message"] as? String) ?? "Custom provider stream error"
-                throw LLMClientError.invalidResponse(LLMNetworking.scrubErrorBody(msg, secretKey: payload.apiKey))
+            if let streamErr = Self.parseStreamError(from: root, secretKey: payload.apiKey) {
+                throw streamErr
             }
 
             if let u = Self.parseUsage(from: root, modelID: payload.modelID, isLocalEndpoint: isLocal) {
@@ -310,6 +298,78 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         )
     }
 
+    static func parseStreamError(from root: [String: Any], secretKey: String) -> LLMClientError? {
+        guard let errObj = root["error"] as? [String: Any] else { return nil }
+        let rawMsg = (errObj["message"] as? String) ?? "Custom provider stream error"
+        let cleanedMsg = LLMNetworking.scrubErrorBody(rawMsg, secretKey: secretKey)
+        let rawType = (errObj["type"] as? String)?.lowercased() ?? ""
+        let rawCodeStr = (errObj["code"] as? String)?.lowercased() ?? ""
+        let rawCodeInt = (errObj["code"] as? NSNumber)?.intValue
+        let lowMsg = cleanedMsg.lowercased()
+
+        let errType: String
+        if rawCodeInt == 401 || rawType == "authentication_error" || rawCodeStr == "invalid_api_key" {
+            errType = "authentication_error"
+        } else if rawCodeInt == 402 || rawType == "billing_error" || rawCodeStr == "insufficient_quota"
+            || LLMRetryPolicy.bodySaysDoNotRetry(cleanedMsg) {
+            errType = "billing_error"
+        } else if rawCodeInt == 403 || rawType == "permission_error" {
+            errType = "permission_error"
+        } else if rawCodeInt == 429 || rawType == "rate_limit_error" || rawCodeStr.contains("rate_limit") {
+            errType = "rate_limit_error"
+        } else if rawCodeInt == 503 || rawCodeInt == 529 || rawType == "overloaded_error" || lowMsg.contains("overloaded") {
+            errType = "overloaded_error"
+        } else if rawCodeInt == 408 || rawCodeInt == 504 || rawType == "timeout_error" || rawCodeStr.contains("timeout") {
+            errType = "timeout_error"
+        } else if rawCodeInt == 400 || rawCodeInt == 422 || rawType == "invalid_request_error" {
+            errType = "invalid_request_error"
+        } else if let code = rawCodeInt, code >= 500 {
+            errType = "api_error"
+        } else if !rawType.isEmpty {
+            errType = rawType
+        } else if !rawCodeStr.isEmpty {
+            errType = rawCodeStr
+        } else {
+            errType = "api_error"
+        }
+        return .serverStreamError(type: errType, message: cleanedMsg)
+    }
+
+    func makeURLRequest(
+        payload: LLMRequestPayload,
+        endpointURL: URL,
+        forceToolChoice: Bool = true,
+        includeReasoningEffort: Bool = true,
+        includeThinkingToggle: Bool = true,
+        isLocal: Bool = false,
+        streaming: Bool = false
+    ) throws -> URLRequest {
+        var body = buildRequestBody(
+            payload,
+            forceToolChoice: forceToolChoice,
+            includeReasoningEffort: includeReasoningEffort,
+            includeThinkingToggle: includeThinkingToggle,
+            isLocal: isLocal
+        )
+        if streaming {
+            body["stream"] = true
+        }
+        var req = URLRequest(url: endpointURL)
+        req.httpMethod = "POST"
+        req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
+        if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
+            req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if streaming {
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        }
+        req.setValue(OpenRouterCatalog.appTitle, forHTTPHeaderField: "X-Title")
+        req.setValue(OpenRouterCatalog.appReferer, forHTTPHeaderField: "HTTP-Referer")
+        req.httpBody = try LLMNetworking.serializeRequestBody(body)
+        return req
+    }
+
     private func sendRequest(
         payload: LLMRequestPayload,
         endpointURL: URL,
@@ -318,24 +378,18 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         includeThinkingToggle: Bool,
         isLocal: Bool
     ) async throws -> (data: Data, status: Int) {
-        let body = buildRequestBody(
-            payload,
+        let req = try makeURLRequest(
+            payload: payload,
+            endpointURL: endpointURL,
             forceToolChoice: forceToolChoice,
             includeReasoningEffort: includeReasoningEffort,
             includeThinkingToggle: includeThinkingToggle,
-            isLocal: isLocal
+            isLocal: isLocal,
+            streaming: false
         )
-        var req = URLRequest(url: endpointURL)
-        req.httpMethod = "POST"
-        req.assumesHTTP3Capable = (endpointURL.scheme?.lowercased() == "https")
-        if !payload.apiKey.isEmpty && endpointURL.scheme?.lowercased() == "https" {
-            req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
-        }
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Jarvis Desktop", forHTTPHeaderField: "X-Title")
-        req.httpBody = try LLMNetworking.serializeRequestBody(body)
 
         let (data, response) = try await session.data(for: req)
+        LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
     }

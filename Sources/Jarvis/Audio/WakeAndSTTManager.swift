@@ -1410,8 +1410,10 @@ public final class WakeAndSTTManager {
                 AppState.shared.appendLog("Microphone: \(targetName)")
             }
         } else {
-            AudioInputDevices.activeOverrideUID = nil
-            AppState.shared.appendLog("Could not switch microphone to \(targetName) (error \(status)); using the system default")
+            if !voiceProcessingEnabled {
+                AudioInputDevices.activeOverrideUID = nil
+            }
+            AppState.shared.appendLog("Could not switch microphone to \(targetName) (error \(status)); \(voiceProcessingEnabled ? "keeping current input while echo cancellation is active" : "using the system default")")
         }
     }
 
@@ -1474,7 +1476,13 @@ public final class WakeAndSTTManager {
     }
 
     private func installAudioEngineTapAndStart() -> AVAudioFormat? {
+        if !audioEngine.isRunning {
+            audioEngine.reset()
+        }
         applyPreferredInputDevice()
+        if voiceProcessingEnabled {
+            updateVoiceProcessingDucking(active: isCommandActive || isTTSBargeInActive)
+        }
         let inputNode = audioEngine.inputNode
         var format = inputNode.outputFormat(forBus: 0)
         if format.sampleRate <= 0 || format.channelCount == 0 {
@@ -1598,18 +1606,7 @@ public final class WakeAndSTTManager {
                     self.isRunning = true
                     SpeechEnhancerController.shared.resetDelayAndState()
                     AppState.shared.appendLog("Audio route rebuilt (\(Int(newFormat.sampleRate))Hz, \(newFormat.channelCount)ch)")
-                    if self.usingEarlybird {
-                        self.requestBox.setEarlybirdFeed(EarlybirdLocalSTT.shared.makeAudioFeedHandler())
-                    } else if self.usingModernAnalyzer {
-                        self.stopAppleSpeechBackend()
-                        self.startAppleSpeechBackend(format: newFormat)
-                    } else if self.recognizer != nil {
-                        self.beginRecognitionSession()
-                    } else if AppState.shared.sttMode.usesEarlybirdTriggerWhenAvailable && EarlybirdLocalSTT.isAvailableOnDisk() {
-                        self.startEarlybirdBackend(fallbackFormat: newFormat)
-                    } else {
-                        self.startAppleSpeechBackend(format: newFormat)
-                    }
+                    self.rewireActiveSpeechBackend(for: newFormat)
                     return
                 }
                 if attempt == 0 {
@@ -1719,6 +1716,21 @@ public final class WakeAndSTTManager {
         }
     }
 
+    private func rewireActiveSpeechBackend(for format: AVAudioFormat) {
+        if usingEarlybird {
+            requestBox.setEarlybirdFeed(EarlybirdLocalSTT.shared.makeAudioFeedHandler())
+        } else if usingModernAnalyzer {
+            stopAppleSpeechBackend()
+            startAppleSpeechBackend(format: format)
+        } else if recognizer != nil {
+            beginRecognitionSession()
+        } else if AppState.shared.sttMode.usesEarlybirdTriggerWhenAvailable && EarlybirdLocalSTT.isAvailableOnDisk() {
+            startEarlybirdBackend(fallbackFormat: format)
+        } else {
+            startAppleSpeechBackend(format: format)
+        }
+    }
+
     private func startAppleSpeechBackend(format: AVAudioFormat) {
         if #available(macOS 26.0, *) {
             Task { @MainActor [weak self] in
@@ -1730,18 +1742,19 @@ public final class WakeAndSTTManager {
                     nativeFormat: format,
                     contextualStrings: Self.contextualStrings(for: AppState.shared.wakeWord),
                     onTranscript: { [weak self] text, isFinal in
-                        guard let self, self.isRunning, self.usingModernAnalyzer, !self.usingEarlybird else { return }
+                        guard let self, self.isRunning, self.usingModernAnalyzer, !self.usingEarlybird, self.modernEngineBox === engine else { return }
                         self.handleTranscript(text, isFinal: isFinal)
                     },
                     onError: { [weak self] errMsg in
-                        guard let self, self.isRunning, self.usingModernAnalyzer, !self.usingEarlybird else { return }
-                        AppState.shared.appendLog("SpeechAnalyzer notice: \(errMsg) — falling back to legacy Apple Speech")
+                        guard let self, self.isRunning, self.usingModernAnalyzer, !self.usingEarlybird, self.modernEngineBox === engine else { return }
+                        AppState.shared.appendLog("SpeechAnalyzer notice: \(errMsg) - falling back to legacy Apple Speech")
                         self.usingModernAnalyzer = false
+                        self.modernEngineBox = nil
                         self.requestBox.setModernFeed(nil)
                         self.startLegacySpeechFallback(sampleRate: format.sampleRate)
                     }
                 )
-                guard self.isRunning, !self.usingEarlybird else {
+                guard self.isRunning, !self.usingEarlybird, self.modernEngineBox === engine else {
                     await engine.stop()
                     return
                 }
@@ -1879,6 +1892,7 @@ public final class WakeAndSTTManager {
             voiceProcessingEnabled = false
             isReconfiguringForAEC = false
         }
+        audioEngine.reset()
         AppState.shared.micLevel = 0
         if Self.isListeningMeterActiveForAudioTap {
             onListeningVoiceLevel?(0)
@@ -2063,9 +2077,7 @@ public final class WakeAndSTTManager {
                     updateVoiceProcessingDucking(active: true)
                     if let fmt = installAudioEngineTapAndStart() {
                         activeInputFormat = fmt
-                        if usingEarlybird {
-                            requestBox.setEarlybirdFeed(EarlybirdLocalSTT.shared.makeAudioFeedHandler())
-                        }
+                        rewireActiveSpeechBackend(for: fmt)
                     } else {
                         detachSharedTTSPlayerIfNeeded()
                         if audioEngine.inputNode.isVoiceProcessingEnabled {
@@ -2075,7 +2087,10 @@ public final class WakeAndSTTManager {
                             try? audioEngine.outputNode.setVoiceProcessingEnabled(false)
                         }
                         voiceProcessingEnabled = false
-                        _ = installAudioEngineTapAndStart()
+                        if let rollbackFmt = installAudioEngineTapAndStart() {
+                            activeInputFormat = rollbackFmt
+                            rewireActiveSpeechBackend(for: rollbackFmt)
+                        }
                         return false
                     }
                 } catch {
@@ -2087,8 +2102,11 @@ public final class WakeAndSTTManager {
                         try? audioEngine.outputNode.setVoiceProcessingEnabled(false)
                     }
                     voiceProcessingEnabled = false
-                    _ = installAudioEngineTapAndStart()
-                    AppState.shared.appendLog("TTS barge-in AEC unavailable — muting mic during speech")
+                    if let rollbackFmt = installAudioEngineTapAndStart() {
+                        activeInputFormat = rollbackFmt
+                        rewireActiveSpeechBackend(for: rollbackFmt)
+                    }
+                    AppState.shared.appendLog("TTS barge-in AEC unavailable; muting mic during speech")
                     return false
                 }
             } else {
@@ -2156,9 +2174,7 @@ public final class WakeAndSTTManager {
         voiceProcessingEnabled = false
         if isRunning, let fmt = installAudioEngineTapAndStart() {
             activeInputFormat = fmt
-            if usingEarlybird {
-                requestBox.setEarlybirdFeed(EarlybirdLocalSTT.shared.makeAudioFeedHandler())
-            }
+            rewireActiveSpeechBackend(for: fmt)
         }
     }
 
@@ -2342,6 +2358,7 @@ public final class WakeAndSTTManager {
         let idleSeconds = VoicePowerPolicy.current.openSessionIdleSeconds(
             base: VoiceLexicon.active.endpoint.openSessionIdleSeconds
         )
+        AppState.shared.openSessionDuration = Double(idleSeconds)
         AppState.shared.openSessionDeadline = Date().addingTimeInterval(Double(idleSeconds))
         idleSleepTimer = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -2359,6 +2376,7 @@ public final class WakeAndSTTManager {
                     state.appendLog("Open session auto-slept after \(idleSeconds)s idle")
                     return
                 }
+                state.openSessionDuration = Double(idleSeconds)
                 state.openSessionDeadline = Date().addingTimeInterval(Double(idleSeconds))
             }
         }
@@ -2458,8 +2476,17 @@ public final class WakeAndSTTManager {
         silenceTimer?.cancel()
         resetSmartTurnPauseState(clearAudio: true)
         recognitionTask?.cancel()
+        recognitionTask = nil
         requestBox.set(nil)
         recognitionRequest?.endAudio()
+        recognitionRequest = nil
+
+        if self.pendingDisableVoiceProcessing && !self.isTTSBargeInActive {
+            self.disableVoiceProcessingNow()
+            if self.recognitionTask != nil {
+                return
+            }
+        }
 
         // Periodically retry on-device recognition after temporary cooldown instead of disabling forever
         if !preferOnDevice && Date() >= onDeviceCooldownUntil {
@@ -2497,9 +2524,6 @@ public final class WakeAndSTTManager {
         self.latestCommandText = ""
         self.lastNormalizedCommand = ""
         self.lastCommandChangedAt = 0
-        if self.pendingDisableVoiceProcessing && !self.isTTSBargeInActive {
-            self.disableVoiceProcessingNow()
-        }
 
         recognitionTask = AudioCallbackBridge.startRecognitionTask(recognizer: recognizer, request: request) { text, isFinal, errMsg in
             Task { @MainActor in

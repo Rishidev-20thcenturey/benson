@@ -12,12 +12,13 @@ public struct SettingsView: View {
     private let onQuit: (() -> Void)?
 
     private enum FocusField: Hashable {
-        case anthropicKey, openAIKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
+        case anthropicKey, openAIKey, openRouterKey, customBaseURL, customModelID, customKey, jevKey, geminiDecisionKey, groqKey
         case wakeWord, manualCommand, newBlockedApp, cdpPort
     }
 
     @FocusState private var focusedField: FocusField?
     @State private var openAIInput: String = ""
+    @State private var openRouterInput = ""
     @State private var anthropicInput: String = ""
     @State private var customKeyInput: String = ""
     @State private var jevKeyInput: String = ""
@@ -42,6 +43,7 @@ public struct SettingsView: View {
     @State private var launchAtLoginNote: String = ""
     @State private var keyStatusIsProblem: Bool = false
     @State private var isCheckingKey: Bool = false
+    @State private var verifyKeyGeneration: Int = 0
     @State private var showThingsToTry: Bool = false
     @State private var diagnosticsCopiedNote: Bool = false
     @State private var inputDevices: [AudioInputDeviceInfo] = []
@@ -67,6 +69,7 @@ public struct SettingsView: View {
             hasAnthropicKey: appState.hasAnthropicKey,
             hasOpenAIKey: appState.hasOpenAIKey,
             hasCustomKey: appState.hasCustomKey,
+            hasOpenRouterKey: appState.hasOpenRouterKey,
             customBaseURL: appState.customBaseURL,
             customModelID: appState.customModelID,
             hasAccessibility: appState.permissions.accessibility,
@@ -126,7 +129,9 @@ public struct SettingsView: View {
             refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
+            cancelPendingKeyVerification()
             openAIInput = ""
+            openRouterInput = ""
             anthropicInput = ""
             customKeyInput = ""
             jevKeyInput = ""
@@ -204,9 +209,32 @@ public struct SettingsView: View {
             }
             .help("Turn the microphone and wake word on or off. Benson remembers this after a restart.")
             .onChange(of: appState.isWakeListeningEnabled) { _, enabled in
+                appState.isListeningPausedForLock = false
                 if enabled {
-                    WakeAndSTTManager.shared.startListening()
+                    let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                    switch micStatus {
+                    case .authorized:
+                        appState.micFailureNote = nil
+                        WakeAndSTTManager.shared.startListening()
+                    case .notDetermined:
+                        appState.micFailureNote = "Microphone access is needed before Benson can listen."
+                        Task { @MainActor in
+                            let perms = await WakeAndSTTManager.shared.requestPermissions()
+                            refreshPermissions()
+                            if perms.mic {
+                                appState.micFailureNote = nil
+                            } else {
+                                appState.micFailureNote = "Microphone permission is off. Allow Benson in System Settings > Privacy & Security > Microphone."
+                            }
+                        }
+                    case .denied, .restricted:
+                        appState.permissions.microphone = false
+                        appState.micFailureNote = "Microphone permission is off. Allow Benson in System Settings > Privacy & Security > Microphone."
+                    @unknown default:
+                        appState.micFailureNote = "Microphone permission is unavailable. Check System Settings > Privacy & Security > Microphone."
+                    }
                 } else {
+                    appState.micFailureNote = nil
                     WakeAndSTTManager.shared.stopListening()
                 }
             }
@@ -230,8 +258,18 @@ public struct SettingsView: View {
     @ViewBuilder
     private var listeningStatusBanner: some View {
         if let micNote = appState.micFailureNote {
-            noticeBanner(icon: "mic.slash.fill", tint: .orange, text: "Benson can't hear you. \(micNote)", buttonTitle: "Retry") {
-                WakeAndSTTManager.shared.retryMicrophone()
+            let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            if micStatus == .denied || micStatus == .restricted {
+                noticeBanner(icon: "mic.slash.fill", tint: .orange, text: "Benson can't hear you. \(micNote)", buttonTitle: "Open Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    refreshPermissions()
+                }
+            } else {
+                noticeBanner(icon: "mic.slash.fill", tint: .orange, text: "Benson can't hear you. \(micNote)", buttonTitle: "Retry") {
+                    WakeAndSTTManager.shared.retryMicrophone()
+                }
             }
         } else if appState.isListeningPausedForLock {
             noticeBanner(
@@ -570,8 +608,9 @@ public struct SettingsView: View {
         if isGeminiCustomEndpoint {
             return "Experimental · Uses 0-1000 coordinates automatically on Auto (tuned best for Claude Haiku 5.5)."
         }
-        if !appState.customModelID.lowercased().contains("haiku-5-5") {
-            return "Experimental · Tuned for Claude Haiku 5.5 (on OpenRouter, pick anthropic/claude-haiku-5-5)."
+        let lowModel = appState.customModelID.lowercased()
+        if !lowModel.contains("haiku-5-5") && !lowModel.contains("haiku-5.5") {
+            return "Experimental · Tuned for Claude Haiku 5.5 (or use the OpenRouter tab above)."
         }
         return nil
     }
@@ -579,6 +618,12 @@ public struct SettingsView: View {
     private var effortNote: String {
         if appState.providerChoice == .openAI {
             return "On GPT-6 Luna, Lowest skips thinking (fastest), Low adds a little, and Max equals High."
+        }
+        if appState.providerChoice == .openRouter {
+            if OpenRouterCatalog.usesAnthropicMessagesAPI(modelID: appState.openRouterModelID) {
+                return "On Anthropic models via OpenRouter, Lowest and Low are the same (both use low). Medium is the first step up."
+            }
+            return "Lowest omits the reasoning setting. Low to High send it; Max sends High."
         }
         if appState.providerChoice == .custom {
             return "Lowest omits the reasoning setting. Low to High send it; Max sends High."
@@ -602,6 +647,8 @@ public struct SettingsView: View {
                     }
                     Spacer()
                     Button("Use Cloud") {
+                        cancelPendingKeyVerification()
+                        keyStatusNote = ""
                         appState.providerChoice = .anthropic
                     }
                     .controlSize(.mini)
@@ -613,16 +660,22 @@ public struct SettingsView: View {
                 }
             } else {
                 Picker("Provider", selection: $appState.providerChoice) {
-                    Text("Anthropic (Recommended)").tag(LLMProviderChoice.anthropic)
+                    Text("Anthropic").tag(LLMProviderChoice.anthropic)
                     Text("OpenAI").tag(LLMProviderChoice.openAI)
+                    Text("OpenRouter").tag(LLMProviderChoice.openRouter)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .onChange(of: appState.providerChoice) { _, _ in
+                    cancelPendingKeyVerification()
+                    keyStatusNote = ""
+                    openRouterInput = ""
                     dismissFocus()
                 }
 
-                if appState.providerChoice == .openAI {
+                if appState.providerChoice == .openRouter {
+                    openRouterSettings
+                } else if appState.providerChoice == .openAI {
                     HStack(spacing: 6) {
                         Text("Model")
                             .font(.caption)
@@ -653,10 +706,12 @@ public struct SettingsView: View {
                                 dismissFocus()
                                 verifySavedKey(savedKey, provider: .openAI)
                             } else {
+                                cancelPendingKeyVerification()
                                 keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                             }
                         },
                         onClear: {
+                            cancelPendingKeyVerification()
                             KeychainStore.delete(.openAI)
                             appState.refreshKeychainStatus()
                             keyStatusNote = "OpenAI key removed."
@@ -691,10 +746,12 @@ public struct SettingsView: View {
                                 dismissFocus()
                                 verifySavedKey(savedKey, provider: .anthropic)
                             } else {
+                                cancelPendingKeyVerification()
                                 keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                             }
                         },
                         onClear: {
+                            cancelPendingKeyVerification()
                             KeychainStore.delete(.anthropic)
                             appState.refreshKeychainStatus()
                             keyStatusNote = "Anthropic key removed."
@@ -750,17 +807,65 @@ public struct SettingsView: View {
         )
     }
 
-    /// Checks a freshly saved key with one read-only "list models" request, so a typo or an empty
+    private func cancelPendingKeyVerification() {
+        verifyKeyGeneration &+= 1
+        isCheckingKey = false
+        keyStatusIsProblem = false
+    }
+
+    /// Checks a freshly saved key with one read-only request, so a typo or an empty
     /// account shows up now instead of on the first real command.
     private func verifySavedKey(_ key: String, provider: APIKeyValidator.Provider) {
+        verifyKeyGeneration &+= 1
+        let generation = verifyKeyGeneration
         isCheckingKey = true
         keyStatusIsProblem = false
         keyStatusNote = "Key saved. Checking it…"
         Task { @MainActor in
             let result = await APIKeyValidator.validate(provider: provider, key: key)
+            guard verifyKeyGeneration == generation else { return }
             isCheckingKey = false
             keyStatusIsProblem = result.isProblem
             keyStatusNote = result.note
+        }
+    }
+
+    private var openRouterSettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            keyRow(
+                label: "API key",
+                placeholder: "sk-or-v1-…",
+                field: .openRouterKey,
+                isSaved: appState.hasOpenRouterKey,
+                input: $openRouterInput,
+                onSave: {
+                    let savedKey = openRouterInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !savedKey.isEmpty else { return }
+                    let status = KeychainStore.saveWithStatus(savedKey, for: .openRouter)
+                    guard status == errSecSuccess else {
+                        cancelPendingKeyVerification()
+                        keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
+                        return
+                    }
+                    openRouterInput = ""
+                    appState.refreshKeychainStatus()
+                    keyStatusNote = "OpenRouter key saved."
+                    dismissFocus()
+                    verifySavedKey(savedKey, provider: .openRouter)
+                },
+                onClear: {
+                    cancelPendingKeyVerification()
+                    let removed = KeychainStore.delete(.openRouter)
+                    keyStatusNote = removed ? "OpenRouter key removed." : "Could not remove OpenRouter key."
+                    appState.refreshKeychainStatus()
+                    dismissFocus()
+                }
+            )
+            if !appState.hasOpenRouterKey, let url = URL(string: "https://openrouter.ai/settings/keys") {
+                Link("Get an OpenRouter key", destination: url).font(.caption)
+            }
+            Divider()
+            OpenRouterModelPicker(selection: $appState.openRouterModelID)
         }
     }
 
@@ -1487,10 +1592,14 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private var advCustomEndpointSection: some View {
-        // Optional Local / Custom Model Endpoint (Vercel AI Gateway / Ollama / LM Studio / MLX / OpenRouter)
+        // Optional Local / Custom Model Endpoint (Vercel AI Gateway / Ollama / LM Studio / MLX / vLLM)
         Toggle("Use Local / Custom Endpoint (Experimental)", isOn: Binding(
             get: { appState.providerChoice == .custom },
-            set: { appState.providerChoice = $0 ? .custom : .anthropic }
+            set: { enabled in
+                cancelPendingKeyVerification()
+                keyStatusNote = ""
+                appState.providerChoice = enabled ? .custom : .anthropic
+            }
         ))
         if appState.providerChoice == .custom {
             VStack(alignment: .leading, spacing: 8) {
@@ -1503,7 +1612,6 @@ public struct SettingsView: View {
                     presetChip("Ollama", url: "http://localhost:11434/v1", model: "qwen3.5:9b")
                     presetChip("LM Studio", url: "http://localhost:1234/v1", model: "local-model")
                     presetChip("MLX", url: "http://localhost:8080/v1", model: "mlx-community/Qwen3.5-4B-4bit")
-                    presetChip("OpenRouter", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-haiku-5-5")
                     Spacer()
                     Button {
                         detectOllamaModels()
@@ -1593,17 +1701,26 @@ public struct SettingsView: View {
                     isSaved: appState.hasCustomKey,
                     input: $customKeyInput,
                     onSave: {
-                        let status = KeychainStore.saveWithStatus(customKeyInput, for: .custom)
+                        let savedKey = customKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let status = KeychainStore.saveWithStatus(savedKey, for: .custom)
                         if status == errSecSuccess {
                             customKeyInput = ""
                             appState.refreshKeychainStatus()
                             keyStatusNote = "Custom key saved."
                             dismissFocus()
+                            if !savedKey.isEmpty,
+                               !appState.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                verifySavedKey(savedKey, provider: .custom(baseURL: appState.customBaseURL))
+                            } else {
+                                cancelPendingKeyVerification()
+                            }
                         } else {
+                            cancelPendingKeyVerification()
                             keyStatusNote = "Could not save key: \(KeychainStore.describeError(status))"
                         }
                     },
                     onClear: {
+                        cancelPendingKeyVerification()
                         KeychainStore.delete(.custom)
                         appState.refreshKeychainStatus()
                         keyStatusNote = "Custom key removed."
@@ -1629,6 +1746,7 @@ public struct SettingsView: View {
                     isSaved: appState.hasGeminiDecisionKey,
                     input: $geminiDecisionKeyInput,
                     onSave: {
+                        cancelPendingKeyVerification()
                         let status = KeychainStore.saveWithStatus(geminiDecisionKeyInput, for: .geminiDecision)
                         if status == errSecSuccess {
                             geminiDecisionKeyInput = ""
@@ -1640,6 +1758,7 @@ public struct SettingsView: View {
                         }
                     },
                     onClear: {
+                        cancelPendingKeyVerification()
                         KeychainStore.delete(.geminiDecision)
                         appState.refreshKeychainStatus()
                         keyStatusNote = "Gemini Decision 2 key removed."
@@ -1662,6 +1781,7 @@ public struct SettingsView: View {
                     isSaved: appState.hasJevKey,
                     input: $jevKeyInput,
                     onSave: {
+                        cancelPendingKeyVerification()
                         let status = KeychainStore.saveWithStatus(jevKeyInput, for: .jev)
                         if status == errSecSuccess {
                             jevKeyInput = ""
@@ -1673,6 +1793,7 @@ public struct SettingsView: View {
                         }
                     },
                     onClear: {
+                        cancelPendingKeyVerification()
                         KeychainStore.delete(.jev)
                         appState.refreshKeychainStatus()
                         keyStatusNote = "Jev Turbo key removed."
@@ -2433,6 +2554,9 @@ public struct SettingsView: View {
         let speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
         appState.permissions.microphone = micGranted
         appState.permissions.speechRecognition = speechGranted
+        if micGranted && !wasMic {
+            appState.micFailureNote = nil
+        }
         let canUseEarlybirdOnly = EarlybirdLocalSTT.isAvailableOnDisk()
             && appState.sttMode.usesEarlybirdTriggerWhenAvailable
         if micGranted && (speechGranted || canUseEarlybirdOnly)

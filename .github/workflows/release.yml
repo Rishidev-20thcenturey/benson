@@ -116,24 +116,37 @@ jobs:
 
           # A self-signed certificate is not trusted by default, and codesign refuses an untrusted
           # identity ("no identity found", checked locally with a throwaway certificate). So trust it
-          # for code signing on this throwaway runner. If that fails, the probe below fails the job.
+          # for code signing on this throwaway runner. If that fails, fall back to signing by the
+          # certificate's SHA-1 fingerprint so the untrusted=1 tolerance path works as intended.
+          CERT_SHA1=""
           if security find-certificate -c "${SIGN_IDENTITY}" -p "${KEYCHAIN}" > "${CERT_FILE}" 2> /dev/null && [ -s "${CERT_FILE}" ]; then
+            CERT_SHA1="$(openssl x509 -in "${CERT_FILE}" -noout -fingerprint -sha1 2>/dev/null | sed -e 's/^.*=//' -e 's/://g' | tr 'a-f' 'A-F' || true)"
             sudo security authorizationdb write com.apple.trust-settings.admin allow > /dev/null 2>&1 || true
             sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "${CERT_FILE}" > /dev/null 2>&1 \
               || sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${CERT_FILE}" > /dev/null 2>&1 \
               || echo "::warning::Could not mark the signing certificate as trusted on this runner. Continuing; the signing probe decides."
           fi
           rm -f "${CERT_FILE}"
+          if [ -z "${CERT_SHA1}" ]; then
+            MATCHED_IDENTITY="$(grep -F -m 1 -- "${SIGN_IDENTITY}" <<< "${IDENTITIES}" || true)"
+            CERT_SHA1="$(sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]].*/\1/p' <<< "${MATCHED_IDENTITY}" || true)"
+          fi
 
           # Prove the identity can sign before spending the build time.
+          EFFECTIVE_SIGN_REF="${SIGN_IDENTITY}"
           PROBE="${RUNNER_TEMP}/benson-sign-probe"
           PROBE_LOG="${RUNNER_TEMP}/benson-probe.log"
           cp /usr/bin/true "${PROBE}"
-          if ! codesign --force --sign "${SIGN_IDENTITY}" "${PROBE}" > "${PROBE_LOG}" 2>&1; then
-            sed -e 's/^/codesign: /' "${PROBE_LOG}" || true
-            rm -f "${PROBE}" "${PROBE_LOG}"
-            echo "::error::codesign could not sign with the imported certificate. The release is not built (it will not fall back to ad-hoc signing)."
-            exit 1
+          if ! codesign --force --sign "${EFFECTIVE_SIGN_REF}" "${PROBE}" > "${PROBE_LOG}" 2>&1; then
+            if [[ "${CERT_SHA1}" =~ ^[0-9A-Fa-f]{40}$ ]] && codesign --force --sign "${CERT_SHA1}" "${PROBE}" > "${PROBE_LOG}" 2>&1; then
+              echo "::warning::Signing by name failed for the untrusted self-signed certificate; using SHA-1 fingerprint instead."
+              EFFECTIVE_SIGN_REF="${CERT_SHA1}"
+            else
+              sed -e 's/^/codesign: /' "${PROBE_LOG}" || true
+              rm -f "${PROBE}" "${PROBE_LOG}"
+              echo "::error::codesign could not sign with the imported certificate. The release is not built (it will not fall back to ad-hoc signing)."
+              exit 1
+            fi
           fi
           # Signed. Does verification accept the certificate here? If the only complaint is that
           # the self-signed certificate is not trusted, the signature itself is still intact and
@@ -150,6 +163,9 @@ jobs:
             exit 1
           fi
           rm -f "${PROBE}" "${PROBE_LOG}"
+          if [ "${EFFECTIVE_SIGN_REF}" != "${SIGN_IDENTITY}" ]; then
+            echo "sign_sha1=${EFFECTIVE_SIGN_REF}" >> "$GITHUB_OUTPUT"
+          fi
           echo "Signing certificate imported and usable."
           echo "mode=signed" >> "$GITHUB_OUTPUT"
 
@@ -159,11 +175,12 @@ jobs:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           SIGNER_UNTRUSTED: ${{ steps.signing.outputs.untrusted }}
           SIGN_IDENTITY: ${{ secrets.BENSON_SIGN_IDENTITY }}
+          SIGN_SHA1: ${{ steps.signing.outputs.sign_sha1 }}
         run: |
           set -euo pipefail
           export BENSON_VERSION="${GITHUB_REF_NAME#v}"
           if [ "${SIGNING_MODE}" = "signed" ]; then
-            export BENSON_SIGN_IDENTITY="${SIGN_IDENTITY}"
+            export BENSON_SIGN_IDENTITY="${SIGN_SHA1:-${SIGN_IDENTITY}}"
             if [ "${SIGNER_UNTRUSTED}" = "1" ]; then
               export BENSON_ALLOW_UNTRUSTED_SIGNER=1
             fi

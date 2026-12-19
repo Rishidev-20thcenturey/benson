@@ -120,8 +120,9 @@ public enum LLMRetryPolicy {
                 if bodySaysDoNotRetry(body) { return false }
                 if let should = hint?.shouldRetry { return should }
                 return isRetryableStatus(status)
-            case .serverStreamError(let type, _):
-                return ["overloaded_error", "api_error", "timeout_error", "rate_limit_error"].contains(type)
+            case .serverStreamError(let type, let message):
+                if bodySaysDoNotRetry(message) { return false }
+                return ["overloaded_error", "api_error", "server_error", "timeout_error", "rate_limit_error", "rate_limit_exceeded"].contains(type.lowercased())
             case .missingAPIKey, .invalidEndpoint, .invalidResponse, .refusal:
                 return false
             }
@@ -186,6 +187,31 @@ public enum LLMRetryPolicy {
             _ onSayDelta: @escaping @Sendable (String) -> Void
         ) async throws -> LLMResponseResult
     ) async throws -> LLMResponseResult {
+        try await runStreaming(
+            onActionReady: onActionReady,
+            onSayDelta: onSayDelta,
+            onIgnoreKnown: { _ in },
+            sleeper: sleeper,
+            onRetry: onRetry
+        ) { onA, onS, _ in
+            try await attempt(onA, onS)
+        }
+    }
+
+    /// Streaming retry loop with an early `onIgnoreKnown` barrier: once `onActionReady`, `onSayDelta`, or
+    /// `onIgnoreKnown` fires, caller gate state has changed and the request is never repeated on a stale gate.
+    public static func runStreaming(
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void,
+        sleeper: Sleeper = defaultSleeper,
+        onRetry: (@Sendable (_ attempt: Int, _ delay: Double, _ error: Error) -> Void)? = nil,
+        attempt: @Sendable (
+            _ onActionReady: @escaping @Sendable (ActionStep) -> Void,
+            _ onSayDelta: @escaping @Sendable (String) -> Void,
+            _ onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+        ) async throws -> LLMResponseResult
+    ) async throws -> LLMResponseResult {
         let emitted = EmittedFlag()
         var retries = 0
         while true {
@@ -200,6 +226,10 @@ public enum LLMRetryPolicy {
                         { delta in
                             emitted.set()
                             onSayDelta(delta)
+                        },
+                        { flag in
+                            emitted.set()
+                            onIgnoreKnown(flag)
                         }
                     )
                 }
@@ -324,13 +354,14 @@ public enum LLMErrorClassifier {
                 return detail.lowercased().contains("max_tokens") || detail.lowercased().contains("incomplete")
                     ? .truncated
                     : .invalidOutput
-            case .serverStreamError(let type, _):
-                switch type {
+            case .serverStreamError(let type, let message):
+                if LLMRetryPolicy.bodySaysDoNotRetry(message) { return .billing }
+                switch type.lowercased() {
                 case "overloaded_error": return .overloaded
-                case "rate_limit_error": return .rateLimited
+                case "rate_limit_error", "rate_limit_exceeded": return .rateLimited
                 case "timeout_error": return .timeout
-                case "authentication_error": return .invalidKey
-                case "billing_error": return .billing
+                case "authentication_error", "invalid_api_key": return .invalidKey
+                case "billing_error", "insufficient_quota": return .billing
                 case "permission_error": return .permission
                 case "invalid_request_error": return .badRequest
                 default: return .serverError
@@ -678,11 +709,20 @@ public final class ResilientLLMClient: JarvisLLMClient, @unchecked Sendable {
             emitted.withLock { $0 = true }
             onSayDelta(delta)
         }
+        let trackedIgnore: @Sendable (Bool) -> Void = { flag in
+            emitted.withLock { $0 = true }
+            onIgnoreKnown(flag)
+        }
 
         if let fallback, primaryIsCoolingDown {
             let rewritten = fallback.rewrite(payload)
-            return try await LLMRetryPolicy.runStreaming(onActionReady: trackedAction, onSayDelta: trackedSay, sleeper: sleeper) { onA, onS in
-                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onIgnoreKnown)
+            return try await LLMRetryPolicy.runStreaming(
+                onActionReady: trackedAction,
+                onSayDelta: trackedSay,
+                onIgnoreKnown: trackedIgnore,
+                sleeper: sleeper
+            ) { onA, onS, onI in
+                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onI)
             }
         }
 
@@ -690,10 +730,11 @@ public final class ResilientLLMClient: JarvisLLMClient, @unchecked Sendable {
             return try await LLMRetryPolicy.runStreaming(
                 onActionReady: trackedAction,
                 onSayDelta: trackedSay,
+                onIgnoreKnown: trackedIgnore,
                 sleeper: sleeper,
                 onRetry: { [weak self] a, d, e in self?.noteRetry(a, d, e) }
-            ) { onA, onS in
-                try await self.primary.executePlanStreaming(payload, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onIgnoreKnown)
+            ) { onA, onS, onI in
+                try await self.primary.executePlanStreaming(payload, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onI)
             }
         } catch {
             guard let fallback,
@@ -705,8 +746,13 @@ public final class ResilientLLMClient: JarvisLLMClient, @unchecked Sendable {
             markPrimaryOverloaded()
             onNotice?("\(primaryLabel) is overloaded. Using \(fallback.label) for the next minute.")
             let rewritten = fallback.rewrite(payload)
-            return try await LLMRetryPolicy.runStreaming(onActionReady: trackedAction, onSayDelta: trackedSay, sleeper: sleeper) { onA, onS in
-                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onIgnoreKnown)
+            return try await LLMRetryPolicy.runStreaming(
+                onActionReady: trackedAction,
+                onSayDelta: trackedSay,
+                onIgnoreKnown: trackedIgnore,
+                sleeper: sleeper
+            ) { onA, onS, onI in
+                try await fallback.client.executePlanStreaming(rewritten, onActionReady: onA, onSayDelta: onS, onIgnoreKnown: onI)
             }
         }
     }

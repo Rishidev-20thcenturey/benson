@@ -147,6 +147,54 @@ public final class StatusPillController {
         return nil
     }
 
+    /// True when the compact undo chip should own the pill instead of the full orb and status bar.
+    /// An active error, user pause, confirmation, recording or guide always takes priority.
+    public nonisolated static func showsUndoChipOnly(
+        phase: JarvisPhase,
+        canUndoLastTask: Bool,
+        hasPendingConfirmation: Bool,
+        isScreenRecording: Bool,
+        recordingCountdown: Int?,
+        isGuideActive: Bool,
+        errorPillLabel: String?,
+        pausedByUserTakeover: Bool
+    ) -> Bool {
+        canUndoLastTask
+            && phase == .sleeping
+            && !hasPendingConfirmation
+            && !isScreenRecording
+            && (recordingCountdown ?? 0) == 0
+            && !isGuideActive
+            && errorPillLabel == nil
+            && !pausedByUserTakeover
+    }
+
+    /// True when any higher-priority pill content (active phase, error, user pause, confirm, undo,
+    /// recording or guide) should take the pill instead of the open-mic indicator.
+    public nonisolated static func hasBlockingPillContent(
+        phase: JarvisPhase,
+        hasPendingConfirmation: Bool,
+        isScreenRecording: Bool,
+        recordingCountdown: Int?,
+        canUndoLastTask: Bool,
+        errorPillLabel: String?,
+        pausedByUserTakeover: Bool,
+        isGuideActive: Bool
+    ) -> Bool {
+        phase == .listening
+            || phase == .thinking
+            || phase == .acting
+            || phase == .confirming
+            || phase == .error
+            || hasPendingConfirmation
+            || isScreenRecording
+            || (recordingCountdown ?? 0) > 0
+            || canUndoLastTask
+            || errorPillLabel != nil
+            || pausedByUserTakeover
+            || isGuideActive
+    }
+
     /// The open-mic window used to be invisible: for up to a minute after each command Benson
     /// accepts follow-ups without the wake word. A small dimmed orb with a countdown shows it,
     /// and a click ends it.
@@ -205,12 +253,12 @@ public final class StatusPillController {
             }
             .store(in: &cancellables)
 
-        // The open-mic indicator, the error state and the chosen position also drive the pill.
+        // The open-mic indicator, the error state, user pause and the chosen position also drive the pill.
         appState.$isSessionAwake
             .combineLatest(appState.$errorPillLabel, appState.$statusPillPlacement, appState.$isWakeListeningEnabled)
-            .combineLatest(appState.$isListeningPausedForLock)
+            .combineLatest(appState.$isListeningPausedForLock, appState.$pausedByUserTakeover)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _ in
+            .sink { [weak self] _, _, _ in
                 self?.sync(appState: appState)
             }
             .store(in: &cancellables)
@@ -344,17 +392,16 @@ public final class StatusPillController {
 
     /// Everything that shows the full pill (or the undo chip, guide bar or confirm card).
     private func hasPillContent(appState: AppState) -> Bool {
-        appState.phase == .listening
-            || appState.phase == .thinking
-            || appState.phase == .acting
-            || appState.phase == .confirming
-            || appState.pendingConfirmation != nil
-            || appState.isScreenRecording
-            || (appState.screenRecordingCountdown ?? 0) > 0
-            || appState.canUndoLastTask
-            || appState.errorPillLabel != nil
-            || appState.pausedByUserTakeover
-            || GuideModeController.shared.isActive
+        Self.hasBlockingPillContent(
+            phase: appState.phase,
+            hasPendingConfirmation: appState.pendingConfirmation != nil,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            canUndoLastTask: appState.canUndoLastTask,
+            errorPillLabel: appState.errorPillLabel,
+            pausedByUserTakeover: appState.pausedByUserTakeover,
+            isGuideActive: GuideModeController.shared.isActive
+        )
     }
 
     private func isOpenMicIndicatorOnly(appState: AppState) -> Bool {
@@ -381,10 +428,16 @@ public final class StatusPillController {
         if GuideModeController.shared.isActive {
             return 146
         }
-        let isUndoChipOnly = appState.canUndoLastTask
-            && appState.phase == .sleeping
-            && !appState.isScreenRecording
-            && (appState.screenRecordingCountdown ?? 0) == 0
+        let isUndoChipOnly = Self.showsUndoChipOnly(
+            phase: appState.phase,
+            canUndoLastTask: appState.canUndoLastTask,
+            hasPendingConfirmation: appState.pendingConfirmation != nil,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            isGuideActive: GuideModeController.shared.isActive,
+            errorPillLabel: appState.errorPillLabel,
+            pausedByUserTakeover: appState.pausedByUserTakeover
+        )
         if isUndoChipOnly || isOpenMicIndicatorOnly(appState: appState) {
             return 52
         }
@@ -552,6 +605,7 @@ public final class StatusPillController {
             defer: false
         )
         p.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        p.appearance = NSAppearance(named: .darkAqua)
         p.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
         p.backgroundColor = .clear
         p.isOpaque = false
@@ -836,12 +890,16 @@ private struct SkydiveStatusWidgetView: View {
     @State private var confirmReady: Bool = false
 
     private var isUndoChipOnly: Bool {
-        appState.canUndoLastTask
-            && appState.phase == .sleeping
-            && appState.pendingConfirmation == nil
-            && !appState.isScreenRecording
-            && (appState.screenRecordingCountdown ?? 0) == 0
-            && !guideController.isActive
+        StatusPillController.showsUndoChipOnly(
+            phase: appState.phase,
+            canUndoLastTask: appState.canUndoLastTask,
+            hasPendingConfirmation: appState.pendingConfirmation != nil,
+            isScreenRecording: appState.isScreenRecording,
+            recordingCountdown: appState.screenRecordingCountdown,
+            isGuideActive: guideController.isActive,
+            errorPillLabel: appState.errorPillLabel,
+            pausedByUserTakeover: appState.pausedByUserTakeover
+        )
     }
 
     private var statusTitle: String {
@@ -868,12 +926,16 @@ private struct SkydiveStatusWidgetView: View {
             isSessionAwake: appState.isSessionAwake,
             isListeningEnabled: appState.isWakeListeningEnabled,
             isPausedForLock: appState.isListeningPausedForLock,
-            hasOtherPillContent: appState.pendingConfirmation != nil
-                || appState.isScreenRecording
-                || (appState.screenRecordingCountdown ?? 0) > 0
-                || appState.canUndoLastTask
-                || appState.errorPillLabel != nil
-                || guideController.isActive
+            hasOtherPillContent: StatusPillController.hasBlockingPillContent(
+                phase: appState.phase,
+                hasPendingConfirmation: appState.pendingConfirmation != nil,
+                isScreenRecording: appState.isScreenRecording,
+                recordingCountdown: appState.screenRecordingCountdown,
+                canUndoLastTask: appState.canUndoLastTask,
+                errorPillLabel: appState.errorPillLabel,
+                pausedByUserTakeover: appState.pausedByUserTakeover,
+                isGuideActive: guideController.isActive
+            )
         )
     }
 
@@ -1005,6 +1067,9 @@ private struct SkydiveStatusWidgetView: View {
             if isErrorState {
                 Button {
                     appState.errorPillLabel = nil
+                    if appState.phase == .error {
+                        appState.phase = .sleeping
+                    }
                     StatusPillController.shared.syncNow(appState: appState)
                 } label: {
                     Image(systemName: "xmark")
@@ -1087,9 +1152,7 @@ private struct SkydiveStatusWidgetView: View {
     /// Open-mic indicator: a small dimmed capsule with a draining hairline, shown while Benson
     /// accepts follow-ups without the wake word. Clicking it ends the window.
     private var openMicIndicator: some View {
-        let idleSeconds = Double(
-            VoicePowerPolicy.current.openSessionIdleSeconds(base: VoiceLexicon.active.endpoint.openSessionIdleSeconds)
-        )
+        let idleSeconds = max(1.0, appState.openSessionDuration)
         let startedAt = appState.openSessionDeadline.map { $0.addingTimeInterval(-idleSeconds) }
         return Button {
             WakeAndSTTManager.shared.endOpenSessionNow()
@@ -1345,8 +1408,9 @@ private struct SkydiveStatusWidgetView: View {
     /// card lives in a non-activating panel, so a spoken announcement is the only way an
     /// assistive user learns a destructive action is awaiting them.
     private static func postVoiceOverAnnouncement(_ message: String) {
+        guard let app = NSApp else { return }
         NSAccessibility.post(
-            element: NSApp,
+            element: app,
             notification: .announcementRequested,
             userInfo: [
                 .announcement: message,

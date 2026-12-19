@@ -51,6 +51,7 @@ public enum ErrorPresenter {
         switch provider {
         case .anthropic, .auto: return "Anthropic"
         case .openAI: return "OpenAI"
+        case .openRouter: return "OpenRouter"
         case .custom: return "custom endpoint"
         }
     }
@@ -59,6 +60,7 @@ public enum ErrorPresenter {
         switch provider {
         case .anthropic, .auto: return "https://console.anthropic.com/settings/billing"
         case .openAI: return "https://platform.openai.com/settings/organization/billing/overview"
+        case .openRouter: return "https://openrouter.ai/credits"
         case .custom: return nil
         }
     }
@@ -81,7 +83,7 @@ public enum ErrorPresenter {
         if low.hasPrefix("no api key") {
             return FriendlyError(
                 kind: .missingKey,
-                message: "Benson needs an API key before it can act. Add an Anthropic or OpenAI key in Settings.",
+                message: "Benson needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings.",
                 pillLabel: "No API key",
                 actionLabel: "Add Key",
                 action: .openSettings
@@ -195,6 +197,125 @@ public enum ErrorPresenter {
         )
     }
 
+    /// Maps an already-classified provider failure (`LLMErrorClassifier.present`) to a pill label,
+    /// plain message, and single provider-aware action (such as Open Billing or Fix Key).
+    public static func present(
+        classification: LLMErrorPresentation,
+        provider: LLMProviderChoice
+    ) -> FriendlyError {
+        let name = providerName(provider)
+        let classifiedMessage = classification.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        func message(fallback: String) -> String {
+            classifiedMessage.isEmpty ? fallback : classifiedMessage
+        }
+
+        switch classification.kind {
+        case .missingKey:
+            return FriendlyError(
+                kind: .missingKey,
+                message: message(fallback: "Benson needs an API key before it can act. Add an Anthropic, OpenAI, or OpenRouter key in Settings."),
+                pillLabel: "No API key",
+                actionLabel: "Add Key",
+                action: .openSettings
+            )
+        case .invalidKey:
+            return FriendlyError(
+                kind: .rejectedKey,
+                message: message(fallback: "Your \(name) API key was rejected. Check that the key is correct and still active."),
+                pillLabel: "Key rejected",
+                actionLabel: "Fix Key",
+                action: .openSettings
+            )
+        case .permission:
+            return FriendlyError(
+                kind: .rejectedKey,
+                message: message(fallback: "Your \(name) API key is not allowed to use this model. Check the key's permissions in Settings."),
+                pillLabel: "Key rejected",
+                actionLabel: "Fix Key",
+                action: .openSettings
+            )
+        case .billing:
+            let url = billingURL(provider)
+            return FriendlyError(
+                kind: .noCredits,
+                message: message(fallback: "Your \(name) account is out of credits. Add credits, then try again."),
+                pillLabel: "No credits",
+                actionLabel: url == nil ? nil : "Open Billing",
+                action: url.map { FriendlyError.ActionTarget.openURL($0) }
+            )
+        case .rateLimited:
+            return FriendlyError(
+                kind: .rateLimited,
+                message: message(fallback: "\(name) is rate limiting this key right now. Wait a moment and try again."),
+                pillLabel: "Rate limited"
+            )
+        case .overloaded:
+            return FriendlyError(
+                kind: .overloaded,
+                message: message(fallback: "\(name) is overloaded right now. Try again in a moment."),
+                pillLabel: "Busy"
+            )
+        case .offline:
+            return FriendlyError(
+                kind: .offline,
+                message: message(fallback: "You appear to be offline. Check your connection and try again."),
+                pillLabel: "Offline"
+            )
+        case .network:
+            return FriendlyError(
+                kind: .offline,
+                message: message(fallback: "Benson can't reach \(name). Check your internet connection and try again."),
+                pillLabel: "Offline"
+            )
+        case .timeout:
+            return FriendlyError(
+                kind: .timedOut,
+                message: message(fallback: "\(name) took too long to answer. Try again."),
+                pillLabel: "Timed out"
+            )
+        case .modelNotFound:
+            return FriendlyError(
+                kind: .modelUnavailable,
+                message: message(fallback: "\(name) does not recognize the selected model. Check the model name in Settings."),
+                pillLabel: "Model error",
+                actionLabel: "Open Settings",
+                action: .openSettings
+            )
+        case .requestTooLarge:
+            return FriendlyError(
+                kind: .requestTooLarge,
+                message: message(fallback: "This session got too large for \(name). Start a new session and try again."),
+                pillLabel: "Too large"
+            )
+        case .refusal:
+            return FriendlyError(
+                kind: .refused,
+                message: message(fallback: "\(name) declined this request."),
+                pillLabel: "Refused"
+            )
+        case .serverError:
+            return FriendlyError(
+                kind: .serverError,
+                message: message(fallback: "\(name) had a server error. Try again in a moment."),
+                pillLabel: "Server error"
+            )
+        case .invalidEndpoint:
+            return FriendlyError(
+                kind: .generic,
+                message: message(fallback: "The custom endpoint URL is not valid. Check it in Settings."),
+                pillLabel: "Error",
+                actionLabel: "Open Settings",
+                action: .openSettings
+            )
+        case .badRequest, .truncated, .invalidOutput, .unknown:
+            return FriendlyError(
+                kind: .generic,
+                message: message(fallback: "Something went wrong talking to \(name). The details are in the activity log."),
+                pillLabel: "Error"
+            )
+        }
+    }
+
     @MainActor
     public static func perform(_ target: FriendlyError.ActionTarget) {
         switch target {
@@ -240,6 +361,7 @@ public enum APIKeyValidator {
     public enum Provider: Equatable, Sendable {
         case anthropic
         case openAI
+        case openRouter
         case custom(baseURL: String)
     }
 
@@ -258,6 +380,12 @@ public enum APIKeyValidator {
             guard let url = URL(string: "https://api.openai.com/v1/models") else { return nil }
             request = URLRequest(url: url)
             request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        case .openRouter:
+            guard let url = URL(string: "https://openrouter.ai/api/v1/key") else { return nil }
+            request = URLRequest(url: url)
+            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+            request.setValue("Benson", forHTTPHeaderField: "X-Title")
+            request.setValue("https://github.com/kenveroworks/benson", forHTTPHeaderField: "HTTP-Referer")
         case .custom(let baseURL):
             let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !base.isEmpty,
@@ -275,7 +403,7 @@ public enum APIKeyValidator {
     }
 
     /// Maps the validation response to a result (pure).
-    public static func interpret(statusCode: Int, body: String) -> APIKeyCheckResult {
+    public static func interpret(statusCode: Int, body: String, provider: Provider? = nil) -> APIKeyCheckResult {
         let low = body.lowercased()
         switch statusCode {
         case 200...299:
@@ -285,6 +413,9 @@ public enum APIKeyValidator {
         case 402:
             return .noCredits
         case 403:
+            if provider == .openRouter {
+                return .rejected
+            }
             // The key exists but may be restricted from listing models; that says nothing about commands.
             return .inconclusive("the key is not allowed to list models")
         case 429:
@@ -311,7 +442,7 @@ public enum APIKeyValidator {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .inconclusive("no response") }
             let body = String(data: data.prefix(2_048), encoding: .utf8) ?? ""
-            return interpret(statusCode: http.statusCode, body: body)
+            return interpret(statusCode: http.statusCode, body: body, provider: provider)
         } catch {
             let urlError = error as? URLError
             if urlError?.code == .notConnectedToInternet || urlError?.code == .networkConnectionLost {

@@ -60,6 +60,7 @@ private struct SingleExecResult: Sendable {
     let failed: Bool
     let roiUnchanged: Bool
     let waitedForROI: Bool
+    let expectConfirmed: Bool
     let deferredRisk: SafetyRisk?
     let deferredRect: CGRect?
     let hardBlocked: Bool
@@ -71,6 +72,7 @@ private struct SingleExecResult: Sendable {
         failed: Bool = false,
         roiUnchanged: Bool = false,
         waitedForROI: Bool = false,
+        expectConfirmed: Bool = false,
         deferredRisk: SafetyRisk? = nil,
         deferredRect: CGRect? = nil,
         hardBlocked: Bool = false,
@@ -81,6 +83,7 @@ private struct SingleExecResult: Sendable {
         self.failed = failed
         self.roiUnchanged = roiUnchanged
         self.waitedForROI = waitedForROI
+        self.expectConfirmed = expectConfirmed
         self.deferredRisk = deferredRisk
         self.deferredRect = deferredRect
         self.hardBlocked = hardBlocked
@@ -209,12 +212,18 @@ final class OpenMicActionGate: @unchecked Sendable {
     }
 }
 
-/// Thread-safe SSE action bridge for speculative Turn-1 drafts: buffers streamed actions while speculative
-/// (executing ZERO UI actions) and flushes/forwards live into `LiveStreamBatchRunner` the instant promoted!
+/// Thread-safe SSE action/say/ignore bridge for speculative Turn-1 drafts: buffers streamed tokens while speculative
+/// (executing ZERO UI actions) and flushes/forwards live into the promoted turn the instant promoted.
 private final class SpeculativeStreamBridge: @unchecked Sendable {
     private struct State {
         var buffered: [ActionStep] = []
+        var bufferedSayDeltas: [String] = []
+        var bufferedIgnoreFlag: Bool? = nil
+        var serverSearchStarted: Bool = false
         var handler: (@Sendable (ActionStep) -> Void)?
+        var sayHandler: (@Sendable (String) -> Void)?
+        var ignoreHandler: (@Sendable (Bool) -> Void)?
+        var searchStartedHandler: (@Sendable () -> Void)?
         var cancelled: Bool = false
     }
 
@@ -230,16 +239,74 @@ private final class SpeculativeStreamBridge: @unchecked Sendable {
         activeHandler?(step)
     }
 
-    func promote(to handler: @escaping @Sendable (ActionStep) -> Void) {
-        let flushed: [ActionStep] = state.withLock { s in
-            guard !s.cancelled else { return [] }
-            s.handler = handler
-            let items = s.buffered
-            s.buffered.removeAll()
-            return items
+    func onSayDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        let activeHandler: (@Sendable (String) -> Void)? = state.withLock { s in
+            guard !s.cancelled else { return nil }
+            if let h = s.sayHandler { return h }
+            s.bufferedSayDeltas.append(delta)
+            return nil
         }
-        for step in flushed {
+        activeHandler?(delta)
+    }
+
+    func onIgnoreKnown(_ flag: Bool) {
+        let activeHandler: (@Sendable (Bool) -> Void)? = state.withLock { s in
+            guard !s.cancelled else { return nil }
+            if let h = s.ignoreHandler { return h }
+            if s.bufferedIgnoreFlag == nil {
+                s.bufferedIgnoreFlag = flag
+            }
+            return nil
+        }
+        activeHandler?(flag)
+    }
+
+    func onServerSearchStarted() {
+        let activeHandler: (@Sendable () -> Void)? = state.withLock { s in
+            guard !s.cancelled else { return nil }
+            s.serverSearchStarted = true
+            return s.searchStartedHandler
+        }
+        activeHandler?()
+    }
+
+    var didStartServerSearch: Bool {
+        state.withLock { $0.serverSearchStarted }
+    }
+
+    func promote(
+        to handler: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta sayHandler: @escaping @Sendable (String) -> Void = { _ in },
+        onIgnoreKnown ignoreHandler: @escaping @Sendable (Bool) -> Void = { _ in },
+        onServerSearchStarted searchStartedHandler: @escaping @Sendable () -> Void = {}
+    ) {
+        let flushed: (steps: [ActionStep], sayDeltas: [String], ignoreFlag: Bool?, searchStarted: Bool) = state.withLock { s in
+            guard !s.cancelled else { return ([], [], nil, false) }
+            s.handler = handler
+            s.sayHandler = sayHandler
+            s.ignoreHandler = ignoreHandler
+            s.searchStartedHandler = searchStartedHandler
+            let items = s.buffered
+            let deltas = s.bufferedSayDeltas
+            let ignore = s.bufferedIgnoreFlag
+            let searched = s.serverSearchStarted
+            s.buffered.removeAll()
+            s.bufferedSayDeltas.removeAll()
+            s.bufferedIgnoreFlag = nil
+            return (items, deltas, ignore, searched)
+        }
+        if flushed.searchStarted {
+            searchStartedHandler()
+        }
+        if let flag = flushed.ignoreFlag {
+            ignoreHandler(flag)
+        }
+        for step in flushed.steps {
             handler(step)
+        }
+        for delta in flushed.sayDeltas {
+            sayHandler(delta)
         }
     }
 
@@ -247,7 +314,12 @@ private final class SpeculativeStreamBridge: @unchecked Sendable {
         state.withLock { s in
             s.cancelled = true
             s.buffered.removeAll()
+            s.bufferedSayDeltas.removeAll()
+            s.bufferedIgnoreFlag = nil
             s.handler = nil
+            s.sayHandler = nil
+            s.ignoreHandler = nil
+            s.searchStartedHandler = nil
         }
     }
 }
@@ -493,12 +565,16 @@ public final class JarvisOrchestrator {
         let perception: SpeculativePerceptionBundle
         let usedRouteLabel: String
         let usedModelID: String
+        let usedAutoToolChoice: Bool
+        let appliedEffortMarker: String?
+        let didStartServerSearch: Bool
     }
 
     private struct ActiveSpeculativeDraft {
         let normalizedCmd: String
         let fromOpenSession: Bool
         let coordinateSpace: ModelCoordinateSpace
+        let forceDeep: Bool
         let bridge: SpeculativeStreamBridge
         let perceptionTask: Task<SpeculativePerceptionBundle?, Never>
         let llmTask: Task<SpeculativeDraftOutcome?, Never>
@@ -594,9 +670,9 @@ public final class JarvisOrchestrator {
             JevClient.shared.prewarmConnection()
         }
         guard let route = resolveProviderRoute() else { return }
-        switch route.label {
-        case "Anthropic": AnthropicClient.shared.prewarmConnection()
-        case "OpenAI":
+        if route.usesAnthropicClient {
+            AnthropicClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
+        } else if route.label == "OpenAI" {
             OpenAIClient.shared.prewarmConnection()
             if OpenAIClient.shared.useWebSocketMode {
                 let apiKey = route.apiKey
@@ -609,8 +685,8 @@ public final class JarvisOrchestrator {
                     )
                 }
             }
-        case "Custom": CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
-        default: break
+        } else {
+            CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
         }
     }
 
@@ -990,18 +1066,35 @@ public final class JarvisOrchestrator {
         }()
         let maxShots = state.screenshotHistoryTurns
         let effort = state.reasoningEffort
-        let shellAllowed = state.enableShellAndAppleScript
+        let shellAllowed = state.allowShellCommands
         let bgMode = state.backgroundModeEnabled
+        let enableSoM = (route.label == "Custom" || (route.label == "OpenRouter" && !route.usesAnthropicClient))
+            && state.numberedMarksForCustomModels
+        let useServerWebSearch = state.anthropicServerWebSearch
+            && route.label == "Anthropic"
+            && route.customBaseURL == nil
+            && !AnthropicClient.serverWebSearchDisabled
         let isMultiMonitor = NSScreen.screens.count > 1
         let isBrowserFront = Self.browserAppNames.contains(frontName.lowercased())
         let retinaCenter: CGPoint? = (!preferWindowCrop && Self.looksLikeCursorThisCommand(trimmed)) ? cursorPt : nil
-        let shotMaxWidth = Self.recommendedScreenshotMaxWidth(
+        let standardShotMaxWidth = Self.recommendedScreenshotMaxWidth(
             command: trimmed,
             frontmostAppName: frontName,
             isRetryOrRecovery: false,
             hasRetinaCrop: retinaCenter != nil,
             isWindowCrop: preferWindowCrop
         )
+        let shotParams = Self.resolveScreenshotParams(
+            standardMaxWidth: standardShotMaxWidth,
+            highResEnabled: state.highResScreenshots,
+            route: route,
+            cursorPt: cursorPt,
+            hasRetinaCrop: retinaCenter != nil,
+            hasExplicitZoom: false,
+            isWindowCrop: preferWindowCrop
+        )
+        let shotMaxWidth = shotParams.maxWidth
+        let shotJPEGQuality = shotParams.jpegQuality
         let wantsSelection = Self.shouldReadSelectionContext(for: trimmed)
         let isFinderFront = frontName.lowercased() == "finder"
 
@@ -1050,7 +1143,8 @@ public final class JarvisOrchestrator {
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
                     secureFieldGlobalRects: [],
-                    maxWidth: shotMaxWidth
+                    maxWidth: shotMaxWidth,
+                    jpegQuality: shotJPEGQuality
                 )
             }()
 
@@ -1071,7 +1165,7 @@ public final class JarvisOrchestrator {
             var frame = await frameTask
             if Task.isCancelled { return nil }
 
-            let somBadges = Self.buildSoMBadges(from: desktop)
+            let somBadges = Self.buildSoMBadges(from: desktop, enabled: enableSoM)
             if frame == nil && !pureNonVisual && desktop.isVisuallyOpaque {
                 frame = await Self.captureFrameIfNeeded(
                     true,
@@ -1086,7 +1180,8 @@ public final class JarvisOrchestrator {
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
                     secureFieldGlobalRects: desktop.secureFieldRects,
-                    maxWidth: shotMaxWidth
+                    maxWidth: shotMaxWidth,
+                    jpegQuality: shotJPEGQuality
                 )
             } else if let existingFrame = frame, ((privacyEnabled && !desktop.secureFieldRects.isEmpty) || !somBadges.isEmpty) {
                 // B10 + C2: Fast ~5 ms in-memory mask & Set-of-Mark badge overlay instead of a ~150 ms double capture
@@ -1094,7 +1189,8 @@ public final class JarvisOrchestrator {
                     to: existingFrame,
                     secureFieldGlobalRects: privacyEnabled ? desktop.secureFieldRects : [],
                     retryClickGlobalPoint: nil,
-                    somBadges: somBadges
+                    somBadges: somBadges,
+                    jpegQuality: shotJPEGQuality
                 ) {
                     frame = masked
                 } else {
@@ -1111,7 +1207,8 @@ public final class JarvisOrchestrator {
                         privacyShieldEnabled: privacyEnabled,
                         excludedAppNames: excludedApps,
                         secureFieldGlobalRects: desktop.secureFieldRects,
-                        maxWidth: shotMaxWidth
+                        maxWidth: shotMaxWidth,
+                        jpegQuality: shotJPEGQuality
                     )
                 }
             }
@@ -1179,32 +1276,69 @@ public final class JarvisOrchestrator {
 
             let tier: ModelTier = forceDeep ? .deep : (frame != nil ? .vision : .fast)
             let modelID = route.modelID(for: tier)
-            let payload = LLMRequestPayload(
-                systemPrompt: JarvisPrompts.systemPrompt,
-                messages: draftMessages,
-                tier: tier,
-                modelID: modelID,
-                apiKey: route.apiKey,
-                customBaseURL: route.customBaseURL,
-                reasoningEffort: effort
-            )
+            let draftAutoToolChoice = (route.label == "Anthropic" && tier == .deep)
+            var baseEffortToken: String? = nil
+            if route.label == "Anthropic",
+               TurnReasoningPolicy.supportsPerMessageEffort(modelID: modelID),
+               !AnthropicClient.perMessageEffortDisabled {
+                let baseTier: ModelTier = (tier == .deep && route.deepModel != route.visionModel) ? .deep : .vision
+                let base = effort.anthropicValue(modelID: modelID, tier: baseTier)
+                let desired = effort.anthropicValue(modelID: modelID, tier: tier)
+                TurnReasoningPolicy.applyEffortMarker(to: &draftMessages, base: base, desired: desired)
+                baseEffortToken = base
+            }
+            let appliedEffortMarker = draftMessages.last?.effortMarker
 
-            guard let llmResult = try? await route.client.executePlanStreaming(payload, onActionReady: { step in
-                bridge.onStep(step)
-            }), !Task.isCancelled else {
+            let payload: LLMRequestPayload = {
+                var p = LLMRequestPayload(
+                    systemPrompt: JarvisPrompts.systemPrompt,
+                    messages: draftMessages,
+                    tier: tier,
+                    modelID: modelID,
+                    apiKey: route.apiKey,
+                    customBaseURL: route.customBaseURL,
+                    reasoningEffort: effort
+                )
+                p.toolChoiceAuto = draftAutoToolChoice
+                p.topLevelEffortToken = baseEffortToken
+                p.serverWebSearch = useServerWebSearch
+                if useServerWebSearch {
+                    p.onServerSearchStarted = {
+                        bridge.onServerSearchStarted()
+                    }
+                }
+                return p
+            }()
+
+            guard let llmResult = try? await route.client.executePlanStreaming(
+                payload,
+                onActionReady: { step in
+                    bridge.onStep(step)
+                },
+                onSayDelta: { delta in
+                    bridge.onSayDelta(delta)
+                },
+                onIgnoreKnown: { flag in
+                    bridge.onIgnoreKnown(flag)
+                }
+            ), !Task.isCancelled else {
                 return nil
             }
             return SpeculativeDraftOutcome(
                 llmResult: llmResult,
                 perception: perception,
                 usedRouteLabel: route.label,
-                usedModelID: modelID
+                usedModelID: modelID,
+                usedAutoToolChoice: draftAutoToolChoice,
+                appliedEffortMarker: appliedEffortMarker,
+                didStartServerSearch: bridge.didStartServerSearch
             )
         }
         speculativeDraft = ActiveSpeculativeDraft(
             normalizedCmd: norm,
             fromOpenSession: fromOpenSession,
             coordinateSpace: route.coordinateSpace,
+            forceDeep: forceDeep,
             bridge: bridge,
             perceptionTask: perceptionTask,
             llmTask: llmTask
@@ -1254,7 +1388,7 @@ public final class JarvisOrchestrator {
         let axCap = wantsVision ? 64 : 90
         let isMultiMonitor = NSScreen.screens.count > 1
         let isBrowserFront = Self.browserAppNames.contains(frontName.lowercased())
-        let shotMaxWidth = trimmedPartial.isEmpty
+        let standardShotMaxWidth = trimmedPartial.isEmpty
             ? 1280
             : Self.recommendedScreenshotMaxWidth(
                 command: trimmedPartial,
@@ -1263,6 +1397,18 @@ public final class JarvisOrchestrator {
                 hasRetinaCrop: retinaCenter != nil,
                 isWindowCrop: preferWindowCrop
             )
+        let activeRoute = resolveProviderRoute()
+        let shotParams = Self.resolveScreenshotParams(
+            standardMaxWidth: standardShotMaxWidth,
+            highResEnabled: state.highResScreenshots,
+            route: activeRoute,
+            cursorPt: cursorPt,
+            hasRetinaCrop: retinaCenter != nil,
+            hasExplicitZoom: false,
+            isWindowCrop: preferWindowCrop
+        )
+        let shotMaxWidth = shotParams.maxWidth
+        let shotJPEGQuality = shotParams.jpegQuality
         let ringHash = ScreenVisionEngine.shared.currentRingHash()
 
         warmPerceptionTask?.cancel()
@@ -1294,7 +1440,8 @@ public final class JarvisOrchestrator {
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
                     secureFieldGlobalRects: [],
-                    maxWidth: shotMaxWidth
+                    maxWidth: shotMaxWidth,
+                    jpegQuality: shotJPEGQuality
                 )
             }()
 
@@ -1315,13 +1462,15 @@ public final class JarvisOrchestrator {
                     privacyShieldEnabled: privacyEnabled,
                     excludedAppNames: excludedApps,
                     secureFieldGlobalRects: desktop.secureFieldRects,
-                    maxWidth: shotMaxWidth
+                    maxWidth: shotMaxWidth,
+                    jpegQuality: shotJPEGQuality
                 )
             } else if let existingFrame = frame, privacyEnabled, !desktop.secureFieldRects.isEmpty {
                 if let masked = await Self.applyMasksOffMain(
                     to: existingFrame,
                     secureFieldGlobalRects: desktop.secureFieldRects,
-                    retryClickGlobalPoint: nil
+                    retryClickGlobalPoint: nil,
+                    jpegQuality: shotJPEGQuality
                 ) {
                     frame = masked
                 } else {
@@ -1337,7 +1486,8 @@ public final class JarvisOrchestrator {
                         privacyShieldEnabled: privacyEnabled,
                         excludedAppNames: excludedApps,
                         secureFieldGlobalRects: desktop.secureFieldRects,
-                        maxWidth: shotMaxWidth
+                        maxWidth: shotMaxWidth,
+                        jpegQuality: shotJPEGQuality
                     )
                 }
             }
@@ -1783,35 +1933,72 @@ public final class JarvisOrchestrator {
         return base
     }
 
-    /// Shows a provider failure in plain language with the one action that helps (settings, retry, new session).
+    private static func scrubErrorText(_ text: String, secretKey: String) -> String {
+        var cleaned = text
+        if !secretKey.isEmpty {
+            cleaned = cleaned.replacingOccurrences(of: secretKey, with: "[REDACTED_KEY]")
+        }
+        let state = AppState.shared
+        let presentAccounts: [(Bool, KeychainStore.Account)] = [
+            (state.hasOpenRouterKey, .openRouter),
+            (state.hasAnthropicKey, .anthropic),
+            (state.hasOpenAIKey, .openAI),
+            (state.hasCustomKey, .custom)
+        ]
+        for (exists, account) in presentAccounts where exists {
+            if let key = KeychainStore.load(account), !key.isEmpty {
+                cleaned = cleaned.replacingOccurrences(of: key, with: "[REDACTED_KEY]")
+            }
+        }
+        return PrivacyRedactor.redactText(cleaned)
+    }
+
+    /// Shows a provider failure in plain language with the one action that helps (settings, billing, retry, new session).
     /// The raw error still goes to the log for debugging.
     private func presentLLMFailure(
         _ error: Error,
         providerLabel: String,
         command: String,
-        actionsAlreadyRan: Bool
+        actionsAlreadyRan: Bool,
+        secretKey: String = ""
     ) {
         let state = AppState.shared
         let presentation = LLMErrorClassifier.present(error, provider: providerLabel, actionsAlreadyRan: actionsAlreadyRan)
-        let safeDesc = PrivacyRedactor.redactText(error.localizedDescription)
+        let friendly = ErrorPresenter.present(classification: presentation, provider: state.providerChoice)
+        let safeDesc = Self.scrubErrorText(error.localizedDescription, secretKey: secretKey)
+        state.errorPillLabel = friendly.pillLabel
         state.phase = .error
         state.appendLog("LLM error [\(presentation.kind.rawValue)]: \(safeDesc)")
+
+        let actionLabel = friendly.actionLabel ?? presentation.actionLabel
         let action: (@MainActor () -> Void)?
-        switch presentation.action {
+        switch friendly.action {
+        case .openURL(let urlStr):
+            action = {
+                if let url = URL(string: urlStr) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
         case .openSettings:
             action = { PopoverMetricsState.shared.onRequestOpenSettingsPopover?() }
-        case .retry:
-            let retryCommand = actionsAlreadyRan ? "Continue the previous task from where it stopped." : command
-            action = { JarvisOrchestrator.shared.handleUserCommand(retryCommand) }
-        case .newSession:
-            action = { JarvisOrchestrator.shared.clearSession() }
         case nil:
-            action = nil
+            switch presentation.action {
+            case .openSettings:
+                action = { PopoverMetricsState.shared.onRequestOpenSettingsPopover?() }
+            case .retry:
+                let retryCommand = actionsAlreadyRan ? "Continue the previous task from where it stopped." : command
+                action = { JarvisOrchestrator.shared.handleUserCommand(retryCommand) }
+            case .newSession:
+                action = { JarvisOrchestrator.shared.clearSession() }
+            case nil:
+                action = nil
+            }
         }
         state.showReply(
-            presentation.message,
-            autoHideAfter: presentation.action == nil ? 6.5 : 9.0,
-            actionLabel: presentation.actionLabel,
+            friendly.message,
+            autoHideAfter: action == nil ? 6.5 : 9.0,
+            actionLabel: actionLabel,
+            isError: true,
             action: action
         )
     }
@@ -1934,11 +2121,15 @@ public final class JarvisOrchestrator {
         // ── Tier 1–3: Provider-Routed Streaming Loop ──
         guard let route = resolveProviderRoute() else {
             cancelDraftIfUnused()
+            state.errorPillLabel = "No API key"
             state.phase = .error
             state.showReply(
-                "No API key saved. Click Benson in the menu bar to add Anthropic or OpenAI.",
+                state.providerChoice == .openRouter
+                    ? "Add your OpenRouter key in Benson to continue."
+                    : "Open Benson to choose a model and add an API key.",
                 autoHideAfter: 5.0,
-                actionLabel: "Add Key"
+                actionLabel: "Add Key",
+                isError: true
             ) {
                 PopoverMetricsState.shared.onRequestOpenSettingsPopover?()
             }
@@ -2030,6 +2221,7 @@ public final class JarvisOrchestrator {
 
         var forceScreenshot = preOpenedNote != nil || shouldStartWithVision(command: command) || Self.looksLikeCursorThisCommand(command)
         var forceDeep = shouldStartWithDeep(command: command)
+        var deepWasRecoveryEscalation = false
         var lastFrame: CapturedFrame?
         var lastClickGlobalPoint: CGPoint?
         var lastActionGlobalPoint: CGPoint? = nil
@@ -2115,6 +2307,11 @@ public final class JarvisOrchestrator {
             var streamROIUnchanged = false
             var streamStoppedOnFailure = false
             var streamLastClickPt: CGPoint? = nil
+            var streamLastActionWasClick = false
+            var streamLastClickPrePID: pid_t = 0
+            var streamLastClickPreWindowFrame: CGRect? = nil
+            var streamLastClickChangedNothing = false
+            var hasDecisionTriage = false
             var didStreamSay = false
             var preActionHash = ScreenVisionEngine.shared.currentRingHash()
 
@@ -2130,50 +2327,126 @@ public final class JarvisOrchestrator {
                         draft.llmTask.cancel()
                         return
                     }
-                    let allowDraftStreaming = (!draft.fromOpenSession || perception.triageConfirmed)
-                    var draftStreamRunner: LiveStreamBatchRunner? = nil
-                    if allowDraftStreaming {
-                        if fromOpenSession {
-                            dismissStaleNonErrorReplyIfNeeded(wasErrorPhase: startedWithErrorReply)
-                        }
-                        preActionHash = ScreenVisionEngine.shared.currentRingHash()
-                        let runner = LiveStreamBatchRunner(
-                            orchestrator: self,
-                            taskID: taskID,
-                            frame: perception.frame,
-                            initialFrontmostApp: perception.desktop.appName,
-                            initialFrontmostBundleID: perception.desktop.bundleID,
-                            coordinateSpace: route.coordinateSpace
-                        )
-                        activeStreamRunner = runner
-                        draftStreamRunner = runner
-                        // Flush any already-streamed draft actions & forward live SSE tokens straight into execution!
-                        draft.bridge.promote { step in
-                            runner.yield(step)
-                        }
-                    } else {
-                        draft.bridge.cancel()
+                    hasDecisionTriage = draft.fromOpenSession && perception.triageConfirmed
+                    let draftHasDecisionTriage = hasDecisionTriage
+                    let draftTier: ModelTier = draft.forceDeep ? .deep : (perception.frame != nil ? .vision : .fast)
+                    activeModelIDForScoring = route.modelID(for: draftTier)
+                    if route.label == "Anthropic" && draftTier == .deep {
+                        taskUsesAutoToolChoice = true
                     }
+                    let ignoreHonorable = IgnorePolicy.ignoreCouldBeHonored(
+                        fromOpenSession: fromOpenSession,
+                        turn: turn,
+                        untrustedOrigin: untrustedOrigin,
+                        command: command,
+                        wakeWord: wakeWordForIgnore,
+                        engagedRecently: engagedRecently
+                    )
+                    let allowMidStreamExec = !ignoreHonorable || hasDecisionTriage
+                    let wantsLiveSay = !Self.looksLikeAnnotateCommand(command)
+                    let sayGate = LiveSayStreamGate(
+                        initiallyAllowed: allowMidStreamExec && wantsLiveSay,
+                        pausedForTriage: !allowMidStreamExec && wantsLiveSay
+                    )
+                    let actionGate = OpenMicActionGate(open: allowMidStreamExec)
+                    let streamReplyAnchor: CGPoint? = Self.looksLikeCursorThisCommand(command) ? cursorPt : nil
+                    let streamReplyAvoidRect: CGRect? = streamReplyAnchor == nil
+                        ? Self.resolveReplyAvoidRect(focusedLive: nil, desktop: perception.desktop, lastPoint: lastActionGlobalPoint)
+                        : nil
+                    if fromOpenSession && allowMidStreamExec {
+                        dismissStaleNonErrorReplyIfNeeded(wasErrorPhase: startedWithErrorReply)
+                    }
+                    preActionHash = ScreenVisionEngine.shared.currentRingHash()
+                    let runner = LiveStreamBatchRunner(
+                        orchestrator: self,
+                        taskID: taskID,
+                        frame: perception.frame,
+                        initialFrontmostApp: perception.desktop.appName,
+                        initialFrontmostBundleID: perception.desktop.bundleID,
+                        coordinateSpace: route.coordinateSpace
+                    )
+                    activeStreamRunner = runner
+                    // Flush any already-streamed draft tokens and forward live SSE tokens straight into execution.
+                    draft.bridge.promote(
+                        to: { step in
+                            StageTimingRecorder.shared.mark(.firstToken)
+                            if step.op != "annotate" && step.op != "draw" {
+                                sayGate.block()
+                            }
+                            for ready in actionGate.offer(step) {
+                                runner.yield(ready)
+                            }
+                        },
+                        onSayDelta: { delta in
+                            StageTimingRecorder.shared.mark(.firstToken)
+                            guard let snapshot = sayGate.append(delta) else { return }
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
+                                if AppState.shared.pendingConfirmation == nil {
+                                    AppState.shared.updateStreamingReply(snapshot, anchor: streamReplyAnchor, avoidRect: streamReplyAvoidRect)
+                                }
+                            }
+                        },
+                        onIgnoreKnown: { ignoreFlag in
+                            if ignoreFlag {
+                                if ignoreHonorable && !draftHasDecisionTriage {
+                                    actionGate.seal()
+                                    sayGate.block()
+                                }
+                                return
+                            }
+                            for ready in actionGate.release() {
+                                runner.yield(ready)
+                            }
+                            if let buffered = sayGate.resumeAfterTriage() {
+                                Task { @MainActor [weak self] in
+                                    guard let self, self.isTaskStillCurrent(taskID), !sayGate.isBlocked else { return }
+                                    if AppState.shared.pendingConfirmation == nil {
+                                        AppState.shared.updateStreamingReply(buffered, anchor: streamReplyAnchor, avoidRect: streamReplyAvoidRect)
+                                    }
+                                }
+                            }
+                        },
+                        onServerSearchStarted: { [weak self] in
+                            runner.markServerSearchTainted()
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isTaskStillCurrent(taskID) else { return }
+                                self.sessionWebTainted = true
+                            }
+                        }
+                    )
 
                     let outcome = await draft.llmTask.value
-                    if let runner = draftStreamRunner {
-                        if outcome != nil {
-                            await runner.finish()
-                        } else {
-                            await runner.cancelAndStop()
+                    sayGate.block()
+                    didStreamSay = sayGate.didPublish
+                    if outcome != nil {
+                        await runner.finish()
+                    } else {
+                        if didStreamSay {
+                            state.dismissReply()
+                            didStreamSay = false
                         }
-                        if activeStreamRunner === runner { activeStreamRunner = nil }
-                        streamExecutedCount = runner.executedCount
-                        streamResults = runner.results
-                        streamDidNavOrSearch = runner.didNavOrSearch
-                        streamDidHover = runner.didHover
-                        streamAnyFailed = runner.anyActionFailed
-                        streamHitSecureInput = runner.hitSecureInput
-                        streamROIUnchanged = runner.roiUnchanged
-                        streamStoppedOnFailure = runner.stoppedOnFailure
-                        streamLastClickPt = runner.lastClickPoint
+                        await runner.cancelAndStop()
                     }
-                    guard isTaskStillCurrent(taskID) else { return }
+                    if activeStreamRunner === runner { activeStreamRunner = nil }
+                    streamExecutedCount = runner.executedCount
+                    streamResults = runner.results
+                    streamDidNavOrSearch = runner.didNavOrSearch
+                    streamDidHover = runner.didHover
+                    streamAnyFailed = runner.anyActionFailed
+                    streamHitSecureInput = runner.hitSecureInput
+                    streamROIUnchanged = runner.roiUnchanged
+                    streamStoppedOnFailure = runner.stoppedOnFailure
+                    streamLastClickPt = runner.lastClickPoint
+                    streamLastActionWasClick = runner.lastActionWasClick
+                    streamLastClickPrePID = runner.lastClickPrePID
+                    streamLastClickPreWindowFrame = runner.lastClickPreWindowFrame
+                    streamLastClickChangedNothing = runner.lastClickChangedNothing
+
+                    guard isTaskStillCurrent(taskID) else {
+                        if didStreamSay { state.dismissReply() }
+                        return
+                    }
                     if outcome == nil && streamExecutedCount > 0 {
                         state.phase = .sleeping
                         WakeAndSTTManager.shared.resetTranscriptBufferForIdle()
@@ -2192,8 +2465,15 @@ public final class JarvisOrchestrator {
                 cdpInfo = perception.cdpInfo
                 frame = perception.frame
                 llmResult = draft.llmResult
+                activeModelIDForScoring = draft.usedModelID
+                if draft.usedAutoToolChoice {
+                    taskUsesAutoToolChoice = true
+                }
                 state.lastRedactionCount = frame?.redactedCount ?? 0
-                if Self.untrustedContentApps.contains(desktop.appName.lowercased()) || cdpInfo != nil {
+                if Self.untrustedContentApps.contains(desktop.appName.lowercased())
+                    || cdpInfo != nil
+                    || draft.didStartServerSearch
+                    || llmResult.serverWebSearches > 0 {
                     sessionWebTainted = true
                 }
                 lastFrame = frame
@@ -2203,14 +2483,16 @@ public final class JarvisOrchestrator {
                     let ringH = ScreenVisionEngine.shared.currentRingHash()
                     previousFullHash = ringH != 0 ? ringH : (frame.isWindowCrop ? 0 : frame.dHash)
                 }
-                sessionMessages.append(ConversationMessage(
+                var promotedMsg = ConversationMessage(
                     role: .user,
                     text: perception.turnText,
                     imageJPEG: nil,
                     imageBase64: perception.imageBase64,
                     imageWidth: frame.map { Int($0.encodedSize.width) },
                     imageHeight: frame.map { Int($0.encodedSize.height) }
-                ))
+                )
+                promotedMsg.effortMarker = draft.appliedEffortMarker
+                sessionMessages.append(promotedMsg)
                 compactAndPruneSession(maxScreenshots: state.screenshotHistoryTurns)
                 state.sessionTurnCount = sessionMessages.count
             } else if let reuse = pendingEscalationReuse {
@@ -2298,14 +2580,23 @@ public final class JarvisOrchestrator {
                     effectiveEffort: effectiveEffort
                 )
                 let useAutoToolChoice = taskUsesAutoToolChoice
-                // Opt-in server-side web search. Web results reach the model inside the same response as its
-                // actions, so the session is treated as tainted before those actions are judged.
+                // Opt-in server-side web search (direct Anthropic only). Taint the session only once the model
+                // actually triggers a search, via onServerSearchStarted or result.serverWebSearches.
                 let useServerWebSearch = state.anthropicServerWebSearch
                     && route.label == "Anthropic"
+                    && route.customBaseURL == nil
                     && !AnthropicClient.serverWebSearchDisabled
-                if useServerWebSearch {
-                    sessionWebTainted = true
-                }
+                preActionHash = ScreenVisionEngine.shared.currentRingHash()
+                let sayGate = LiveSayStreamGate(initiallyAllowed: !Self.looksLikeAnnotateCommand(command))
+                let streamRunner = LiveStreamBatchRunner(
+                    orchestrator: self,
+                    taskID: taskID,
+                    frame: lastFrame,
+                    initialFrontmostApp: desktop.appName,
+                    initialFrontmostBundleID: desktop.bundleID,
+                    coordinateSpace: route.coordinateSpace
+                )
+                activeStreamRunner = streamRunner
                 let payload: LLMRequestPayload = {
                     var p = LLMRequestPayload(
                         systemPrompt: JarvisPrompts.systemPrompt,
@@ -2319,19 +2610,17 @@ public final class JarvisOrchestrator {
                     p.toolChoiceAuto = useAutoToolChoice
                     p.topLevelEffortToken = baseEffortToken
                     p.serverWebSearch = useServerWebSearch
+                    if useServerWebSearch {
+                        p.onServerSearchStarted = { [weak self] in
+                            streamRunner.markServerSearchTainted()
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isTaskStillCurrent(taskID) else { return }
+                                self.sessionWebTainted = true
+                            }
+                        }
+                    }
                     return p
                 }()
-                preActionHash = ScreenVisionEngine.shared.currentRingHash()
-                let sayGate = LiveSayStreamGate(initiallyAllowed: !Self.looksLikeAnnotateCommand(command))
-                let streamRunner = LiveStreamBatchRunner(
-                    orchestrator: self,
-                    taskID: taskID,
-                    frame: lastFrame,
-                    initialFrontmostApp: desktop.appName,
-                    initialFrontmostBundleID: desktop.bundleID,
-                    coordinateSpace: route.coordinateSpace
-                )
-                activeStreamRunner = streamRunner
                 do {
                     llmResult = try await route.client.executePlanStreaming(
                         payload,
@@ -2376,7 +2665,8 @@ public final class JarvisOrchestrator {
                         error,
                         providerLabel: route.label,
                         command: command,
-                        actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0
+                        actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0,
+                        secretKey: route.apiKey
                     )
                     return
                 }
@@ -2395,6 +2685,10 @@ public final class JarvisOrchestrator {
                 streamROIUnchanged = streamRunner.roiUnchanged
                 streamStoppedOnFailure = streamRunner.stoppedOnFailure
                 streamLastClickPt = streamRunner.lastClickPoint
+                streamLastActionWasClick = streamRunner.lastActionWasClick
+                streamLastClickPrePID = streamRunner.lastClickPrePID
+                streamLastClickPreWindowFrame = streamRunner.lastClickPreWindowFrame
+                streamLastClickChangedNothing = streamRunner.lastClickChangedNothing
             } else {
                 // Parallel Perception + Optional Jev/Gemini Triage (all off-MainActor simultaneously via `async let`!)
                 let frontApp = NSWorkspace.shared.frontmostApplication
@@ -2431,19 +2725,18 @@ public final class JarvisOrchestrator {
                     hasRetinaCrop: retinaCenter != nil || explicitZoom != nil,
                     isWindowCrop: effectivePreferWindowCrop
                 )
-                // Opt-in high-resolution tier: full-display shots at one image pixel per screen point, on models
-                // that accept them. Crops and zooms keep their own sizing.
-                let displaySize = AccessibilityEngine.displayBounds(
-                    containing: CGRect(x: cursorPt.x - 1, y: cursorPt.y - 1, width: 2, height: 2)
-                ).size
-                let useHighRes = state.highResScreenshots
-                    && route.label == "Anthropic"
-                    && ScreenshotPolicy.supportsHighResTier(modelID: route.visionModel)
-                    && retinaCenter == nil && explicitZoom == nil && !effectivePreferWindowCrop
-                let shotMaxWidth = useHighRes
-                    ? max(standardShotMaxWidth, ScreenshotPolicy.highResMaxWidth(displayLogicalSize: displaySize))
-                    : standardShotMaxWidth
-                let shotJPEGQuality = useHighRes ? ScreenshotPolicy.highResJPEGQuality : ScreenshotPolicy.standardJPEGQuality
+                let shotParams = Self.resolveScreenshotParams(
+                    standardMaxWidth: standardShotMaxWidth,
+                    highResEnabled: state.highResScreenshots,
+                    route: route,
+                    cursorPt: cursorPt,
+                    hasRetinaCrop: retinaCenter != nil,
+                    hasExplicitZoom: explicitZoom != nil,
+                    isWindowCrop: effectivePreferWindowCrop
+                )
+                let useHighRes = shotParams.useHighRes
+                let shotMaxWidth = shotParams.maxWidth
+                let shotJPEGQuality = shotParams.jpegQuality
                 let baselineHash = previousFullHash != 0 ? previousFullHash : previousScreenHash
                 let skipDuplicateImage = (turn >= 2)
                     && lastTurnEligibleForUnchangedSkip
@@ -2469,7 +2762,7 @@ public final class JarvisOrchestrator {
 
                 let geminiDecisionKey = (turn == 1 && fromOpenSession && !untrustedOrigin) ? KeychainStore.load(.geminiDecision) : nil
                 let jevDecisionKey = (turn == 1 && fromOpenSession && !untrustedOrigin) ? KeychainStore.load(.jev) : nil
-                let hasDecisionTriage = (geminiDecisionKey != nil || jevDecisionKey != nil)
+                hasDecisionTriage = (geminiDecisionKey != nil || jevDecisionKey != nil)
                 let speculativeTriageEnabled = (turn == 1)
                     && state.useSpeculativeTriageOverlap
                     && hasDecisionTriage
@@ -2659,7 +2952,8 @@ public final class JarvisOrchestrator {
                     // already-captured frame, apply them directly to the cached redacted CGImage (~5 ms vs ~150 ms double capture!).
                     let somBadges = Self.buildSoMBadges(
                         from: desktop,
-                        enabled: route.label == "Custom" && state.numberedMarksForCustomModels
+                        enabled: (route.label == "Custom" || (route.label == "OpenRouter" && !route.usesAnthropicClient))
+                            && state.numberedMarksForCustomModels
                     )
                     if captured == nil && !pureNonVisual && (desktop.isVisuallyOpaque || forceScreenshot || explicitZoom != nil) {
                         captured = await Self.captureFrameIfNeeded(
@@ -2684,7 +2978,8 @@ public final class JarvisOrchestrator {
                             to: existingFrame,
                             secureFieldGlobalRects: privacyEnabled ? desktop.secureFieldRects : [],
                             retryClickGlobalPoint: retryMarkerPt,
-                            somBadges: somBadges
+                            somBadges: somBadges,
+                            jpegQuality: shotJPEGQuality
                         ) {
                             captured = masked
                         } else {
@@ -2879,33 +3174,16 @@ public final class JarvisOrchestrator {
                     effectiveEffort: effectiveEffort
                 )
                 let useAutoToolChoice = taskUsesAutoToolChoice
-                // Opt-in server-side web search. Web results reach the model inside the same response as its
-                // actions, so the session is treated as tainted before those actions are judged.
+                // Opt-in server-side web search (direct Anthropic only). Taint the session only once a search
+                // actually starts, via onServerSearchStarted or result.serverWebSearches.
                 let useServerWebSearch = state.anthropicServerWebSearch
                     && route.label == "Anthropic"
+                    && route.customBaseURL == nil
                     && !AnthropicClient.serverWebSearchDisabled
-                if useServerWebSearch {
-                    sessionWebTainted = true
-                }
-                let payload: LLMRequestPayload = {
-                    var p = LLMRequestPayload(
-                        systemPrompt: JarvisPrompts.systemPrompt,
-                        messages: sessionMessages,
-                        tier: tier,
-                        modelID: modelID,
-                        apiKey: route.apiKey,
-                        customBaseURL: route.customBaseURL,
-                        reasoningEffort: effectiveEffort
-                    )
-                    p.toolChoiceAuto = useAutoToolChoice
-                    p.topLevelEffortToken = baseEffortToken
-                    p.serverWebSearch = useServerWebSearch
-                    return p
-                }()
 
                 // SSE Streaming Tool-Call Execution: start Action #1 the instant its closing `}` streams in,
-                // and stream non-annotate `say` text live once it passes the anti-flicker gate!
-                // Capture preActionHash BEFORE any streamed action runs so settle detection compares true pre vs post!
+                // and stream non-annotate `say` text live once it passes the anti-flicker gate.
+                // Capture preActionHash BEFORE any streamed action runs so settle detection compares true pre vs post.
                 preActionHash = ScreenVisionEngine.shared.currentRingHash()
                 let streamReplyAnchor: CGPoint? = (turn == 1 && Self.looksLikeCursorThisCommand(command)) ? cursorPt : nil
                 let streamReplyAvoidRect: CGRect? = streamReplyAnchor == nil
@@ -2920,6 +3198,30 @@ public final class JarvisOrchestrator {
                     coordinateSpace: route.coordinateSpace
                 )
                 activeStreamRunner = streamRunner
+                let payload: LLMRequestPayload = {
+                    var p = LLMRequestPayload(
+                        systemPrompt: JarvisPrompts.systemPrompt,
+                        messages: sessionMessages,
+                        tier: tier,
+                        modelID: modelID,
+                        apiKey: route.apiKey,
+                        customBaseURL: route.customBaseURL,
+                        reasoningEffort: effectiveEffort
+                    )
+                    p.toolChoiceAuto = useAutoToolChoice
+                    p.topLevelEffortToken = baseEffortToken
+                    p.serverWebSearch = useServerWebSearch
+                    if useServerWebSearch {
+                        p.onServerSearchStarted = { [weak self] in
+                            streamRunner.markServerSearchTainted()
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isTaskStillCurrent(taskID) else { return }
+                                self.sessionWebTainted = true
+                            }
+                        }
+                    }
+                    return p
+                }()
 
                 if speculativeTriageEnabled {
                     let specBridge = SpeculativeStreamBridge()
@@ -3048,7 +3350,8 @@ public final class JarvisOrchestrator {
                             error,
                             providerLabel: route.label,
                             command: command,
-                            actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0
+                            actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0,
+                            secretKey: route.apiKey
                         )
                         return
                     }
@@ -3071,6 +3374,7 @@ public final class JarvisOrchestrator {
                         pausedForTriage: !allowMidStreamExec && wantsLiveSay
                     )
                     let actionGate = OpenMicActionGate(open: allowMidStreamExec)
+                    let capturedHasDecisionTriage = hasDecisionTriage
                     do {
                         llmResult = try await route.client.executePlanStreaming(
                             payload,
@@ -3096,7 +3400,7 @@ public final class JarvisOrchestrator {
                             onIgnoreKnown: { ignoreFlag in
                                 if ignoreFlag {
                                     // Only an `ignore` that will be honored may stop this turn's actions.
-                                    if ignoreHonorable {
+                                    if ignoreHonorable && !capturedHasDecisionTriage {
                                         actionGate.seal()
                                         sayGate.block()
                                     }
@@ -3141,7 +3445,8 @@ public final class JarvisOrchestrator {
                             error,
                             providerLabel: route.label,
                             command: command,
-                            actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0
+                            actionsAlreadyRan: turn > 1 || streamRunner.executedCount > 0,
+                            secretKey: route.apiKey
                         )
                         return
                     }
@@ -3163,6 +3468,10 @@ public final class JarvisOrchestrator {
                 streamROIUnchanged = streamRunner.roiUnchanged
                 streamStoppedOnFailure = streamRunner.stoppedOnFailure
                 streamLastClickPt = streamRunner.lastClickPoint
+                streamLastActionWasClick = streamRunner.lastActionWasClick
+                streamLastClickPrePID = streamRunner.lastClickPrePID
+                streamLastClickPreWindowFrame = streamRunner.lastClickPreWindowFrame
+                streamLastClickChangedNothing = streamRunner.lastClickChangedNothing
             }
 
             guard isTaskStillCurrent(taskID) else { return }
@@ -3177,23 +3486,25 @@ public final class JarvisOrchestrator {
                 )
             }
             if llmResult.serverWebSearches > 0 {
+                sessionWebTainted = true
                 state.appendLog("Server-side web search: \(llmResult.serverWebSearches) search\(llmResult.serverWebSearches == 1 ? "" : "es") in this turn")
             }
 
             let plan = llmResult.plan
 
             // 1. Side talk on an open-mic first turn -> ignore cleanly & drop from memory. `ignore` erases the
-            // user's words, so it is honored only there: never after a wake word, for typed commands, on a later
-            // turn, when the words address Benson, or while a conversation with Benson is under way.
-            let honorIgnore = IgnorePolicy.shouldHonorIgnore(
-                planIgnore: plan.ignore,
-                fromOpenSession: fromOpenSession,
-                turn: turn,
-                untrustedOrigin: untrustedOrigin,
-                command: command,
-                wakeWord: wakeWordForIgnore,
-                engagedRecently: engagedRecently
-            )
+            // user's words, so it is honored only when no actions already ran and no decision triage already approved it.
+            let honorIgnore = streamExecutedCount == 0
+                && !hasDecisionTriage
+                && IgnorePolicy.shouldHonorIgnore(
+                    planIgnore: plan.ignore,
+                    fromOpenSession: fromOpenSession,
+                    turn: turn,
+                    untrustedOrigin: untrustedOrigin,
+                    command: command,
+                    wakeWord: wakeWordForIgnore,
+                    engagedRecently: engagedRecently
+                )
             if plan.ignore && !honorIgnore {
                 // Treated as `ignore: false`: the message stays in memory and the plan runs as written.
                 state.appendLog("Kept message despite ignore flag (turn \(turn), \(fromOpenSession ? "open mic" : "direct command"))")
@@ -3324,6 +3635,7 @@ public final class JarvisOrchestrator {
                 ) {
                     if didStreamSay { state.dismissReply() }
                     forceDeep = true
+                    deepWasRecoveryEscalation = true
                     pendingEscalationReuse = (desktop, cdpInfo, lastFrame)
                     lastStepResults = [modelChanges ? "Handed this step to the deeper model." : "Re-running this step with deeper reasoning."]
                     continue
@@ -3389,7 +3701,11 @@ public final class JarvisOrchestrator {
                     frame: lastFrame,
                     initialFrontmostApp: desktop.appName,
                     initialFrontmostBundleID: desktop.bundleID,
-                    coordinateSpace: route.coordinateSpace
+                    coordinateSpace: route.coordinateSpace,
+                    initialLastActionWasClick: streamLastActionWasClick,
+                    initialLastClickPrePID: streamLastClickPrePID,
+                    initialLastClickPreWindowFrame: streamLastClickPreWindowFrame,
+                    initialLastClickChangedNothing: streamLastClickChangedNothing
                 )
                 guard isTaskStillCurrent(taskID) else { return }
                 combinedResults.append(contentsOf: batch.results)
@@ -3548,6 +3864,10 @@ public final class JarvisOrchestrator {
             }
 
             consecutiveFailedTurns = anyActionFailed ? (consecutiveFailedTurns + 1) : 0
+            if forceDeep && deepWasRecoveryEscalation && !anyActionFailed && !roiUnchangedAny && !plan.escalate_deep {
+                forceDeep = false
+                deepWasRecoveryEscalation = false
+            }
 
             // Observe-Before-Done Guard:
             // - ALWAYS observe next turn after output-producing tools (`web_search`, `fetch_url`, `cdp_eval`, `shell`, `applescript`),
@@ -3754,7 +4074,7 @@ public final class JarvisOrchestrator {
                     pendingSay: lastUnsentSay
                 )
                 let safeFallback = state.enablePrivacyShield ? PrivacyRedactor.redactText(fallback) : fallback
-                sessionMessages.append(ConversationMessage(role: .assistant, text: "Replied: \(safeFallback)"))
+                appendOrMergeAssistantMessage("Replied: \(safeFallback)")
                 lastEngagementAt = Date()
                 state.appendLog("Jarvis: \(fallback)")
                 let fallbackAvoid = Self.resolveReplyAvoidRect(
@@ -4987,7 +5307,7 @@ public final class JarvisOrchestrator {
 
     private enum OCRDodgeOutcome: Sendable {
         case clicked(detail: String, preROIHash: UInt64?, preFrontPID: pid_t)
-        case risk(SafetyRisk, CGRect?)
+        case risk(SafetyRisk, CGRect?, targetTitle: String)
     }
 
     /// Combines Status Pill and HUD reply-panel dodges into a single non-overlapping window so top-center
@@ -5160,6 +5480,7 @@ public final class JarvisOrchestrator {
         private let continuation: AsyncStream<ActionStep>.Continuation
         private var drainTask: Task<Void, Never>?
         private var haltedForPostStream = false
+        private let serverSearchTaintedFlag = OSAllocatedUnfairLock(initialState: false)
 
         private(set) var executedCount = 0
         private(set) var results: [String] = []
@@ -5169,6 +5490,10 @@ public final class JarvisOrchestrator {
         private(set) var hitSecureInput = false
         private(set) var roiUnchanged = false
         private(set) var lastClickPoint: CGPoint?
+        private(set) var lastActionWasClick = false
+        private(set) var lastClickPrePID: pid_t = 0
+        private(set) var lastClickPreWindowFrame: CGRect? = nil
+        private(set) var lastClickChangedNothing = false
         /// True once a step failed or was skipped: the rest of the batch must not run (not even post-stream).
         private(set) var stoppedOnFailure = false
 
@@ -5198,6 +5523,10 @@ public final class JarvisOrchestrator {
             continuation.yield(step)
         }
 
+        nonisolated func markServerSearchTainted() {
+            serverSearchTaintedFlag.withLock { $0 = true }
+        }
+
         func finish() async {
             continuation.finish()
             if let t = drainTask {
@@ -5225,14 +5554,13 @@ public final class JarvisOrchestrator {
             var lastActionFinishedAt: CFAbsoluteTime = 0
             var boostedHighFPS = false
             var didClearInlineDrawings = false
-            var lastActionWasClick = false
-            var lastClickPrePID: pid_t = 0
-            var lastClickPreWindowFrame: CGRect? = nil
-            var lastClickChangedNothing = false
 
             for await rawAction in stream {
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
+                }
+                if serverSearchTaintedFlag.withLock({ $0 }) {
+                    orchestrator.sessionWebTainted = true
                 }
                 if orchestrator.isPausedByUser {
                     haltedForPostStream = true
@@ -5430,9 +5758,17 @@ public final class JarvisOrchestrator {
                         haltedForPostStream = true
                         return
                     case .executed(let rawExec, let preROIHash, let prePID):
+                        let checked = await orchestrator.verifyExpectIfNeeded(
+                            for: action,
+                            result: rawExec,
+                            excludedApps: excludedApps,
+                            taskID: taskID
+                        )
                         if (action.op == "click" || action.op == "double_click"),
-                           !rawExec.failed,
-                           let clickedPt = rawExec.clickedPoint,
+                           !checked.failed,
+                           !checked.expectConfirmed,
+                           !orchestrator.isPausedByUser,
+                           let clickedPt = checked.clickedPoint,
                            let preROIHash, preROIHash != 0 {
                             let unchanged = await orchestrator.verifyPostClickROIChange(
                                 at: clickedPt,
@@ -5440,14 +5776,14 @@ public final class JarvisOrchestrator {
                                 preFrontPID: prePID
                             )
                             exec = SingleExecResult(
-                                rawExec.detail,
-                                clickedPoint: rawExec.clickedPoint,
-                                failed: rawExec.failed,
+                                checked.detail,
+                                clickedPoint: checked.clickedPoint,
+                                failed: checked.failed,
                                 roiUnchanged: unchanged,
                                 waitedForROI: true
                             )
                         } else {
-                            exec = rawExec
+                            exec = checked
                         }
                     }
                     guard !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else { break }
@@ -5496,6 +5832,8 @@ public final class JarvisOrchestrator {
                     if JarvisOrchestrator.isScreenMutatingOp(action.op) && action.op != "ocr_click" && action.op != "press" {
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
                     }
+                    let hasExpect = !(action.expect ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && action.op != "wait_for"
                     let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
                     let res = await orchestrator.executeSingle(
                         action,
@@ -5505,7 +5843,7 @@ public final class JarvisOrchestrator {
                         alreadyDodged: false,
                         expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                         allowConfirmation: false,
-                        shouldVerifyROI: shouldVerifyROI,
+                        shouldVerifyROI: shouldVerifyROI && !hasExpect,
                         clearExistingEphemeralDrawings: shouldClearDrawings,
                         coordinateSpace: coordinateSpace
                     )
@@ -5515,7 +5853,12 @@ public final class JarvisOrchestrator {
                         haltedForPostStream = true
                         break
                     }
-                    exec = res
+                    exec = await orchestrator.verifyExpectIfNeeded(
+                        for: action,
+                        result: res,
+                        excludedApps: excludedApps,
+                        taskID: taskID
+                    )
                 }
 
                 if (action.op == "annotate" || action.op == "draw") && !exec.failed {
@@ -5657,7 +6000,11 @@ public final class JarvisOrchestrator {
         frame: CapturedFrame?,
         initialFrontmostApp: String,
         initialFrontmostBundleID: String,
-        coordinateSpace: ModelCoordinateSpace = .pixels
+        coordinateSpace: ModelCoordinateSpace = .pixels,
+        initialLastActionWasClick: Bool = false,
+        initialLastClickPrePID: pid_t = 0,
+        initialLastClickPreWindowFrame: CGRect? = nil,
+        initialLastClickChangedNothing: Bool = false
     ) async -> (results: [String], didNavOrSearch: Bool, didHover: Bool, anyActionFailed: Bool, hitSecureInput: Bool, roiUnchanged: Bool, lastClickPoint: CGPoint?) {
         var log: [String] = []
         var didNavOrSearch = false
@@ -5666,10 +6013,10 @@ public final class JarvisOrchestrator {
         var roiUnchanged = false
         var lastClickPoint: CGPoint? = nil
         var didClearInlineDrawings = false
-        var lastActionWasClick = false
-        var lastClickPrePID: pid_t = 0
-        var lastClickPreWindowFrame: CGRect? = nil
-        var lastClickChangedNothing = false
+        var lastActionWasClick = initialLastActionWasClick
+        var lastClickPrePID: pid_t = initialLastClickPrePID
+        var lastClickPreWindowFrame: CGRect? = initialLastClickPreWindowFrame
+        var lastClickChangedNothing = initialLastClickChangedNothing
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
         let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
@@ -5903,10 +6250,18 @@ public final class JarvisOrchestrator {
                         if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
                         return (res, roi)
                     }
+                    let checked = await verifyExpectIfNeeded(
+                        for: action,
+                        result: rawExec,
+                        excludedApps: excludedApps,
+                        taskID: taskID
+                    )
                     if shouldVerifyROI,
                        (action.op == "click" || action.op == "double_click"),
-                       !rawExec.failed,
-                       let clickedPt = rawExec.clickedPoint,
+                       !checked.failed,
+                       !checked.expectConfirmed,
+                       !isPausedByUser,
+                       let clickedPt = checked.clickedPoint,
                        let preROIHash, preROIHash != 0 {
                         let unchanged = await verifyPostClickROIChange(
                             at: clickedPt,
@@ -5914,20 +6269,28 @@ public final class JarvisOrchestrator {
                             preFrontPID: postConfirmFrontPID
                         )
                         exec = SingleExecResult(
-                            rawExec.detail,
-                            clickedPoint: rawExec.clickedPoint,
-                            failed: rawExec.failed,
+                            checked.detail,
+                            clickedPoint: checked.clickedPoint,
+                            failed: checked.failed,
                             roiUnchanged: unchanged,
                             waitedForROI: true
                         )
                     } else {
-                        exec = rawExec
+                        exec = checked
                     }
                 case .executed(let rawExec, let preROIHash, let prePID):
+                    let checked = await verifyExpectIfNeeded(
+                        for: action,
+                        result: rawExec,
+                        excludedApps: excludedApps,
+                        taskID: taskID
+                    )
                     if shouldVerifyROI,
                        (action.op == "click" || action.op == "double_click"),
-                       !rawExec.failed,
-                       let clickedPt = rawExec.clickedPoint,
+                       !checked.failed,
+                       !checked.expectConfirmed,
+                       !isPausedByUser,
+                       let clickedPt = checked.clickedPoint,
                        let preROIHash, preROIHash != 0 {
                         let unchanged = await verifyPostClickROIChange(
                             at: clickedPt,
@@ -5935,14 +6298,14 @@ public final class JarvisOrchestrator {
                             preFrontPID: prePID
                         )
                         exec = SingleExecResult(
-                            rawExec.detail,
-                            clickedPoint: rawExec.clickedPoint,
-                            failed: rawExec.failed,
+                            checked.detail,
+                            clickedPoint: checked.clickedPoint,
+                            failed: checked.failed,
                             roiUnchanged: unchanged,
                             waitedForROI: true
                         )
                     } else {
-                        exec = rawExec
+                        exec = checked
                     }
                 }
                 if action.op == "hover" { didHover = true }
@@ -5992,8 +6355,10 @@ public final class JarvisOrchestrator {
                 if Self.isScreenMutatingOp(action.op) && action.op != "ocr_click" && action.op != "press" {
                     ScreenVisionEngine.shared.invalidateBufferedFrame()
                 }
+                let hasExpect = !(action.expect ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && action.op != "wait_for"
                 let actingToken: UInt64? = isHardwareInput ? InputInjector.shared.beginAgentActing() : nil
-                exec = await executeSingle(
+                let rawExec = await executeSingle(
                     action,
                     frame: frame,
                     excludedApps: excludedApps,
@@ -6001,20 +6366,26 @@ public final class JarvisOrchestrator {
                     alreadyDodged: false,
                     expectedAXTitle: (action.op == "ax_press" || action.op == "ax_set_value") ? target.title : nil,
                     allowConfirmation: true,
-                    shouldVerifyROI: shouldVerifyROI,
+                    shouldVerifyROI: shouldVerifyROI && !hasExpect,
                     clearExistingEphemeralDrawings: shouldClearDrawings,
                     coordinateSpace: coordinateSpace
                 )
                 if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
 
-                if exec.hardBlocked, let risk = exec.deferredRisk {
+                if rawExec.hardBlocked, let risk = rawExec.deferredRisk {
                     abortForHardBlock(risk)
                     return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
                 }
-                if exec.userCancelled {
-                    abortForCancellation(exec.deferredRisk?.summary ?? action.op)
+                if rawExec.userCancelled {
+                    abortForCancellation(rawExec.deferredRisk?.summary ?? action.op)
                     return (log, didNavOrSearch, didHover, false, false, roiUnchanged, lastClickPoint)
                 }
+                exec = await verifyExpectIfNeeded(
+                    for: action,
+                    result: rawExec,
+                    excludedApps: excludedApps,
+                    taskID: taskID
+                )
             }
 
             if (action.op == "annotate" || action.op == "draw") && !exec.failed {
@@ -6069,8 +6440,8 @@ public final class JarvisOrchestrator {
         return (log, didNavOrSearch, didHover, anyActionFailed, false, roiUnchanged, lastClickPoint)
     }
 
-    /// Runs one step, then checks its optional `expect` text locally. A step whose expected text never shows
-    /// is reported as failed, which stops the batch before later steps run against the wrong screen.
+    /// Runs one step. Optional `expect` verification runs separately via `verifyExpectIfNeeded` outside
+    /// `withOverlayDodge` and after `endAgentActing` so user mouse movement can pause cleanly without hiding overlays.
     private func executeSingle(
         _ a: ActionStep,
         frame: CapturedFrame?,
@@ -6085,7 +6456,7 @@ public final class JarvisOrchestrator {
         coordinateSpace: ModelCoordinateSpace = .pixels,
         targetDescription: String? = nil
     ) async -> SingleExecResult {
-        let result = await executeSingleCore(
+        await executeSingleCore(
             a,
             frame: frame,
             excludedApps: excludedApps,
@@ -6099,6 +6470,15 @@ public final class JarvisOrchestrator {
             coordinateSpace: coordinateSpace,
             targetDescription: targetDescription
         )
+    }
+
+    /// Checks a step's optional `expect` text locally outside overlay dodge and agent-acting windows.
+    private func verifyExpectIfNeeded(
+        for a: ActionStep,
+        result: SingleExecResult,
+        excludedApps: Set<String>,
+        taskID: UUID?
+    ) async -> SingleExecResult {
         let expected = (a.expect ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expected.isEmpty,
               a.op != "wait_for",
@@ -6106,6 +6486,9 @@ public final class JarvisOrchestrator {
               result.deferredRisk == nil,
               !result.hardBlocked,
               !result.userCancelled else {
+            return result
+        }
+        if taskID != nil && isPausedByUser {
             return result
         }
         let timeoutMs = WaitPolicy.clampedTimeout(a.timeout_ms, defaultMs: WaitPolicy.defaultExpectTimeoutMs)
@@ -6123,6 +6506,16 @@ public final class JarvisOrchestrator {
                 clickedPoint: result.clickedPoint,
                 failed: false,
                 roiUnchanged: false,
+                waitedForROI: true,
+                expectConfirmed: true
+            )
+        }
+        if outcome.via == "paused" || outcome.via == "steering" || outcome.via == "cancelled" {
+            return SingleExecResult(
+                "\(result.detail) | stopped waiting for \"\(shown)\" (\(outcome.via))",
+                clickedPoint: result.clickedPoint,
+                failed: false,
+                roiUnchanged: result.roiUnchanged,
                 waitedForROI: true
             )
         }
@@ -6137,13 +6530,14 @@ public final class JarvisOrchestrator {
 
     /// Polls the screen until `text` is visible or the timeout passes. On-screen text is read with OCR. With
     /// `allowAccessibilityLookup`, element labels are also checked from a fresh accessibility snapshot, which
-    /// renumbers element ids (recorded in `axIDsRenumberedMidBatch`).
+    /// renumbers element ids during a task (recorded in `axIDsRenumberedMidBatch`).
     private func waitForVisibleText(
         _ text: String,
         timeoutMs: Int,
         excludedApps: Set<String>,
         taskID: UUID?,
-        allowAccessibilityLookup: Bool
+        allowAccessibilityLookup: Bool,
+        allowAccurateFallback: Bool = false
     ) async -> (found: Bool, elapsedMs: Int, via: String) {
         let privacyOn = AppState.shared.enablePrivacyShield
         let clock = ContinuousClock()
@@ -6152,6 +6546,7 @@ public final class JarvisOrchestrator {
         while true {
             if Task.isCancelled { return (false, elapsedMs(since: start, clock: clock), "cancelled") }
             if let taskID, !isTaskStillCurrent(taskID) { return (false, elapsedMs(since: start, clock: clock), "cancelled") }
+            if taskID != nil, isPausedByUser { return (false, elapsedMs(since: start, clock: clock), "paused") }
             if taskID != nil, !steeringQueue.isEmpty { return (false, elapsedMs(since: start, clock: clock), "steering") }
 
             let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -6162,14 +6557,17 @@ public final class JarvisOrchestrator {
                 windowFrame: winFrame,
                 privacyShieldEnabled: privacyOn,
                 excludedAppNames: excludedApps,
-                allowAccurateFallback: false
+                allowAccurateFallback: allowAccurateFallback
             ), !hit.text.isEmpty {
                 return (true, elapsedMs(since: start, clock: clock), "text")
             }
+            if taskID != nil, isPausedByUser { return (false, elapsedMs(since: start, clock: clock), "paused") }
             // Controls with no visible text (icon buttons) are only known by their accessibility label.
-            if allowAccessibilityLookup && iteration % 3 == 2 {
+            if allowAccessibilityLookup && (iteration == 0 || iteration % 3 == 2) {
                 let snap = await Self.captureAXOffMain(maxElements: 90, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
-                axIDsRenumberedMidBatch = true
+                if taskID != nil {
+                    axIDsRenumberedMidBatch = true
+                }
                 if TargetResolver.bestMatch(label: text, in: snap.elements) != nil {
                     return (true, elapsedMs(since: start, clock: clock), "label")
                 }
@@ -6177,9 +6575,8 @@ public final class JarvisOrchestrator {
             let elapsed = elapsedMs(since: start, clock: clock)
             if elapsed >= timeoutMs { return (false, elapsed, "timeout") }
             iteration += 1
-            ScreenVisionEngine.shared.invalidateBufferedFrame()
             if taskID != nil {
-                // Inside a task the nap can be cut short by live steering, like `wait_ms`.
+                // Inside a task the nap can be cut short by live steering or user pause, like `wait_ms`.
                 let nap = Task<Void, Never> {
                     try? await Task.sleep(nanoseconds: UInt64(WaitPolicy.pollIntervalMs) * 1_000_000)
                 }
@@ -6229,7 +6626,8 @@ public final class JarvisOrchestrator {
                         timeoutMs: perTermMs,
                         excludedApps: excludedApps,
                         taskID: nil,
-                        allowAccessibilityLookup: false
+                        allowAccessibilityLookup: true,
+                        allowAccurateFallback: true
                     )
                     if outcome.found { found = true; break }
                     if Task.isCancelled { return }
@@ -6243,6 +6641,8 @@ public final class JarvisOrchestrator {
 
             case .model:
                 let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                let winHint = await Self.focusedWindowHintOffMain(for: frontPID)
+                let preferredFrame = winHint?.frame ?? (windowFrame.isEmpty ? nil : windowFrame)
                 let secureRects: [CGRect] = privacyOn
                     ? await Task.detached(priority: .userInitiated) {
                         AccessibilityEngine.shared.captureSecureFieldRects(excludedAppNames: excludedApps, privacyShieldEnabled: true)
@@ -6252,6 +6652,8 @@ public final class JarvisOrchestrator {
                     true,
                     preferActiveWindow: state.preferActiveWindowCrop,
                     frontmostPID: frontPID,
+                    preferredWindowFrame: preferredFrame,
+                    preferredWindowTitle: winHint?.title,
                     cursorGlobalPoint: InputInjector.shared.currentMouseLocation(),
                     retryClickGlobalPoint: nil,
                     privacyShieldEnabled: privacyOn,
@@ -6297,12 +6699,26 @@ public final class JarvisOrchestrator {
         }
     }
 
+    /// Appends an assistant note or merges it into a trailing assistant message to preserve strict role alternation.
+    private func appendOrMergeAssistantMessage(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let lastIdx = sessionMessages.indices.last, sessionMessages[lastIdx].role == .assistant {
+            let existing = sessionMessages[lastIdx].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if existing == trimmed { return }
+            let merged = existing.isEmpty ? trimmed : "\(existing)\n\(trimmed)"
+            sessionMessages[lastIdx] = ConversationMessage(role: .assistant, text: merged)
+        } else {
+            sessionMessages.append(ConversationMessage(role: .assistant, text: trimmed))
+        }
+    }
+
     /// Tells the user a finished task could not be confirmed, with a Retry button, and records it in session
     /// memory so a retry knows what was doubted.
     private func reportUnconfirmedCompletion(_ text: String) {
         let state = AppState.shared
         let safe = state.enablePrivacyShield ? PrivacyRedactor.redactText(text) : text
-        sessionMessages.append(ConversationMessage(role: .assistant, text: "Replied: \(safe)"))
+        appendOrMergeAssistantMessage("Replied: \(safe)")
         state.sessionTurnCount = sessionMessages.count
         lastEngagementAt = Date()
         state.appendLog("Completion check: \(safe)")
@@ -6566,12 +6982,34 @@ public final class JarvisOrchestrator {
                     if item.command.isEmpty {
                         AppState.shared.appendLog("Reminder: \(item.label)")
                         AppState.shared.showReply("Reminder: \(item.label)", autoHideAfter: 12.0)
-                    } else {
-                        AppState.shared.appendLog("Scheduled command due: \(item.command)")
-                        AppState.shared.showReply("Scheduled: \(item.label)", autoHideAfter: 3.0)
-                        // Runs as untrusted origin: tainted session, nothing auto-approved, never ignorable.
-                        JarvisOrchestrator.shared.handleUserCommand(item.command, fromOpenSession: true, untrustedOrigin: true)
+                        return
                     }
+                    if JarvisOrchestrator.isScreenLockedNow() {
+                        AppState.shared.appendLog("Skipped scheduled command while screen is locked: \(item.command)")
+                        AppState.shared.showReply(
+                            "Skipped scheduled task while locked: \(item.label)",
+                            autoHideAfter: 12.0,
+                            actionLabel: "Run Now"
+                        ) {
+                            JarvisOrchestrator.shared.handleUserCommand(item.command, fromOpenSession: true, untrustedOrigin: true)
+                        }
+                        return
+                    }
+                    if AppState.shared.phase != .sleeping || JarvisOrchestrator.shared.hasRunningTask {
+                        AppState.shared.appendLog("Deferred scheduled command because another task is active: \(item.command)")
+                        AppState.shared.showReply(
+                            "Scheduled task ready: \(item.label)",
+                            autoHideAfter: 12.0,
+                            actionLabel: "Run Now"
+                        ) {
+                            JarvisOrchestrator.shared.handleUserCommand(item.command, fromOpenSession: true, untrustedOrigin: true)
+                        }
+                        return
+                    }
+                    AppState.shared.appendLog("Scheduled command due: \(item.command)")
+                    AppState.shared.showReply("Scheduled: \(item.label)", autoHideAfter: 3.0)
+                    // Runs as untrusted origin: tainted session, nothing auto-approved, never ignorable.
+                    JarvisOrchestrator.shared.handleUserCommand(item.command, fromOpenSession: true, untrustedOrigin: true)
                 }
                 switch scheduled {
                 case .failure(.tooMany):
@@ -6598,6 +7036,7 @@ public final class JarvisOrchestrator {
             if let node = cachedNode, StatusPillController.shared.overlapsActiveConfirmation(node.center) {
                 return SingleExecResult("Blocked ax_press overlapping active confirmation card", failed: true)
             }
+            var rearmedActingToken: UInt64? = nil
             if let expectedAXTitle, let node = cachedNode, !node.title.isEmpty, node.title != expectedAXTitle {
                 let frontNow = NSWorkspace.shared.frontmostApplication
                 if let risk = SafetyGate.evaluateRisk(
@@ -6626,14 +7065,19 @@ public final class JarvisOrchestrator {
                         return SingleExecResult("Canceled.")
                     }
                     state.phase = .acting
+                    rearmedActingToken = InputInjector.shared.beginAgentActing()
                 }
             }
             let bgOnly = state.backgroundModeEnabled
             let r = await Task.detached(priority: .high) {
                 AccessibilityEngine.shared.press(id: id, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
             }.value
+            if let rearmedActingToken { InputInjector.shared.endAgentActing(token: rearmedActingToken) }
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
+            }
+            if r.ok && (Self.isSendButtonCandidate(cachedNode?.title) || Self.isSendButtonCandidate(expectedAXTitle)) {
+                pendingTypedText = nil
             }
             return SingleExecResult(r.detail, clickedPoint: r.point, failed: !r.ok)
 
@@ -6646,6 +7090,7 @@ public final class JarvisOrchestrator {
             if let node = cachedNode, StatusPillController.shared.overlapsActiveConfirmation(node.center) {
                 return SingleExecResult("Blocked ax_set_value overlapping active confirmation card", failed: true)
             }
+            var rearmedActingToken: UInt64? = nil
             if let expectedAXTitle, let node = cachedNode, !node.title.isEmpty, node.title != expectedAXTitle {
                 let frontNow = NSWorkspace.shared.frontmostApplication
                 if let risk = SafetyGate.evaluateRisk(
@@ -6674,12 +7119,14 @@ public final class JarvisOrchestrator {
                         return SingleExecResult("Canceled.")
                     }
                     state.phase = .acting
+                    rearmedActingToken = InputInjector.shared.beginAgentActing()
                 }
             }
             let bgOnly = state.backgroundModeEnabled
             let r = await Task.detached(priority: .high) {
                 AccessibilityEngine.shared.setValue(id: id, value: text, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
             }.value
+            if let rearmedActingToken { InputInjector.shared.endAgentActing(token: rearmedActingToken) }
             if let pt = r.point {
                 state.moveAgentCursor(to: pt, clicked: true)
             }
@@ -6703,6 +7150,9 @@ public final class JarvisOrchestrator {
             }
             if outcome.via == "steering" {
                 return SingleExecResult("stopped waiting for \"\(shown)\" to apply live user steering", waitedForROI: true)
+            }
+            if outcome.via == "paused" {
+                return SingleExecResult("paused while waiting for \"\(shown)\"", waitedForROI: true)
             }
             return SingleExecResult("\"\(shown)\" did not appear within \(timeoutMs)ms", failed: true, waitedForROI: true)
 
@@ -6734,6 +7184,7 @@ public final class JarvisOrchestrator {
                     rect: nodeRect
                 )
                 let outbound = await outboundSafetyContext(for: a, frontPID: frontNow?.processIdentifier ?? 0)
+                var rearmedActingToken: UInt64? = nil
                 if let risk = Self.evaluateResolvedTargetSafety(
                     for: a,
                     frontmostApp: frontNow?.localizedName ?? "",
@@ -6760,6 +7211,7 @@ public final class JarvisOrchestrator {
                         return SingleExecResult("Canceled.")
                     }
                     state.phase = .acting
+                    rearmedActingToken = InputInjector.shared.beginAgentActing()
                 }
                 ScreenVisionEngine.shared.invalidateBufferedFrame()
                 let bgOnly = state.backgroundModeEnabled
@@ -6767,9 +7219,13 @@ public final class JarvisOrchestrator {
                 let pressed = await Task.detached(priority: .high) {
                     AccessibilityEngine.shared.press(id: nodeID, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
                 }.value
+                if let rearmedActingToken { InputInjector.shared.endAgentActing(token: rearmedActingToken) }
                 guard pressed.ok else { return nil }
                 if let pt = pressed.point {
                     state.moveAgentCursor(to: pt, clicked: true)
+                }
+                if Self.isSendButtonCandidate(node.title) || Self.isSendButtonCandidate(safetyTarget.title) {
+                    pendingTypedText = nil
                 }
                 var detail = "pressed \(TargetResolver.describe(role: node.role, title: node.title, redactSecrets: privacyOn)) (\(source))"
                 if match.ties > 0 {
@@ -6822,7 +7278,7 @@ public final class JarvisOrchestrator {
                         privacyShieldEnabled: privacyOn,
                         outbound: outbound
                     ) {
-                        return .risk(risk, safetyTarget.rect)
+                        return .risk(risk, safetyTarget.rect, targetTitle: safetyTarget.title)
                     }
                     let preFrontPID = frontNow?.processIdentifier ?? 0
                     let preROIHash = shouldVerifyROI ? self.preClickROIHash(at: pt) : nil
@@ -6842,11 +7298,14 @@ public final class JarvisOrchestrator {
                         excludedAppNames: excludedApps,
                         displayCoords: displayCoords
                     )
+                    if Self.isSendButtonCandidate(matchedText) || Self.isSendButtonCandidate(liveHit?.title) {
+                        self.pendingTypedText = nil
+                    }
                     return .clicked(detail: bgDetail ?? "\(labelDesc) at \(displayCoords)", preROIHash: preROIHash, preFrontPID: preFrontPID)
                 }
 
                 switch outcome {
-                case .risk(let risk, let targetRect):
+                case .risk(let risk, let targetRect, let targetTitle):
                     if !allowConfirmation {
                         return SingleExecResult("Deferred safety check for \(risk.summary)", deferredRisk: risk, deferredRect: targetRect)
                     }
@@ -6866,6 +7325,7 @@ public final class JarvisOrchestrator {
                     }
                     state.phase = .acting
                     let preFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                    let rearmedActingToken = InputInjector.shared.beginAgentActing()
                     let (bgDetail, preROIHash): (String?, UInt64?) = await withOverlayDodge(for: pt) {
                         let roi = shouldVerifyROI ? self.preClickROIHash(at: pt) : nil
                         ScreenVisionEngine.shared.invalidateBufferedFrame()
@@ -6879,6 +7339,10 @@ public final class JarvisOrchestrator {
                             displayCoords: displayCoords
                         )
                         return (detail, roi)
+                    }
+                    InputInjector.shared.endAgentActing(token: rearmedActingToken)
+                    if Self.isSendButtonCandidate(matchedText) || Self.isSendButtonCandidate(targetTitle) {
+                        pendingTypedText = nil
                     }
                     state.moveAgentCursor(to: pt, clicked: true)
                     let waited = shouldVerifyROI && (preROIHash ?? 0) != 0
@@ -7022,6 +7486,9 @@ public final class JarvisOrchestrator {
                 ? await performClick()
                 : await withOverlayDodge(for: pt, performClick)
             state.moveAgentCursor(to: pt, clicked: true)
+            if !isRight && Self.isSendButtonCandidate(targetDescription) {
+                pendingTypedText = nil
+            }
             lastClickLandedOnControl = targetDescription.map { desc in
                 TargetResolver.isInteractive(role: String(desc.split(separator: " ").first ?? ""))
             }
@@ -7308,17 +7775,23 @@ public final class JarvisOrchestrator {
         guard let candidate = TargetResolver.snapTarget(for: original, in: AccessibilityEngine.shared.cachedNodes()) else {
             return (action, nil)
         }
-        if let liveOriginal = await Self.hitTestElementDetailedOffMain(at: original),
-           TargetResolver.isInteractive(role: liveOriginal.role) {
-            return (action, nil)
+        let verifiedSnap: Bool = await withOverlayDodge(for: original, secondPoint: candidate.point) {
+            if let liveOriginal = await Self.hitTestElementDetailedOffMain(at: original),
+               TargetResolver.isInteractive(role: liveOriginal.role) {
+                return false
+            }
+            guard let liveSnapped = await Self.hitTestElementDetailedOffMain(at: candidate.point),
+                  AccessibilityEngine.cachedCenterStillMatches(
+                      snapshotRole: candidate.node.role,
+                      snapshotTitle: candidate.node.title,
+                      hitRole: liveSnapped.role,
+                      hitTitle: liveSnapped.title
+                  ) else {
+                return false
+            }
+            return true
         }
-        guard let liveSnapped = await Self.hitTestElementDetailedOffMain(at: candidate.point),
-              AccessibilityEngine.cachedCenterStillMatches(
-                  snapshotRole: candidate.node.role,
-                  snapshotTitle: candidate.node.title,
-                  hitRole: liveSnapped.role,
-                  hitTitle: liveSnapped.title
-              ) else {
+        guard verifiedSnap else {
             return (action, nil)
         }
         let modelPoint: CGPoint
@@ -7363,6 +7836,7 @@ public final class JarvisOrchestrator {
         let visionModel: String
         let deepModel: String
         let coordinateSpace: ModelCoordinateSpace
+        let usesAnthropicClient: Bool
 
         func modelID(for tier: ModelTier) -> String {
             switch tier {
@@ -7373,8 +7847,8 @@ public final class JarvisOrchestrator {
         }
 
         var cacheTTLSeconds: TimeInterval {
+            if usesAnthropicClient { return AnthropicClient.messageCacheTTLSeconds }
             switch label {
-            case "Anthropic": return AnthropicClient.messageCacheTTLSeconds
             case "OpenAI": return 600
             default: return 300
             }
@@ -7382,9 +7856,10 @@ public final class JarvisOrchestrator {
 
         func resolvedEffortToken(for tier: ModelTier, effort: ReasoningEffortLevel) -> String {
             let model = modelID(for: tier)
-            switch label {
-            case "Anthropic":
+            if usesAnthropicClient {
                 return effort.anthropicValue(modelID: model, tier: tier)
+            }
+            switch label {
             case "OpenAI":
                 return effort.openAIValue(modelID: model, tier: tier)
             default:
@@ -7395,11 +7870,59 @@ public final class JarvisOrchestrator {
         }
     }
 
+    private static func resolveScreenshotParams(
+        standardMaxWidth: Int,
+        highResEnabled: Bool,
+        route: ProviderRoute?,
+        cursorPt: CGPoint,
+        hasRetinaCrop: Bool,
+        hasExplicitZoom: Bool,
+        isWindowCrop: Bool
+    ) -> (maxWidth: Int, jpegQuality: CGFloat, useHighRes: Bool) {
+        let supportsHighRes = route.map {
+            $0.usesAnthropicClient && ScreenshotPolicy.supportsHighResTier(modelID: $0.visionModel)
+        } ?? false
+        let useHighRes = highResEnabled
+            && supportsHighRes
+            && !hasRetinaCrop
+            && !hasExplicitZoom
+            && !isWindowCrop
+        if useHighRes {
+            let displaySize = AccessibilityEngine.displayBounds(
+                containing: CGRect(x: cursorPt.x - 1, y: cursorPt.y - 1, width: 2, height: 2)
+            ).size
+            let width = max(standardMaxWidth, ScreenshotPolicy.highResMaxWidth(displayLogicalSize: displaySize))
+            return (width, ScreenshotPolicy.highResJPEGQuality, true)
+        }
+        return (standardMaxWidth, ScreenshotPolicy.standardJPEGQuality, false)
+    }
+
+    /// True when the macOS login/lock screen is active.
+    private nonisolated static func isScreenLockedNow() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Int { return locked != 0 }
+        return false
+    }
+
+    /// True when a clicked button label looks like a Send button so pending typed text can be cleared afterward.
+    nonisolated static func isSendButtonCandidate(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 48 else {
+            return false
+        }
+        let words = trimmed.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return words.contains("send")
+    }
+
     private func resolveProviderRoute() -> ProviderRoute? {
         let state = AppState.shared
-        let oaKey = KeychainStore.load(.openAI)
-        let anKey = KeychainStore.load(.anthropic)
-        let customKey = KeychainStore.load(.custom)
+        let usingRouter = state.providerChoice == .openRouter
+        let oaKey = usingRouter ? nil : KeychainStore.load(.openAI)
+        let anKey = usingRouter ? nil : KeychainStore.load(.anthropic)
+        let openRouterKey = usingRouter ? KeychainStore.load(.openRouter) : nil
+        let customKey = usingRouter ? nil : KeychainStore.load(.custom)
 
         let anthropicRoute: ProviderRoute? = anKey.map {
             ProviderRoute(
@@ -7410,7 +7933,8 @@ public final class JarvisOrchestrator {
                 fastModel: "claude-haiku-5-5",
                 visionModel: "claude-haiku-5-5",
                 deepModel: state.useDeepEscalation ? "claude-sonnet-5-5" : "claude-haiku-5-5",
-                coordinateSpace: .pixels
+                coordinateSpace: .pixels,
+                usesAnthropicClient: true
             )
         }
         let openAIRoute: ProviderRoute? = oaKey.map {
@@ -7422,33 +7946,74 @@ public final class JarvisOrchestrator {
                 fastModel: "gpt-6-luna",
                 visionModel: Self.openAIVisionModel(useTerra: state.openAIUseTerraForVision),
                 deepModel: state.useDeepEscalation ? "gpt-6.1-sol" : "gpt-6-luna",
-                coordinateSpace: .pixels
+                coordinateSpace: .pixels,
+                usesAnthropicClient: false
             )
         }
+        let openRouterRoute: ProviderRoute? = {
+            guard usingRouter else { return nil }
+            let m = state.openRouterModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let key = openRouterKey, !key.isEmpty, !m.isEmpty else {
+                return nil
+            }
+            if OpenRouterCatalog.usesAnthropicMessagesAPI(modelID: m) {
+                guard AnthropicClient.resolvedEndpointURL(from: OpenRouterCatalog.baseURL) != nil else {
+                    return nil
+                }
+                return ProviderRoute(
+                    label: "OpenRouter",
+                    apiKey: key,
+                    customBaseURL: OpenRouterCatalog.baseURL,
+                    client: AnthropicClient.shared,
+                    fastModel: m,
+                    visionModel: m,
+                    deepModel: m,
+                    coordinateSpace: .pixels,
+                    usesAnthropicClient: true
+                )
+            }
+            guard CustomOpenAIClient.resolvedEndpointURL(from: OpenRouterCatalog.baseURL) != nil else {
+                return nil
+            }
+            return ProviderRoute(
+                label: "OpenRouter",
+                apiKey: key,
+                customBaseURL: OpenRouterCatalog.baseURL,
+                client: CustomOpenAIClient.shared,
+                fastModel: m,
+                visionModel: m,
+                deepModel: m,
+                coordinateSpace: ModelCoordinateSpace.auto.resolved(modelID: m, baseURL: OpenRouterCatalog.baseURL),
+                usesAnthropicClient: false
+            )
+        }()
         let customRoute: ProviderRoute? = {
-            guard let url = CustomOpenAIClient.resolvedEndpointURL(from: state.customBaseURL),
-                  !state.customModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard !usingRouter else { return nil }
+            let baseURL = state.customBaseURL
+            let m = state.customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = CustomOpenAIClient.resolvedEndpointURL(from: baseURL), !m.isEmpty else {
                 return nil
             }
             let isLocal = CustomOpenAIClient.isLocalEndpoint(url)
             guard isLocal || (customKey != nil && !(customKey?.isEmpty ?? true)) else {
                 return nil
             }
-            let m = state.customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
             return ProviderRoute(
                 label: "Custom",
                 apiKey: customKey ?? "",
-                customBaseURL: state.customBaseURL,
+                customBaseURL: baseURL,
                 client: CustomOpenAIClient.shared,
                 fastModel: m,
                 visionModel: m,
                 deepModel: m,
-                coordinateSpace: state.customCoordinateSpace.resolved(modelID: m, baseURL: state.customBaseURL)
+                coordinateSpace: state.customCoordinateSpace.resolved(modelID: m, baseURL: baseURL),
+                usesAnthropicClient: false
             )
         }()
 
         let ordered: [ProviderRoute?]
         switch state.providerChoice {
+        case .openRouter: ordered = [openRouterRoute]
         case .anthropic: ordered = [anthropicRoute, openAIRoute, customRoute]
         case .openAI: ordered = [openAIRoute, anthropicRoute, customRoute]
         case .custom: ordered = [customRoute, anthropicRoute, openAIRoute]
@@ -7457,8 +8022,10 @@ public final class JarvisOrchestrator {
         let configured = ordered.compactMap { $0 }
         guard let primary = configured.first else { return nil }
         // Retries with backoff on transient failures, plus one hop to the next configured provider when the
-        // primary stays overloaded. The hop needs the same coordinate space so in-flight plans stay valid.
-        let fallbackRoute = configured.dropFirst().first { $0.coordinateSpace == primary.coordinateSpace }
+        // primary stays overloaded. OpenRouter never falls back to a different provider.
+        let fallbackRoute = (state.providerChoice == .openRouter)
+            ? nil
+            : configured.dropFirst().first { $0.coordinateSpace == primary.coordinateSpace }
         let fallbackTarget = fallbackRoute.map {
             LLMFallbackTarget(
                 label: $0.label,
@@ -7485,7 +8052,8 @@ public final class JarvisOrchestrator {
             fastModel: primary.fastModel,
             visionModel: primary.visionModel,
             deepModel: primary.deepModel,
-            coordinateSpace: primary.coordinateSpace
+            coordinateSpace: primary.coordinateSpace,
+            usesAnthropicClient: primary.usesAnthropicClient
         )
     }
 
@@ -7929,7 +8497,8 @@ public final class JarvisOrchestrator {
         to frame: CapturedFrame,
         secureFieldGlobalRects: [CGRect],
         retryClickGlobalPoint: CGPoint?,
-        somBadges: [SoMBadge] = []
+        somBadges: [SoMBadge] = [],
+        jpegQuality: CGFloat = ScreenshotPolicy.standardJPEGQuality
     ) async -> CapturedFrame? {
         await Task.detached(priority: .high) {
             ScreenVisionEngine.shared.applyMasksAndReencode(
@@ -7937,7 +8506,7 @@ public final class JarvisOrchestrator {
                 secureFieldGlobalRects: secureFieldGlobalRects,
                 retryClickGlobalPoint: retryClickGlobalPoint,
                 somBadges: somBadges,
-                jpegQuality: 0.65
+                jpegQuality: jpegQuality
             )
         }.value
     }

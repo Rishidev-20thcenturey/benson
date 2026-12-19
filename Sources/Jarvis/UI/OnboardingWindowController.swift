@@ -153,6 +153,7 @@ private struct OnboardingPalette {
 private enum OnboardingProvider: String, CaseIterable, Identifiable {
     case anthropic = "Anthropic"
     case openAI = "OpenAI"
+    case openRouter = "OpenRouter"
     case local = "Local"
     var id: String { rawValue }
 }
@@ -266,6 +267,8 @@ private struct OnboardingRootView: View {
     @State private var isCheckingKey: Bool = false
     /// Set after a key was rejected once, so a second press continues anyway.
     @State private var allowContinueDespiteKeyProblem: Bool = false
+    @State private var lastRejectedKey: String? = nil
+    @State private var keyValidationGeneration: Int = 0
 
     // Step 3 voice pack
     @State private var useCloudSTT: Bool
@@ -285,6 +288,7 @@ private struct OnboardingRootView: View {
         let initialProv: OnboardingProvider = {
             switch appState.providerChoice {
             case .openAI: return .openAI
+            case .openRouter: return .openRouter
             case .custom: return .local
             case .anthropic, .auto: return .anthropic
             }
@@ -307,6 +311,7 @@ private struct OnboardingRootView: View {
         switch provider {
         case .anthropic: return appState.hasAnthropicKey
         case .openAI: return appState.hasOpenAIKey
+        case .openRouter: return appState.hasOpenRouterKey
         case .local:
             let modelOK = !localModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let endpointOK = CustomOpenAIClient.resolvedEndpointURL(from: localHostInput).map(CustomOpenAIClient.isLocalEndpoint) ?? false
@@ -336,6 +341,8 @@ private struct OnboardingRootView: View {
     }
 
     private func go(to next: Int) {
+        keyValidationGeneration &+= 1
+        isCheckingKey = false
         previewTask?.cancel()
         previewTask = nil
         previewStage = .idle
@@ -572,10 +579,13 @@ private struct OnboardingRootView: View {
                     let selected = provider == item
                     Button {
                         withAnimation(.snappy(duration: 0.20)) {
+                            keyValidationGeneration &+= 1
+                            isCheckingKey = false
                             provider = item
                             apiKeyInput = ""
                             keyError = nil
                             allowContinueDespiteKeyProblem = false
+                            lastRejectedKey = nil
                         }
                     } label: {
                         Text(item.rawValue)
@@ -591,10 +601,12 @@ private struct OnboardingRootView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isCheckingKey)
                 }
             }
             .padding(3)
             .background(Capsule().fill(p.segmentTrack))
+            .opacity(isCheckingKey ? 0.65 : 1.0)
             .padding(.top, 24)
 
             if provider == .local {
@@ -612,10 +624,7 @@ private struct OnboardingRootView: View {
                 }
                 .padding(.top, 20)
             } else {
-                let placeholder = provider == .anthropic ? "sk-ant-api03-..." : "sk-proj-..."
-                let modelHint = provider == .anthropic
-                    ? "Recommended. Benson is tuned for Claude Haiku 5.5."
-                    : "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5."
+                let (placeholder, modelHint) = cloudKeyDetails
                 VStack(alignment: .leading, spacing: 8) {
                     Text("\(provider.rawValue) API key")
                         .font(.system(size: 12, weight: .medium))
@@ -644,6 +653,13 @@ private struct OnboardingRootView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(p.textPrimary)
+                                .disabled(isCheckingKey)
+                                .onChange(of: apiKeyInput) { _, _ in
+                                    keyValidationGeneration &+= 1
+                                    allowContinueDespiteKeyProblem = false
+                                    lastRejectedKey = nil
+                                    keyError = nil
+                                }
                             if isCheckingKey {
                                 ProgressView()
                                     .controlSize(.small)
@@ -689,6 +705,7 @@ private struct OnboardingRootView: View {
 
             footerNav(
                 backStep: 0,
+                backDisabled: isCheckingKey,
                 primaryTitle: isCheckingKey
                     ? "Checking key…"
                     : (allowContinueDespiteKeyProblem ? "Continue anyway" : (hasKeyOrLocalReady ? "Continue" : "Skip for now")),
@@ -699,20 +716,49 @@ private struct OnboardingRootView: View {
         }
     }
 
+    private var cloudKeyDetails: (String, String) {
+        switch provider {
+        case .anthropic: return ("sk-ant-api03-...", "Recommended. Benson is tuned for Claude Haiku 5.5.")
+        case .openAI: return ("sk-proj-...", "Uses GPT-6 Luna. Benson is tuned best for Claude Haiku 5.5.")
+        case .openRouter: return ("sk-or-v1-...", "Uses \(appState.openRouterModelID). Change models from the Benson menu.")
+        case .local: return ("", "")
+        }
+    }
+
     private func commitProviderAndContinue() {
         keyError = nil
         switch provider {
-        case .anthropic, .openAI:
-            let account: KeychainStore.Account = (provider == .anthropic) ? .anthropic : .openAI
+        case .anthropic, .openAI, .openRouter:
+            let account: KeychainStore.Account
+            let choice: LLMProviderChoice
+            let validatorProvider: APIKeyValidator.Provider
+            switch provider {
+            case .anthropic:
+                account = .anthropic
+                choice = .anthropic
+                validatorProvider = .anthropic
+            case .openAI:
+                account = .openAI
+                choice = .openAI
+                validatorProvider = .openAI
+            case .openRouter:
+                account = .openRouter
+                choice = .openRouter
+                validatorProvider = .openRouter
+            case .local:
+                return
+            }
+
             let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            appState.providerChoice = (provider == .anthropic) ? .anthropic : .openAI
+            appState.providerChoice = choice
             guard !trimmed.isEmpty else {
                 go(to: 2)
                 return
             }
-            if allowContinueDespiteKeyProblem {
-                // The user saw the warning and chose to continue with this key.
+            if allowContinueDespiteKeyProblem && lastRejectedKey == trimmed {
+                // The user saw the warning for this exact key and chose to continue anyway.
                 allowContinueDespiteKeyProblem = false
+                lastRejectedKey = nil
                 apiKeyInput = ""
                 go(to: 2)
                 return
@@ -724,13 +770,18 @@ private struct OnboardingRootView: View {
             }
             appState.refreshKeychainStatus()
             // Check the key now, so a typo shows up here instead of on the first real command.
+            allowContinueDespiteKeyProblem = false
+            lastRejectedKey = nil
             isCheckingKey = true
-            let validatorProvider: APIKeyValidator.Provider = (provider == .anthropic) ? .anthropic : .openAI
+            keyValidationGeneration &+= 1
+            let generation = keyValidationGeneration
             Task { @MainActor in
                 let result = await APIKeyValidator.validate(provider: validatorProvider, key: trimmed)
+                guard keyValidationGeneration == generation else { return }
                 isCheckingKey = false
                 if result.isProblem {
                     keyError = result.note
+                    lastRejectedKey = trimmed
                     allowContinueDespiteKeyProblem = true
                 } else {
                     apiKeyInput = ""

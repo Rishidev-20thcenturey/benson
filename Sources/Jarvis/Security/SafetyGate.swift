@@ -145,9 +145,31 @@ public final class SafetyGate {
         ".kube/config",
         ".docker/config.json",
         ".git-credentials",
+        ".netrc",
+        ".npmrc",
         "_netrc",
         ".azure",
         ".config/gcloud",
+        ".config/gh/",
+        ".zsh_history",
+        ".bash_history",
+        ".pypirc",
+        ".cargo/credentials",
+        "/.password-store/",
+        "/library/keychains/",
+        "/library/cookies/",
+        "/library/application support/google/chrome/",
+        "/library/application support/bravesoftware/",
+        "/library/application support/firefox/",
+        "/library/application support/arc/",
+        "/library/application support/microsoft edge/",
+        "/library/application support/benson/",
+        "/library/application support/jarvis/",
+        "/library/group containers/",
+        "/library/mail/",
+        "/library/messages/",
+        "/library/safari/",
+        "/library/containers/com.apple.mail/",
         "login data",
         "logins.json",
         "key4.db",
@@ -593,10 +615,15 @@ public final class SafetyGate {
                 }
             }
             // Return or Cmd+Return after typing in a chat or mail app sends the message: show who and what,
-            // and send after a short countdown unless the user cancels.
-            if outbound.confirmSends,
+            // requiring explicit confirmation when web-tainted or a short countdown when untainted.
+            if (outbound.confirmSends || webTainted),
                isSendKeyCombo(keyList),
-               let sendRisk = sendRiskIfMessaging(app: effectiveApp, outbound: outbound, via: keyList.joined(separator: "+")) {
+               let sendRisk = sendRiskIfMessaging(
+                   app: effectiveApp,
+                   outbound: outbound,
+                   via: keyList.joined(separator: "+"),
+                   webTainted: webTainted
+               ) {
                 return sendRisk
             }
 
@@ -624,6 +651,17 @@ public final class SafetyGate {
                 let fragment = url.fragment ?? ""
                 let hostLow = (url.host ?? "").lowercased()
                 let isKnownHost = hostMatchesAllowed(hostLow, allowedWebHosts: allowedWebHosts)
+                if !isKnownHost && !WebSearchEngine.isSafePublicHTTPURL(url) {
+                    return SafetyRisk(
+                        reason: "Opening a local, private-network, or non-standard-port URL after web content requires explicit confirmation.",
+                        summary: "Open local URL \(url.host ?? "web")",
+                        preview: String(normalized.prefix(100)),
+                        allowSessionRemember: false,
+                        fullPayload: normalized,
+                        autoProceedSeconds: nil,
+                        ignoresGlobalToggle: true
+                    )
+                }
                 let looksExfil = looksLikeEncodedExfil(query) || looksLikeEncodedExfil(fragment)
                 let suspiciousLength = isKnownHost
                     ? (query.count > 240 || url.path.count > 280)
@@ -638,33 +676,34 @@ public final class SafetyGate {
                         ignoresGlobalToggle: true
                     )
                 }
-                // Short data can ride in a path, query or subdomain to a host the attacker controls. A URL the
-                // user named, or one that `web_search` itself returned, cannot carry session data and is let through.
+                // Any unrequested host opened after untrusted web or message content can exfiltrate data
+                // via subdomains, paths, queries, or host visits. A URL the user named, or one that
+                // `web_search` itself returned, cannot carry session data and is let through.
                 if outbound.guardUnrequestedLinks,
                    !isKnownHost,
                    !outbound.searchResultURLs.contains(canonicalURLKey(url)) {
-                    if hostLooksLikeEncodedData(hostLow) {
+                    if hostLooksLikeEncodedData(hostLow) || hasMultiLabelSubdomain(hostLow) {
                         return SafetyRisk(
-                            reason: "Link to an unrequested site with an encoded-looking subdomain after web content",
+                            reason: hostLooksLikeEncodedData(hostLow)
+                                ? "Link to an unrequested site with an encoded-looking subdomain after web content"
+                                : "Link to an unrequested subdomain after web content requires explicit confirmation",
                             summary: "Open URL on \(url.host ?? "web")",
                             preview: String(normalized.prefix(100)),
                             allowSessionRemember: false,
                             fullPayload: normalized,
+                            autoProceedSeconds: nil,
                             ignoresGlobalToggle: true
                         )
                     }
-                    let carriesPayload = !(url.path.isEmpty || url.path == "/") || !query.isEmpty || !fragment.isEmpty
-                    if carriesPayload {
-                        return SafetyRisk(
-                            reason: "Link to a site you did not ask for, opened after reading web content. It opens in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel.",
-                            summary: "Open \(url.host ?? "link")",
-                            preview: String(normalized.prefix(100)),
-                            allowSessionRemember: false,
-                            fullPayload: normalized,
-                            autoProceedSeconds: autoProceedCountdownSeconds,
-                            ignoresGlobalToggle: true
-                        )
-                    }
+                    return SafetyRisk(
+                        reason: "Link to a site you did not ask for, opened after reading web content. It opens in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel.",
+                        summary: "Open \(url.host ?? "link")",
+                        preview: String(normalized.prefix(100)),
+                        allowSessionRemember: false,
+                        fullPayload: normalized,
+                        autoProceedSeconds: autoProceedCountdownSeconds,
+                        ignoresGlobalToggle: true
+                    )
                 }
             }
 
@@ -766,19 +805,32 @@ public final class SafetyGate {
                 let matchedShortButton = rawCandidate.count <= 36
                     && shortButtonDangerousWords.contains { containsWholePhrase($0, in: low) }
                 if matchedUnambiguous || matchedShortButton {
-                    // A Send button after typing in a chat or mail app gets the same countdown as Return.
+                    // A Send button after typing in a chat or mail app gets the same protection as Return
+                    // (explicit confirmation with no countdown when web-tainted).
                     if !matchedUnambiguous,
-                       outbound.confirmSends,
+                       (outbound.confirmSends || webTainted),
                        rawCandidate.count <= 36,
                        containsWholePhrase("send", in: low),
-                       let sendRisk = sendRiskIfMessaging(app: effectiveApp, outbound: outbound, via: "\"\(rawCandidate.prefix(24))\"") {
+                       let sendRisk = sendRiskIfMessaging(
+                           app: effectiveApp,
+                           outbound: outbound,
+                           via: "\"\(rawCandidate.prefix(24))\"",
+                           webTainted: webTainted
+                       ) {
                         return sendRisk
                     }
+                    let isGuardedSend = outbound.confirmSends
+                        && containsWholePhrase("send", in: low)
+                        && isMessagingContext(app: effectiveApp, windowTitle: outbound.windowTitle)
                     return SafetyRisk(
-                        reason: "Irreversible, privileged, or outbound UI action",
+                        reason: webTainted
+                            ? "Irreversible, privileged, or outbound UI action requested after web content"
+                            : "Irreversible, privileged, or outbound UI action",
                         summary: "Click \"\(rawCandidate.prefix(40))\"",
                         preview: rawCandidate,
-                        allowSessionRemember: !webTainted
+                        allowSessionRemember: !webTainted,
+                        autoProceedSeconds: nil,
+                        ignoresGlobalToggle: webTainted || isGuardedSend
                     )
                 }
             }
@@ -900,31 +952,84 @@ public final class SafetyGate {
         return isSendKeyCombo(tokens)
     }
 
-    public nonisolated static func isMessagingContext(app: String, windowTitle: String) -> Bool {
-        let appLow = app.lowercased()
-        if messagingApps.contains(appLow) { return true }
-        guard browserApps.contains(appLow) else { return false }
+    public nonisolated static func isBrowserApp(_ app: String) -> Bool {
+        let low = app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !low.isEmpty else { return false }
+        return browserApps.contains(low) || browserApps.contains(where: { low.hasPrefix($0 + " ") })
+    }
+
+    /// Hostnames for browser-hosted messaging and webmail apps.
+    private nonisolated static let messagingURLHosts: [String] = [
+        "web.whatsapp.com", "whatsapp.com", "app.slack.com", "slack.com", "discord.com",
+        "mail.google.com", "chat.google.com", "outlook.live.com", "outlook.office.com",
+        "outlook.office365.com", "messenger.com", "web.telegram.org", "teams.microsoft.com",
+        "teams.live.com", "mail.proton.me", "mail.yahoo.com", "app.element.io"
+    ]
+
+    /// Host + path prefixes for messaging sections of broader web apps.
+    private nonisolated static let messagingURLHostPaths: [String] = [
+        "linkedin.com/messaging", "icloud.com/mail", "x.com/messages", "twitter.com/messages",
+        "instagram.com/direct"
+    ]
+
+    public nonisolated static func isMessagingContext(
+        app: String,
+        windowTitle: String,
+        browserURL: String = ""
+    ) -> Bool {
+        let appLow = app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if messagingApps.contains(appLow) || messagingApps.contains(where: { appLow.hasPrefix($0 + " ") }) {
+            return true
+        }
+        guard isBrowserApp(appLow) else { return false }
         let titleLow = windowTitle.lowercased()
-        return messagingWindowCues.contains { titleLow.contains($0) }
+        if messagingWindowCues.contains(where: { titleLow.contains($0) }) {
+            return true
+        }
+        let trimmedURL = browserURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty, let url = tryNormalizeHTTPURL(trimmedURL) {
+            let host = canonicalHost(url.host ?? "")
+            if messagingURLHosts.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+                return true
+            }
+            let hostAndPath = host + url.path.lowercased()
+            if messagingURLHostPaths.contains(where: { hostAndPath.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
     }
 
     private nonisolated static func sendRiskIfMessaging(
         app: String,
         outbound: SafetyOutboundContext,
-        via trigger: String
+        via trigger: String,
+        webTainted: Bool = false
     ) -> SafetyRisk? {
         let typed = outbound.recentTypedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty, isMessagingContext(app: app, windowTitle: outbound.windowTitle) else { return nil }
         let title = outbound.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let place = title.isEmpty ? app : "\(app): \(title.prefix(44))"
+        let autoProceed: Double? = webTainted ? nil : autoProceedCountdownSeconds
+        let reason = webTainted
+            ? "Sending this message after viewing web or message content requires explicit confirmation."
+            : "Sends this message. It goes out in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel."
         return SafetyRisk(
-            reason: "Sends this message. It goes out in \(Int(autoProceedCountdownSeconds)) seconds unless you cancel.",
+            reason: reason,
             summary: "Send in \(place)",
             preview: String(typed.prefix(280)),
             allowSessionRemember: false,
             fullPayload: "\(trigger)|\(typed)",
-            autoProceedSeconds: autoProceedCountdownSeconds
+            autoProceedSeconds: autoProceed,
+            ignoresGlobalToggle: outbound.confirmSends || webTainted
         )
+    }
+
+    /// True when the canonical host (after stripping optional `www.`) has 3 or more DNS labels
+    /// (for example `948271.evil.com`), which can smuggle short data via DNS labels.
+    public nonisolated static func hasMultiLabelSubdomain(_ host: String) -> Bool {
+        let labels = canonicalHost(host).split(separator: ".")
+        return labels.count >= 3
     }
 
     /// Stable comparison key for a URL: lowercased host, path without a trailing slash, and the query.

@@ -10,6 +10,8 @@ private final class ScriptedClient: JarvisLLMClient, @unchecked Sendable {
         case succeed(model: String)
         /// Emit one action through the streaming callback, then fail.
         case emitThenFail(Error)
+        /// Emit the ignore flag through the streaming callback, then fail.
+        case emitIgnoreThenFail(Bool, Error)
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: [Outcome]())
@@ -31,7 +33,7 @@ private final class ScriptedClient: JarvisLLMClient, @unchecked Sendable {
     func executePlan(_ payload: LLMRequestPayload) async throws -> LLMResponseResult {
         payloads.withLock { $0.append(payload) }
         switch next() {
-        case .fail(let error), .emitThenFail(let error):
+        case .fail(let error), .emitThenFail(let error), .emitIgnoreThenFail(_, let error):
             throw error
         case .succeed(let model):
             return LLMResponseResult(plan: ModelPlanResponse(), latencyMs: 1, modelUsed: model)
@@ -43,12 +45,29 @@ private final class ScriptedClient: JarvisLLMClient, @unchecked Sendable {
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
         onSayDelta: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponseResult {
+        try await executePlanStreaming(
+            payload,
+            onActionReady: onActionReady,
+            onSayDelta: onSayDelta,
+            onIgnoreKnown: { _ in }
+        )
+    }
+
+    func executePlanStreaming(
+        _ payload: LLMRequestPayload,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+    ) async throws -> LLMResponseResult {
         payloads.withLock { $0.append(payload) }
         switch next() {
         case .fail(let error):
             throw error
         case .emitThenFail(let error):
             onActionReady(ActionStep(op: "click", x: 1, y: 1))
+            throw error
+        case .emitIgnoreThenFail(let flag, let error):
+            onIgnoreKnown(flag)
             throw error
         case .succeed(let model):
             return LLMResponseResult(plan: ModelPlanResponse(), latencyMs: 1, modelUsed: model)
@@ -346,5 +365,201 @@ final class AgentCoreResilienceTests: XCTestCase {
         let toolParsed = try AnthropicClient.shared.parseMessagesAPIResponseDetailed(Data(withTool.utf8), modelID: "claude-haiku-5-5")
         XCTAssertFalse(toolParsed.repliedWithoutTool)
         XCTAssertEqual(toolParsed.plan.actions.first?.op, "key")
+    }
+
+    func testNoRetryOrFailoverOnceIgnoreFlagWasEmitted() async {
+        let request = payload()
+        let primary = ScriptedClient([.emitIgnoreThenFail(true, overloaded), .succeed(model: "never")])
+        let backup = ScriptedClient([.succeed(model: "backup-never")])
+        let target = LLMFallbackTarget(
+            label: "OpenAI",
+            client: backup,
+            apiKey: "k",
+            customBaseURL: nil,
+            fastModel: "m",
+            visionModel: "m",
+            deepModel: "m"
+        )
+        let resilient = ResilientLLMClient(primary: primary, primaryLabel: "Anthropic", fallback: target, sleeper: { _ in })
+        let gate = OpenMicActionGate(open: false)
+        do {
+            _ = try await resilient.executePlanStreaming(
+                request,
+                onActionReady: { _ in },
+                onSayDelta: { _ in },
+                onIgnoreKnown: { flag in
+                    if flag { gate.seal() }
+                }
+            )
+            XCTFail("expected error after onIgnoreKnown fired")
+        } catch {
+            XCTAssertEqual(primary.callCount, 1, "must not retry attempt 2 after onIgnoreKnown mutated caller gate")
+            XCTAssertEqual(backup.callCount, 0, "must not failover after onIgnoreKnown mutated caller gate")
+        }
+    }
+
+    func testOpenAIMaxOutputTokensScalesWithEffort() {
+        XCTAssertEqual(OpenAIClient.maxOutputTokens(forEffort: "none"), 4096)
+        XCTAssertEqual(OpenAIClient.maxOutputTokens(forEffort: "low"), 4096)
+        XCTAssertEqual(OpenAIClient.maxOutputTokens(forEffort: "medium"), 8192)
+        XCTAssertEqual(OpenAIClient.maxOutputTokens(forEffort: "high"), 16384)
+        XCTAssertEqual(OpenAIClient.maxOutputTokens(forEffort: "xhigh"), 32000)
+
+        let msg = [ConversationMessage(role: .user, text: "plan")]
+        for (level, expected) in [
+            (ReasoningEffortLevel.lowest, 4096),
+            (.low, 4096),
+            (.medium, 8192),
+            (.high, 16384),
+            (.max, 32000)
+        ] {
+            let req = LLMRequestPayload(
+                systemPrompt: "sys",
+                messages: msg,
+                tier: .vision,
+                modelID: "gpt-6.1-terra",
+                apiKey: "k",
+                reasoningEffort: level
+            )
+            let body = OpenAIClient.shared.buildRequestBody(req)
+            XCTAssertEqual(body["max_output_tokens"] as? Int, expected, level.rawValue)
+        }
+    }
+
+    func testOpenAIStreamErrorsClassifyAsServerStreamError() {
+        var acc = ResponsesStreamAccumulator()
+        let failedEvent = #"{"type":"response.failed","response":{"error":{"code":"server_error","message":"Internal server error"}}}"#
+        XCTAssertThrowsError(
+            try acc.handleEvent(
+                Data(failedEvent.utf8),
+                modelID: "gpt-6-luna",
+                secretKey: "sk-secret",
+                fastMode: false,
+                onActionReady: { _ in },
+                onSayDelta: { _ in }
+            )
+        ) { error in
+            guard case LLMClientError.serverStreamError(let type, let message) = error else {
+                return XCTFail("expected serverStreamError, got \(error)")
+            }
+            XCTAssertEqual(type, "api_error")
+            XCTAssertTrue(message.contains("Internal server error"))
+            XCTAssertTrue(LLMRetryPolicy.isTransient(error))
+            XCTAssertEqual(LLMErrorClassifier.kind(of: error), .serverError)
+        }
+
+        var accOverloaded = ResponsesStreamAccumulator()
+        let overloadedEvent = #"{"type":"response.failed","response":{"error":{"code":"server_error","message":"Upstream overloaded"}}}"#
+        XCTAssertThrowsError(
+            try accOverloaded.handleEvent(
+                Data(overloadedEvent.utf8),
+                modelID: "gpt-6-luna",
+                secretKey: "sk-secret",
+                fastMode: false,
+                onActionReady: { _ in },
+                onSayDelta: { _ in }
+            )
+        ) { error in
+            guard case LLMClientError.serverStreamError(let type, _) = error else {
+                return XCTFail("expected serverStreamError, got \(error)")
+            }
+            XCTAssertEqual(type, "overloaded_error")
+            XCTAssertTrue(LLMRetryPolicy.isTransient(error))
+            XCTAssertEqual(LLMErrorClassifier.kind(of: error), .overloaded)
+        }
+
+        var acc2 = ResponsesStreamAccumulator()
+        let quotaEvent = #"{"type":"error","error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}"#
+        XCTAssertThrowsError(
+            try acc2.handleEvent(
+                Data(quotaEvent.utf8),
+                modelID: "gpt-6-luna",
+                secretKey: "sk-secret",
+                fastMode: false,
+                onActionReady: { _ in },
+                onSayDelta: { _ in }
+            )
+        ) { error in
+            guard case LLMClientError.serverStreamError(let type, _) = error else {
+                return XCTFail("expected serverStreamError, got \(error)")
+            }
+            XCTAssertEqual(type, "billing_error")
+            XCTAssertFalse(LLMRetryPolicy.isTransient(error))
+            XCTAssertEqual(LLMErrorClassifier.kind(of: error), .billing)
+        }
+    }
+
+    func testOpenAIRefusalMappingNonStreamingAndStreaming() throws {
+        // Non-streaming message with refusal content part
+        let partRefusal = #"{"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I cannot assist with that."}]}]}"#
+        XCTAssertThrowsError(try OpenAIClient.shared.parseResponsesAPIResponse(Data(partRefusal.utf8), modelID: "gpt-6-luna")) { error in
+            guard case LLMClientError.refusal(let msg) = error else {
+                return XCTFail("expected refusal, got \(error)")
+            }
+            XCTAssertEqual(msg, "I cannot assist with that.")
+        }
+
+        // Non-streaming top-level refusal output item
+        let itemRefusal = #"{"output":[{"type":"refusal","refusal":"Policy refusal."}]}"#
+        XCTAssertThrowsError(try OpenAIClient.shared.parseResponsesAPIResponse(Data(itemRefusal.utf8), modelID: "gpt-6-luna")) { error in
+            guard case LLMClientError.refusal(let msg) = error else {
+                return XCTFail("expected refusal, got \(error)")
+            }
+            XCTAssertEqual(msg, "Policy refusal.")
+        }
+
+        // Streaming refusal events
+        var acc = ResponsesStreamAccumulator()
+        try acc.handleEvent(
+            Data(#"{"type":"response.refusal.delta","delta":"Sorry, "}"#.utf8),
+            modelID: "gpt-6-luna",
+            secretKey: "k",
+            fastMode: false,
+            onActionReady: { _ in },
+            onSayDelta: { _ in }
+        )
+        try acc.handleEvent(
+            Data(#"{"type":"response.refusal.done","refusal":"Sorry, I cannot do that."}"#.utf8),
+            modelID: "gpt-6-luna",
+            secretKey: "k",
+            fastMode: false,
+            onActionReady: { _ in },
+            onSayDelta: { _ in }
+        )
+        try acc.handleEvent(
+            Data(#"{"type":"response.completed","response":{"id":"resp_1","output":[]}}"#.utf8),
+            modelID: "gpt-6-luna",
+            secretKey: "k",
+            fastMode: false,
+            onActionReady: { _ in },
+            onSayDelta: { _ in }
+        )
+        XCTAssertThrowsError(try acc.finalize(using: OpenAIClient.shared, modelID: "gpt-6-luna", fastMode: false)) { error in
+            guard case LLMClientError.refusal(let msg) = error else {
+                return XCTFail("expected refusal, got \(error)")
+            }
+            XCTAssertEqual(msg, "Sorry, I cannot do that.")
+        }
+    }
+
+    func testCustomOpenAIStreamErrorClassification() throws {
+        let rateLimitRoot: [String: Any] = ["error": ["code": 429, "message": "Rate limit exceeded"]]
+        let rateErr = try XCTUnwrap(CustomOpenAIClient.parseStreamError(from: rateLimitRoot, secretKey: "k"))
+        guard case LLMClientError.serverStreamError(let rateType, _) = rateErr else {
+            return XCTFail("expected serverStreamError")
+        }
+        XCTAssertEqual(rateType, "rate_limit_error")
+        XCTAssertTrue(LLMRetryPolicy.isTransient(rateErr))
+        XCTAssertEqual(LLMErrorClassifier.kind(of: rateErr), .rateLimited)
+
+        let billingRoot: [String: Any] = ["error": ["code": 402, "message": "Insufficient credits"]]
+        let billingErr = try XCTUnwrap(CustomOpenAIClient.parseStreamError(from: billingRoot, secretKey: "k"))
+        XCTAssertFalse(LLMRetryPolicy.isTransient(billingErr))
+        XCTAssertEqual(LLMErrorClassifier.kind(of: billingErr), .billing)
+
+        let overloadedRoot: [String: Any] = ["error": ["code": 503, "message": "Provider overloaded"]]
+        let overloadedErr = try XCTUnwrap(CustomOpenAIClient.parseStreamError(from: overloadedRoot, secretKey: "k"))
+        XCTAssertTrue(LLMRetryPolicy.isTransient(overloadedErr))
+        XCTAssertEqual(LLMErrorClassifier.kind(of: overloadedErr), .overloaded)
     }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import JarvisCore
@@ -69,6 +70,35 @@ final class AgentCoreFileTests: XCTestCase {
         XCTAssertTrue(binary.text.contains("not text"))
     }
 
+    func testRejectsNonRegularFilesWebArchivesAndDisguisedHTML() throws {
+        // Character devices must be rejected before opening or reading.
+        let devZero = FileTools.readFile(atPath: "/dev/zero")
+        XCTAssertFalse(devZero.ok)
+        XCTAssertTrue(devZero.text.lowercased().contains("regular"), devZero.text)
+
+        let devNull = FileTools.readFile(atPath: "/dev/null")
+        XCTAssertFalse(devNull.ok)
+        XCTAssertTrue(devNull.text.lowercased().contains("regular"), devNull.text)
+
+        // Named pipes (FIFOs) must be rejected before opening so readFile can never hang.
+        let fifoURL = tempDir.appendingPathComponent("pipe.txt")
+        XCTAssertEqual(Darwin.mkfifo(fifoURL.path, 0o600), 0)
+        let fifoResult = FileTools.readFile(atPath: fifoURL.path)
+        XCTAssertFalse(fifoResult.ok)
+        XCTAssertTrue(fifoResult.text.lowercased().contains("regular"), fifoResult.text)
+
+        // .webarchive files are explicitly rejected even if their contents look like plain text/XML.
+        let archive = try write("saved.webarchive", "<html><body>hello</body></html>")
+        let archiveResult = FileTools.readFile(atPath: archive)
+        XCTAssertFalse(archiveResult.ok)
+        XCTAssertTrue(archiveResult.text.lowercased().contains("web archive"), archiveResult.text)
+
+        // HTML renamed to .rtf must not be sniffed as HTML via WebKit.
+        let fakeRTF = try write("disguised.rtf", "<html><body><img src='http://127.0.0.1/ssrf'>hi</body></html>")
+        let fakeRTFResult = FileTools.readFile(atPath: fakeRTF)
+        XCTAssertFalse(fakeRTFResult.ok)
+    }
+
     // MARK: - Credentials and settings are never readable
 
     func testCredentialStoresAreBlockedEvenThroughASymlink() throws {
@@ -80,15 +110,41 @@ final class AgentCoreFileTests: XCTestCase {
             "\(home)/project/.env",
             "\(home)/project/.env.production",
             "\(home)/Library/Application Support/Benson/settings.json",
+            "\(home)/Library/Application Support/Jarvis/memory.md",
+            "\(home)/Library/Application Support/Jarvis/shortcuts.json",
             "\(home)/Library/Application Support/Google/Chrome/Default/Login Data",
+            "\(home)/Library/Application Support/Arc/User Data/Default/Cookies",
+            "\(home)/Library/Application Support/Microsoft Edge/Default/Login Data",
+            "\(home)/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite",
+            "\(home)/.zsh_history",
+            "\(home)/.bash_history",
+            "\(home)/.config/gh/hosts.yml",
+            "\(home)/.pypirc",
+            "\(home)/.cargo/credentials",
+            "\(home)/.cargo/credentials.toml",
             "\(home)/Downloads/server.pem",
             "\(home)/vault.kdbx"
         ] {
             XCTAssertNotNil(FileTools.readBlockReason(forResolvedPath: path), path)
             XCTAssertEqual(SafetyGate.evaluateRisk(for: ActionStep(op: "read_file", path: path))?.hardBlocked, true, path)
         }
+        // Shell commands targeting synced sensitive paths are also hard-blocked by SafetyGate.
+        for cmd in [
+            "cat ~/Library/Application\\ Support/Jarvis/memory.md",
+            "cat ~/.zsh_history",
+            "cat ~/.bash_history",
+            "cat ~/.config/gh/hosts.yml",
+            "cat ~/.pypirc",
+            "cat ~/.cargo/credentials.toml",
+            "ls ~/Library/Application\\ Support/Arc/",
+            "ls ~/Library/Application\\ Support/Microsoft\\ Edge/",
+            "ls ~/Library/Group\\ Containers/"
+        ] {
+            XCTAssertEqual(SafetyGate.evaluateRisk(for: ActionStep(op: "shell", command: cmd))?.hardBlocked, true, cmd)
+        }
         XCTAssertNil(FileTools.readBlockReason(forResolvedPath: "\(home)/Documents/resume.pdf"))
         XCTAssertNil(FileTools.readBlockReason(forResolvedPath: "\(home)/Desktop/environment notes.txt"))
+        XCTAssertNil(FileTools.readBlockReason(forResolvedPath: "\(home)/.config/ghostty/config"))
 
         // A harmless-looking link that points into a key folder is judged by where it leads.
         let secretDir = tempDir.appendingPathComponent(".ssh")

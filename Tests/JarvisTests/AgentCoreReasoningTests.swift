@@ -70,12 +70,30 @@ final class AgentCoreReasoningTests: XCTestCase {
     }
 
     func testStuckTurnsSwitchToAutoWithRoomForThinking() {
-        var messages = [ConversationMessage(role: .user, text: "USER COMMAND: fix it")]
+        var messages = [
+            ConversationMessage(role: .user, text: "USER COMMAND: fix it"),
+            ConversationMessage(role: .assistant, text: "Ran: click"),
+            ConversationMessage(role: .user, text: "OBSERVATION: still open")
+        ]
         TurnReasoningPolicy.applyEffortMarker(to: &messages, base: "low", desired: "medium")
         let body = AnthropicClient.shared.buildRequestBody(payload(messages, effort: .medium, auto: true, base: "low"))
         XCTAssertEqual(toolChoiceType(body), "auto")
         XCTAssertEqual(effort(body), "low", "the top-level value stays at the session's base level")
         XCTAssertEqual(body["max_tokens"] as? Int, 8192, "thinking counts toward max_tokens")
+    }
+
+    func testFirstTurnEffortMarkerAppliesToTopLevelWithoutSystemMessage() throws {
+        var messages = [ConversationMessage(role: .user, text: "USER COMMAND: fix it")]
+        TurnReasoningPolicy.applyEffortMarker(to: &messages, base: "low", desired: "medium")
+        let reqPayload = payload(messages, effort: .medium, auto: true, base: "low")
+        XCTAssertFalse(AnthropicClient.usesPerMessageEffort(reqPayload))
+        let body = AnthropicClient.shared.buildRequestBody(reqPayload)
+        let api = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        XCTAssertEqual(api.map { $0["role"] as? String }, ["user"])
+        XCTAssertEqual(effort(body), "medium")
+        XCTAssertEqual(toolChoiceType(body), "auto")
+        XCTAssertEqual(body["max_tokens"] as? Int, 8192)
+        XCTAssertNil(AnthropicClient.betaHeaderValue(forBody: body))
     }
 
     func testConfiguredMediumOrHigherEffortGetsThinkingFromTheFirstTurn() {
@@ -144,15 +162,16 @@ final class AgentCoreReasoningTests: XCTestCase {
         TurnReasoningPolicy.applyEffortMarker(to: &messages, base: "low", desired: "high")
         let body = AnthropicClient.shared.buildRequestBody(payload(messages, effort: .high, auto: true, base: "low"))
         let api = try XCTUnwrap(body["messages"] as? [[String: Any]])
-        XCTAssertEqual(api.map { $0["role"] as? String }, ["user", "assistant", "user", "system"])
-        let system = try XCTUnwrap(api.last)
+        // Mid-conversation system effort message is placed before the user turn so messages start and end with user.
+        XCTAssertEqual(api.map { $0["role"] as? String }, ["user", "assistant", "system", "user"])
+        let system = try XCTUnwrap(api[2])
         XCTAssertEqual((system["content"] as? [Any])?.count, 0, "an effort-only system message has empty content")
         XCTAssertEqual((system["output_config"] as? [String: String])?["effort"], "high")
         XCTAssertEqual(effort(body), "low")
         XCTAssertEqual(body["max_tokens"] as? Int, 16384, "sized for the level in effect, not the base")
         XCTAssertEqual(AnthropicClient.betaHeaderValue(forBody: body), "mid-conversation-output-config-2026-07-01")
         // The cache breakpoint stays on the last user message.
-        let lastUser = try XCTUnwrap(api[2]["content"] as? [[String: Any]])
+        let lastUser = try XCTUnwrap(api[3]["content"] as? [[String: Any]])
         XCTAssertNotNil(lastUser.last?["cache_control"])
     }
 
@@ -197,7 +216,11 @@ final class AgentCoreReasoningTests: XCTestCase {
     }
 
     func testPerMessageEffortFallsBackToTopLevelWhenUnavailable() throws {
-        var messages = [ConversationMessage(role: .user, text: "turn 1")]
+        var messages = [
+            ConversationMessage(role: .user, text: "turn 1"),
+            ConversationMessage(role: .assistant, text: "Ran: click"),
+            ConversationMessage(role: .user, text: "turn 2")
+        ]
         TurnReasoningPolicy.applyEffortMarker(to: &messages, base: "low", desired: "medium")
         let boosted = payload(messages, effort: .medium, auto: true, base: "low")
         XCTAssertTrue(AnthropicClient.usesPerMessageEffort(boosted))
@@ -207,7 +230,7 @@ final class AgentCoreReasoningTests: XCTestCase {
         XCTAssertFalse(AnthropicClient.usesPerMessageEffort(boosted))
         let body = AnthropicClient.shared.buildRequestBody(boosted)
         let api = try XCTUnwrap(body["messages"] as? [[String: Any]])
-        XCTAssertEqual(api.map { $0["role"] as? String }, ["user"])
+        XCTAssertEqual(api.map { $0["role"] as? String }, ["user", "assistant", "user"])
         XCTAssertEqual(effort(body), "medium")
         XCTAssertNil(AnthropicClient.betaHeaderValue(forBody: body))
 
@@ -238,17 +261,21 @@ final class AgentCoreReasoningTests: XCTestCase {
 
         // 2. Per-message effort rejected: retry with the level as the top-level value.
         tried = []
-        var messages = [ConversationMessage(role: .user, text: "hi")]
+        var messages = [
+            ConversationMessage(role: .user, text: "turn 1"),
+            ConversationMessage(role: .assistant, text: "Ran: click"),
+            ConversationMessage(role: .user, text: "turn 2")
+        ]
         TurnReasoningPolicy.applyEffortMarker(to: &messages, base: "low", desired: "medium")
         let boosted = payload(messages, effort: .medium, auto: true, base: "low")
-        let extraInputs = #"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.output_config: Extra inputs are not permitted"}}"#
+        let extraInputs = #"{"type":"error","error":{"type":"invalid_request_error","message":"messages.2.output_config: Extra inputs are not permitted"}}"#
         guard case .retry(let plainOptions) = client.nextFallback(after: extraInputs, payload: boosted, options: .init(), tried: &tried) else {
             return XCTFail("expected a retry without per-message effort")
         }
         XCTAssertFalse(plainOptions.perMessageEffort)
         let retryBody = client.buildRequestBody(boosted, options: plainOptions)
         XCTAssertEqual(effort(retryBody), "medium")
-        XCTAssertEqual((retryBody["messages"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((retryBody["messages"] as? [[String: Any]])?.count, 3)
 
         // 3. `max` rejected: retry at `high`. Then nothing is left to try.
         tried = []
@@ -259,6 +286,50 @@ final class AgentCoreReasoningTests: XCTestCase {
         XCTAssertEqual(highOptions.effortOverride, "high")
         if case .retry = client.nextFallback(after: "{}", payload: maxed, options: highOptions, tried: &tried) {
             XCTFail("no further fallback should remain")
+        }
+    }
+
+    func testForcedToolThinkingFallbackAndMaxBeforeDroppingPerMessageEffort() {
+        let client = AnthropicClient.shared
+        let thinkingRejects = [
+            "Thinking may not be enabled when tool_choice forces tool use.",
+            "tool_choice cannot be used with adaptive thinking",
+            "tool_choice is incompatible with thinking",
+            "only auto tool_choice is allowed",
+            "tool_choice type tool is unsupported"
+        ]
+        for msg in thinkingRejects {
+            XCTAssertTrue(AnthropicClient.bodyRejectsForcedToolChoice(msg), msg)
+        }
+
+        // Max marker steps down to high BEFORE dropping perMessageEffort.
+        var maxMsgs = [
+            ConversationMessage(role: .user, text: "turn 1"),
+            ConversationMessage(role: .assistant, text: "Ran: click"),
+            ConversationMessage(role: .user, text: "turn 2")
+        ]
+        TurnReasoningPolicy.applyEffortMarker(to: &maxMsgs, base: "low", desired: "max")
+        let maxBoosted = payload(maxMsgs, effort: .max, auto: true, base: "low")
+        var tried: Set<String> = []
+        let outputConfigErr = #"{"error":{"type":"invalid_request_error","message":"output_config effort max is not available"}}"#
+        guard case .retry(let step1) = client.nextFallback(after: outputConfigErr, payload: maxBoosted, options: .init(), tried: &tried) else {
+            return XCTFail("expected max -> high retry first")
+        }
+        XCTAssertEqual(step1.effortOverride, "high")
+        XCTAssertTrue(step1.perMessageEffort)
+
+        // Unrelated 400 body must NOT drop perMessageEffort and poison the global flag.
+        var medMsgs = [
+            ConversationMessage(role: .user, text: "turn 1"),
+            ConversationMessage(role: .assistant, text: "Ran: click"),
+            ConversationMessage(role: .user, text: "turn 2")
+        ]
+        TurnReasoningPolicy.applyEffortMarker(to: &medMsgs, base: "low", desired: "medium")
+        let medBoosted = payload(medMsgs, effort: .medium, auto: true, base: "low")
+        tried = []
+        let unrelatedErr = #"{"error":{"type":"invalid_request_error","message":"image exceeds 5 MB maximum"}}"#
+        if case .retry = client.nextFallback(after: unrelatedErr, payload: medBoosted, options: .init(), tried: &tried) {
+            XCTFail("unrelated 400 should not drop perMessageEffort")
         }
     }
 
@@ -348,6 +419,7 @@ final class AgentCoreServerSearchTests: XCTestCase {
         """#
         let parsed = try AnthropicClient.shared.parseMessagesAPIResponseDetailed(Data(withPlan.utf8), modelID: "claude-haiku-5-5")
         XCTAssertFalse(parsed.repliedWithoutTool)
+        XCTAssertEqual(parsed.serverWebSearches, 1)
         XCTAssertEqual(parsed.plan.say, "It is 41 F and cloudy in New York.")
         // One search adds its published per-search price to the estimate.
         let tokensOnly = JarvisPrompts.estimateCostUSD(modelID: "claude-haiku-5-5", uncachedInput: 6000, cachedRead: 0, output: 120)
@@ -365,6 +437,7 @@ final class AgentCoreServerSearchTests: XCTestCase {
         """#
         let text = try AnthropicClient.shared.parseMessagesAPIResponseDetailed(Data(textAnswer.utf8), modelID: "claude-haiku-5-5")
         XCTAssertTrue(text.repliedWithoutTool)
+        XCTAssertEqual(text.serverWebSearches, 1)
         XCTAssertEqual(text.plan.say, "It is 41 F and cloudy.")
     }
 

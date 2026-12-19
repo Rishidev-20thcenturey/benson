@@ -64,9 +64,15 @@ if [[ ! -x "${OPENSSL}" ]]; then
 fi
 
 # Refuse to write key material anywhere git could pick it up.
-PARENT_DIR="$(dirname "${OUT_DIR}")"
-mkdir -p "${PARENT_DIR}"
-if git -C "${PARENT_DIR}" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+CHECK_DIR="${OUT_DIR}"
+while [[ ! -d "${CHECK_DIR}" ]]; do
+  NEXT_DIR="$(dirname "${CHECK_DIR}")"
+  if [[ "${NEXT_DIR}" == "${CHECK_DIR}" ]]; then
+    break
+  fi
+  CHECK_DIR="${NEXT_DIR}"
+done
+if [[ -d "${CHECK_DIR}" ]] && git -C "${CHECK_DIR}" rev-parse --git-dir > /dev/null 2>&1; then
   echo "error: ${OUT_DIR} is inside a git repository. Choose a directory outside any repository." >&2
   exit 1
 fi

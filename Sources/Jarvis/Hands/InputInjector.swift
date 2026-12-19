@@ -168,15 +168,30 @@ public final class InputInjector: @unchecked Sendable {
         "microsoft teams"
     ]
 
-    /// Returns `true` when inline newline typing inside `frontmostAppName` should emit `Shift+Return`
-    /// instead of raw `Return` so short multiline messages don't prematurely send in chat apps.
-    public nonisolated static func shouldUseShiftReturnForNewline(frontmostAppName: String?) -> Bool {
-        guard let raw = frontmostAppName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+    /// Returns `true` when inline newline typing should emit `Shift+Return` instead of raw `Return`
+    /// so multiline messages do not prematurely send in native or browser-hosted chat and mail apps.
+    public nonisolated static func shouldUseShiftReturnForNewline(
+        frontmostAppName: String?,
+        windowTitle: String? = nil,
+        browserURL: String? = nil,
+        isMessagingContext: Bool = false
+    ) -> Bool {
+        if isMessagingContext { return true }
+        guard let raw = frontmostAppName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
             return false
         }
-        return chatAppsRequiringShiftReturn.contains(raw)
-            || chatAppsRequiringShiftReturn.contains(where: { raw.hasPrefix($0 + " ") })
+        let low = raw.lowercased()
+        if chatAppsRequiringShiftReturn.contains(low)
+            || chatAppsRequiringShiftReturn.contains(where: { low.hasPrefix($0 + " ") }) {
+            return true
+        }
+        guard SafetyGate.isBrowserApp(raw) else { return false }
+        return SafetyGate.isMessagingContext(
+            app: raw,
+            windowTitle: windowTitle ?? "",
+            browserURL: browserURL ?? ""
+        )
     }
     /// Private magic tag stamped on Jarvis's own synthetic CGEvents so our CGEventTap
     /// NEVER lets Jarvis trigger its own Option+Space Notch Bar or Esc kill-switch.
@@ -1174,7 +1189,7 @@ public final class InputInjector: @unchecked Sendable {
         return true
     }
 
-    public func typeText(_ text: String) {
+    public func typeText(_ text: String, isMessagingContext: Bool = false) {
         guard !text.isEmpty else { return }
 
         // Fast pasteboard-preserving Cmd+V path for long safe text (>120 chars) when Secure Input is inactive
@@ -1186,15 +1201,36 @@ public final class InputInjector: @unchecked Sendable {
             return
         }
 
-        // Split on newlines and send real Return (or Shift+Return for short multiline strings in chat apps)
-        // so web editors (X/Draft.js, Slack, Notion) never drop line breaks or prematurely send messages.
+        // Split on newlines and send real Return (or Shift+Return in native or browser-hosted chat/mail apps)
+        // so web editors (X/Draft.js, Slack, WhatsApp Web, Discord Web, Notion) never drop line breaks
+        // or prematurely send messages.
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
-        let useShiftReturn = normalized.count <= Self.inlineTypingMaxLength
-            && lines.count > 1
-            && Self.shouldUseShiftReturnForNewline(
-                frontmostAppName: NSWorkspace.shared.frontmostApplication?.localizedName
-            )
+        let useShiftReturn: Bool
+        if lines.count > 1 {
+            if isMessagingContext {
+                useShiftReturn = true
+            } else {
+                let frontApp = NSWorkspace.shared.frontmostApplication
+                let frontName = frontApp?.localizedName
+                if Self.shouldUseShiftReturnForNewline(frontmostAppName: frontName) {
+                    useShiftReturn = true
+                } else if let frontName,
+                          SafetyGate.isBrowserApp(frontName),
+                          let pid = frontApp?.processIdentifier,
+                          pid > 0 {
+                    let windowTitle = AccessibilityEngine.shared.focusedWindowHint(for: pid)?.title
+                    useShiftReturn = Self.shouldUseShiftReturnForNewline(
+                        frontmostAppName: frontName,
+                        windowTitle: windowTitle
+                    )
+                } else {
+                    useShiftReturn = false
+                }
+            }
+        } else {
+            useShiftReturn = false
+        }
         let src = cachedEventSource ?? CGEventSource(stateID: .hidSystemState)
 
         for (lineIdx, lineSub) in lines.enumerated() {

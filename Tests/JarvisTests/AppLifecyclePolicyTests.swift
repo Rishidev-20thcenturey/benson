@@ -271,6 +271,80 @@ final class AppLifecyclePolicyTests: XCTestCase {
         XCTAssertFalse(report.contains("transfer money"), "Spoken text must never reach a pasted report")
         XCTAssertFalse(report.lowercased().contains("sk-"), "No key material")
     }
+
+    func testReplyInvitesAnswerIgnoresURLQueryStrings() {
+        XCTAssertFalse(ShortAnswerWindow.replyInvitesAnswer("Opened https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        XCTAssertFalse(ShortAnswerWindow.replyInvitesAnswer("Opened http://example.com/search?foo=bar&page=2."))
+        XCTAssertFalse(ShortAnswerWindow.replyInvitesAnswer("See [video](https://youtu.be/abc?t=42) for details."))
+        XCTAssertFalse(ShortAnswerWindow.replyInvitesAnswer("Compare http://a.example?x=1 and https://b.example?y=2."))
+        XCTAssertTrue(ShortAnswerWindow.replyInvitesAnswer("Which one should I open?"))
+        XCTAssertTrue(ShortAnswerWindow.replyInvitesAnswer("Did you mean https://example.com/watch?v=1?"))
+        XCTAssertTrue(ShortAnswerWindow.replyInvitesAnswer("Found https://example.com/?q=benson. Should I open it?"))
+    }
+
+    func testOpenRouterReadinessAndSetupChecks() {
+        XCTAssertEqual(
+            DiagnosticsReport.providerReadinessSummary(
+                providerChoice: .openRouter,
+                hasAnthropicKey: true,
+                hasOpenAIKey: true,
+                hasOpenRouterKey: false,
+                hasCustomKey: false,
+                openRouterModelID: "anthropic/claude-haiku-5.5",
+                customBaseURL: "",
+                customModelID: ""
+            ),
+            "missing key"
+        )
+        XCTAssertEqual(
+            DiagnosticsReport.providerReadinessSummary(
+                providerChoice: .openRouter,
+                hasAnthropicKey: false,
+                hasOpenAIKey: false,
+                hasOpenRouterKey: true,
+                hasCustomKey: false,
+                openRouterModelID: "anthropic/claude-haiku-5.5",
+                customBaseURL: "",
+                customModelID: ""
+            ),
+            "ready (anthropic/claude-haiku-5.5)"
+        )
+        XCTAssertEqual(
+            DiagnosticsReport.providerReadinessSummary(
+                providerChoice: .openRouter,
+                hasAnthropicKey: false,
+                hasOpenAIKey: false,
+                hasOpenRouterKey: true,
+                hasCustomKey: false,
+                openRouterModelID: "   ",
+                customBaseURL: "",
+                customModelID: ""
+            ),
+            "missing model"
+        )
+        XCTAssertTrue(JarvisAppDelegate.needsSetup(
+            providerChoice: .openRouter,
+            hasAnthropicKey: true,
+            hasOpenAIKey: true,
+            hasCustomKey: true,
+            hasOpenRouterKey: false,
+            customBaseURL: "",
+            customModelID: "",
+            hasAccessibility: true,
+            hasScreenRecording: true
+        ))
+        XCTAssertFalse(JarvisAppDelegate.needsSetup(
+            providerChoice: .openRouter,
+            hasAnthropicKey: false,
+            hasOpenAIKey: false,
+            hasCustomKey: false,
+            hasOpenRouterKey: true,
+            customBaseURL: "",
+            customModelID: "",
+            hasAccessibility: true,
+            hasScreenRecording: true
+        ))
+    }
 }
 
 final class OnboardingVoiceStepTests: XCTestCase {

@@ -21,6 +21,7 @@ public enum JarvisMCPServer {
         return trimmed.isEmpty ? fallbackServerVersion : trimmed
     }
     public static let maxStdioLineBytes = 4 * 1024 * 1024
+    public static let stdioRequestTimeoutSeconds: TimeInterval = 45.0
 
     /// Main-thread-safe stdio JSON-RPC 2.0 entry point (called from `JarvisEntry.main()` when `--mcp` is passed).
     /// When invoked on the main thread, reads stdin on a dedicated background queue while pumping `RunLoop.main`
@@ -62,7 +63,8 @@ public enum JarvisMCPServer {
     internal static func processStdio(
         input: FileHandle,
         output: FileHandle,
-        maxLineBytes: Int = maxStdioLineBytes
+        maxLineBytes: Int = maxStdioLineBytes,
+        requestTimeoutSeconds: TimeInterval = stdioRequestTimeoutSeconds
     ) {
         let cap = max(1, maxLineBytes)
         var buffer = Data()
@@ -101,7 +103,7 @@ public enum JarvisMCPServer {
                     buffer.append(contentsOf: segment)
                     let lineData = buffer
                     buffer.removeAll(keepingCapacity: buffer.count <= 65_536)
-                    dispatchStdioLine(lineData, to: output)
+                    dispatchStdioLine(lineData, to: output, timeoutSeconds: requestTimeoutSeconds)
                 } else {
                     offset = chunk.endIndex
                     if discardingOversizedLine {
@@ -119,24 +121,46 @@ public enum JarvisMCPServer {
         }
 
         if !discardingOversizedLine && !buffer.isEmpty {
-            dispatchStdioLine(buffer, to: output)
+            dispatchStdioLine(buffer, to: output, timeoutSeconds: requestTimeoutSeconds)
         }
     }
 
-    private static func dispatchStdioLine(_ lineData: Data, to output: FileHandle) {
+    private static func extractRequestID(from data: Data) -> Any? {
+        guard let req = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return NSNull()
+        }
+        return req["id"]
+    }
+
+    private static func dispatchStdioLine(
+        _ lineData: Data,
+        to output: FileHandle,
+        timeoutSeconds: TimeInterval = stdioRequestTimeoutSeconds
+    ) {
         let trimmed = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let reqData = trimmed.data(using: .utf8) else { return }
 
         let responseBox = SyncResponseBox()
-        let sema = DispatchSemaphore(value: 0)
-        Task.detached {
+        let task = Task.detached {
             let reply = await handleJSONRPCRequest(reqData)
-            responseBox.set(reply)
-            sema.signal()
+            responseBox.complete(with: reply)
         }
-        sema.wait()
+        let outcome = responseBox.wait(timeoutSeconds: timeoutSeconds)
+        if !outcome.completed {
+            task.cancel()
+            if let reqID = extractRequestID(from: reqData),
+               var err = encodeJSONRPCError(
+                   id: reqID,
+                   code: -32000,
+                   message: "Request timed out after \(Int(max(1, timeoutSeconds.rounded()))) seconds"
+               ) {
+                err.append(0x0A)
+                try? output.write(contentsOf: err)
+            }
+            return
+        }
 
-        if var reply = responseBox.get() {
+        if var reply = outcome.data {
             reply.append(0x0A)
             try? output.write(contentsOf: reply)
         }
@@ -247,16 +271,27 @@ public enum JarvisMCPServer {
         return out
     }
 
+    private struct MCPPreferences: Sendable {
+        let enabled: Bool
+        let excludedApps: Set<String>
+        let defaultBackground: Bool
+        let enableShellAndAppleScript: Bool
+    }
+
     private static func desktopContextText(maxElements: Int) -> String {
         let prefs = privacySettings()
-        let snap = AccessibilityEngine.shared.captureFrontmostSnapshot(maxElements: maxElements, excludedAppNames: prefs.excludedApps)
+        let snap = AccessibilityEngine.shared.captureFrontmostSnapshot(
+            maxElements: maxElements,
+            excludedAppNames: prefs.excludedApps,
+            privacyShieldEnabled: prefs.enabled
+        )
         let cursor = InputInjector.shared.currentMouseLocation()
         return "Cursor: (\(Int(cursor.x)), \(Int(cursor.y)))\n" + snap.compactPromptSummary(redactSecrets: prefs.enabled)
     }
 
     // MARK: - Tool Execution (Protected by Privacy Shield + SafetyGate)
 
-    private static func privacySettings() -> (enabled: Bool, excludedApps: Set<String>, defaultBackground: Bool) {
+    private static func privacySettings() -> MCPPreferences {
         let d = UserDefaults.standard
         let enabled = d.object(forKey: "jarvis.enablePrivacyShield") as? Bool ?? true
         let rawApps = d.string(forKey: "jarvis.excludedPrivacyApps") ?? "1Password, Passwords, Keychain Access, Bitwarden, Signal"
@@ -264,7 +299,13 @@ public enum JarvisMCPServer {
             ? Set(rawApps.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
             : Set<String>()
         let bg = d.object(forKey: "jarvis.backgroundMode") as? Bool ?? false
-        return (enabled, excluded, bg)
+        let allowShellAppleScript = d.object(forKey: "jarvis.enableShell") as? Bool ?? true
+        return MCPPreferences(
+            enabled: enabled,
+            excludedApps: excluded,
+            defaultBackground: bg,
+            enableShellAndAppleScript: allowShellAppleScript
+        )
     }
 
     private static func executeTool(name: String, args: [String: Any]) async -> [String: Any] {
@@ -288,7 +329,10 @@ public enum JarvisMCPServer {
                     userExcludedApps: prefs.excludedApps
                 ))
             let windowHint = frontBlocked ? nil : AccessibilityEngine.shared.focusedWindowHint(for: frontPID)
-            let secureRects = frontBlocked ? [] : AccessibilityEngine.shared.captureSecureFieldRects(excludedAppNames: prefs.excludedApps)
+            let secureRects = frontBlocked ? [] : AccessibilityEngine.shared.captureSecureFieldRects(
+                excludedAppNames: prefs.excludedApps,
+                privacyShieldEnabled: prefs.enabled
+            )
             let cursor = InputInjector.shared.currentMouseLocation()
             do {
                 let frame = try await ScreenVisionEngine.shared.captureActiveContext(
@@ -365,7 +409,12 @@ public enum JarvisMCPServer {
                         return textContent("Blocked by Benson SafetyGate: \(hitRisk.reason)", isError: true)
                     }
                 }
-                let res = AccessibilityEngine.shared.press(id: axID, backgroundOnly: bg)
+                let res = AccessibilityEngine.shared.press(
+                    id: axID,
+                    backgroundOnly: bg,
+                    privacyShieldEnabled: prefs.enabled,
+                    excludedAppNames: prefs.excludedApps
+                )
                 return textContent(res.detail, isError: !res.ok)
             }
 
@@ -408,7 +457,10 @@ public enum JarvisMCPServer {
                         return textContent("Blocked by Benson SafetyGate: target app is protected by Privacy Shield", isError: true)
                     }
                     let windowHint = AccessibilityEngine.shared.focusedWindowHint(for: frontPID)
-                    let secureRects = AccessibilityEngine.shared.captureSecureFieldRects(excludedAppNames: prefs.excludedApps)
+                    let secureRects = AccessibilityEngine.shared.captureSecureFieldRects(
+                        excludedAppNames: prefs.excludedApps,
+                        privacyShieldEnabled: prefs.enabled
+                    )
                     if let frame = try? await ScreenVisionEngine.shared.captureActiveContext(
                         preferActiveWindow: false,
                         frontmostPID: frontPID,
@@ -555,7 +607,11 @@ public enum JarvisMCPServer {
             ) {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
-            let r = await SystemToolsEngine.shared.openApp(app, excludedAppNames: prefs.excludedApps)
+            let r = await SystemToolsEngine.shared.openApp(
+                app,
+                excludedAppNames: prefs.excludedApps,
+                privacyShieldEnabled: prefs.enabled
+            )
             return textContent(r.output, isError: !r.ok)
 
         case "benson_open_url", "jarvis_open_url":
@@ -590,7 +646,11 @@ public enum JarvisMCPServer {
                 return textContent("Blocked by Benson SafetyGate: \(risk.reason)", isError: true)
             }
             let bg = (args["background"] as? Bool) ?? prefs.defaultBackground
-            let r = await SystemToolsEngine.shared.openURL(normalizedURL, allowTabReuse: true, activateBrowser: !bg)
+            let r = await SystemToolsEngine.shared.openURL(
+                normalizedURL,
+                allowTabReuse: prefs.enableShellAndAppleScript,
+                activateBrowser: !bg
+            )
             return textContent(r.output, isError: !r.ok)
 
         case "benson_web_search", "jarvis_web_search":
@@ -644,7 +704,7 @@ public enum JarvisMCPServer {
         background: Bool,
         clickCount: Int,
         rightButton: Bool,
-        prefs: (enabled: Bool, excludedApps: Set<String>, defaultBackground: Bool)
+        prefs: MCPPreferences
     ) -> [String: Any] {
         let hit = AccessibilityEngine.shared.hitTestElement(at: pt)
         let front = NSWorkspace.shared.frontmostApplication
@@ -669,7 +729,11 @@ public enum JarvisMCPServer {
         }
 
         if background && !rightButton && clickCount == 1 {
-            let axRes = AccessibilityEngine.shared.backgroundPress(at: pt)
+            let axRes = AccessibilityEngine.shared.backgroundPress(
+                at: pt,
+                privacyShieldEnabled: prefs.enabled,
+                excludedAppNames: prefs.excludedApps
+            )
             if axRes.ok {
                 return textContent(axRes.detail)
             }
@@ -860,15 +924,28 @@ public enum JarvisMCPServer {
 }
 
 private final class SyncResponseBox: @unchecked Sendable {
-    private let lock = NSLock()
+    private let condition = NSCondition()
+    private var completed = false
     private var data: Data?
 
-    func set(_ value: Data?) {
-        lock.withLock { data = value }
+    func complete(with value: Data?) {
+        condition.lock()
+        data = value
+        completed = true
+        condition.broadcast()
+        condition.unlock()
     }
 
-    func get() -> Data? {
-        lock.withLock { data }
+    func wait(timeoutSeconds: TimeInterval) -> (completed: Bool, data: Data?) {
+        let deadline = Date(timeIntervalSinceNow: max(0.01, timeoutSeconds))
+        condition.lock()
+        defer { condition.unlock() }
+        while !completed {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+        return (completed, data)
     }
 }
 

@@ -244,8 +244,58 @@ public enum ShortAnswerWindow {
     private static let deadline = OSAllocatedUnfairLock<CFAbsoluteTime>(initialState: 0)
 
     /// True when a reply reads as a question the user is expected to answer.
+    /// Ignores `?` inside `http://` or `https://` URL query strings.
     public static func replyInvitesAnswer(_ reply: String) -> Bool {
-        reply.contains("?")
+        guard reply.contains("?") else { return false }
+        let stripped = strippingURLsPreservingTrailingQuestionMark(reply)
+        return stripped.contains("?")
+    }
+
+    private static func strippingURLsPreservingTrailingQuestionMark(_ text: String) -> String {
+        let lower = text.lowercased()
+        guard lower.contains("http://") || lower.contains("https://") else { return text }
+        var out = ""
+        out.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let remaining = text[cursor...]
+            let httpRange = remaining.range(of: "http://", options: .caseInsensitive)
+            let httpsRange = remaining.range(of: "https://", options: .caseInsensitive)
+            let nextRange: Range<String.Index>?
+            switch (httpRange, httpsRange) {
+            case let (a?, b?):
+                nextRange = a.lowerBound <= b.lowerBound ? a : b
+            case let (a?, nil):
+                nextRange = a
+            case let (nil, b?):
+                nextRange = b
+            case (nil, nil):
+                nextRange = nil
+            }
+            guard let urlStart = nextRange else {
+                out.append(contentsOf: remaining)
+                break
+            }
+            out.append(contentsOf: text[cursor..<urlStart.lowerBound])
+            var urlEnd = urlStart.upperBound
+            while urlEnd < text.endIndex {
+                let ch = text[urlEnd]
+                if ch.isWhitespace || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'" {
+                    break
+                }
+                urlEnd = text.index(after: urlEnd)
+            }
+            while urlEnd > urlStart.upperBound {
+                let prev = text.index(before: urlEnd)
+                if text[prev] == "?" {
+                    urlEnd = prev
+                } else {
+                    break
+                }
+            }
+            cursor = urlEnd
+        }
+        return out
     }
 
     public static func open(forSeconds seconds: Double, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {

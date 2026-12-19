@@ -18,6 +18,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private var updateCheckTask: Task<Void, Never>?
     private var lockObservers: [NSObjectProtocol] = []
     private var wasListeningBeforeLock = false
+    private var unlockResumeRetryTask: Task<Void, Never>?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let state = AppState.shared
@@ -123,6 +124,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
                 hasAnthropicKey: state.hasAnthropicKey,
                 hasOpenAIKey: state.hasOpenAIKey,
                 hasCustomKey: state.hasCustomKey,
+                hasOpenRouterKey: state.hasOpenRouterKey,
                 customBaseURL: state.customBaseURL,
                 customModelID: state.customModelID,
                 hasAccessibility: state.permissions.accessibility,
@@ -447,6 +449,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         hasAnthropicKey: Bool,
         hasOpenAIKey: Bool,
         hasCustomKey: Bool,
+        hasOpenRouterKey: Bool = false,
         customBaseURL: String,
         customModelID: String,
         hasAccessibility: Bool,
@@ -460,7 +463,9 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
             return CustomOpenAIClient.isLocalEndpoint(endpoint)
         }()
-        let hasConfiguredProvider = hasAnthropicKey || hasOpenAIKey || hasCustomKey || hasLocalCustomEndpoint
+        let hasConfiguredProvider = providerChoice == .openRouter
+            ? hasOpenRouterKey
+            : hasAnthropicKey || hasOpenAIKey || hasCustomKey || hasLocalCustomEndpoint
         return !hasConfiguredProvider || !hasAccessibility || !hasScreenRecording
     }
 
@@ -728,16 +733,18 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
 
         observe(distributed, Notification.Name("com.apple.screenIsLocked")) { $0.pauseListeningForLock(reason: "screen locked") }
-        observe(distributed, Notification.Name("com.apple.screenIsUnlocked")) { $0.resumeListeningAfterLock() }
+        observe(distributed, Notification.Name("com.apple.screenIsUnlocked")) { $0.resumeListeningAfterLock(retryIfStillLocked: true) }
         observe(workspace, NSWorkspace.screensDidSleepNotification) { $0.pauseListeningForLock(reason: "display asleep") }
-        observe(workspace, NSWorkspace.screensDidWakeNotification) { $0.resumeListeningAfterLock() }
+        observe(workspace, NSWorkspace.screensDidWakeNotification) { $0.resumeListeningAfterLock(retryIfStillLocked: false) }
         observe(workspace, NSWorkspace.sessionDidResignActiveNotification) { $0.pauseListeningForLock(reason: "user switched") }
-        observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.resumeListeningAfterLock() }
+        observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.resumeListeningAfterLock(retryIfStillLocked: true) }
         observe(local, Notification.Name.NSProcessInfoPowerStateDidChange) { $0.handlePowerStateChanged() }
         observe(local, ProcessInfo.thermalStateDidChangeNotification) { $0.handlePowerStateChanged() }
     }
 
     private func pauseListeningForLock(reason: String) {
+        unlockResumeRetryTask?.cancel()
+        unlockResumeRetryTask = nil
         let state = AppState.shared
         guard state.pauseListeningWhenLocked, !state.isListeningPausedForLock else { return }
         wasListeningBeforeLock = WakeAndSTTManager.shared.isRunning
@@ -751,11 +758,42 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         state.appendLog("Listening paused (\(reason))")
     }
 
-    private func resumeListeningAfterLock() {
+    private func resumeListeningAfterLock(retryIfStillLocked: Bool = false) {
+        unlockResumeRetryTask?.cancel()
+        unlockResumeRetryTask = nil
         let state = AppState.shared
         guard state.isListeningPausedForLock else { return }
         // The display can wake while the screen is still locked; stay paused until it is unlocked.
-        if Self.isScreenLocked() { return }
+        if Self.isScreenLocked() {
+            if retryIfStillLocked {
+                // `com.apple.screenIsUnlocked` can arrive slightly before CGSession clears the lock flag.
+                // Retry at 250 ms and 1.0 s so listening reliably resumes after unlock.
+                unlockResumeRetryTask = Task { @MainActor [weak self] in
+                    let retryDelaysNs: [UInt64] = [250_000_000, 750_000_000]
+                    for delayNs in retryDelaysNs {
+                        try? await Task.sleep(nanoseconds: delayNs)
+                        guard !Task.isCancelled, let self else { return }
+                        guard AppState.shared.isListeningPausedForLock else {
+                            self.unlockResumeRetryTask = nil
+                            return
+                        }
+                        if !Self.isScreenLocked() {
+                            self.unlockResumeRetryTask = nil
+                            self.finishResumingListeningAfterLock()
+                            return
+                        }
+                    }
+                    self?.unlockResumeRetryTask = nil
+                }
+            }
+            return
+        }
+        finishResumingListeningAfterLock()
+    }
+
+    private func finishResumingListeningAfterLock() {
+        let state = AppState.shared
+        guard state.isListeningPausedForLock else { return }
         state.isListeningPausedForLock = false
         if wasListeningBeforeLock && state.isWakeListeningEnabled && !WakeAndSTTManager.shared.isRunning {
             WakeAndSTTManager.shared.startListening()
@@ -936,6 +974,8 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         memTimer = nil
         parakeetUnloadTask?.cancel()
         updateCheckTask?.cancel()
+        unlockResumeRetryTask?.cancel()
+        unlockResumeRetryTask = nil
         DarianTTSPlayer.shared.stop()
         LocalWatcherManager.shared.cancelAll(silent: true)
         GuideModeController.shared.stop(completed: false)

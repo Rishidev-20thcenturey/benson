@@ -8,6 +8,7 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
     case auto = "auto"
     case anthropic = "anthropic"
     case openAI = "openai"
+    case openRouter = "openrouter"
     case custom = "custom"
 
     public var id: String { rawValue }
@@ -17,6 +18,7 @@ public enum LLMProviderChoice: String, CaseIterable, Identifiable, Codable, Send
         case .auto: return "Auto"
         case .anthropic: return "Anthropic"
         case .openAI: return "OpenAI"
+        case .openRouter: return "OpenRouter"
         case .custom: return "Custom"
         }
     }
@@ -449,6 +451,9 @@ public final class AppState: ObservableObject {
     }
     /// When the open-mic window (follow-ups without the wake word) closes on its own; nil while dormant.
     @Published public var openSessionDeadline: Date? = nil
+    /// Total duration of the current open-mic window, captured when the deadline is set so
+    /// toggling Low Power Mode mid-countdown does not make the indicator bar jump.
+    public var openSessionDuration: Double = Double(VoiceLexicon.active.endpoint.openSessionIdleSeconds)
     /// Set while the microphone cannot be started, so the failure is visible instead of only logged.
     @Published public var micFailureNote: String? = nil
     /// Plain-language summary of the most recent failure, shown in the menu-bar tooltip.
@@ -768,6 +773,9 @@ public final class AppState: ObservableObject {
     @Published public var anthropicDeepModel: String {
         didSet { UserDefaults.standard.set(anthropicDeepModel, forKey: "jarvis.anthropic.deep") }
     }
+    @Published public var openRouterModelID: String {
+        didSet { UserDefaults.standard.set(openRouterModelID, forKey: "jarvis.openRouter.modelID") }
+    }
     @Published public var customBaseURL: String {
         didSet { UserDefaults.standard.set(customBaseURL, forKey: "jarvis.custom.baseURL") }
     }
@@ -782,6 +790,7 @@ public final class AppState: ObservableObject {
     @Published public var hasOpenAIKey: Bool = false
     @Published public var hasAnthropicKey: Bool = false
     @Published public var hasCustomKey: Bool = false
+    @Published public var hasOpenRouterKey: Bool = false
     @Published public var hasJevKey: Bool = false
     @Published public var hasGeminiDecisionKey: Bool = false
     @Published public var hasGroqKey: Bool = false
@@ -853,6 +862,7 @@ public final class AppState: ObservableObject {
         self.openAIDeepModel = "gpt-6-luna"
         self.anthropicFastModel = "claude-haiku-5-5"
         self.anthropicDeepModel = "claude-haiku-5-5"
+        self.openRouterModelID = defaults.string(forKey: "jarvis.openRouter.modelID") ?? OpenRouterCatalog.defaultModel
         self.customBaseURL = defaults.string(forKey: "jarvis.custom.baseURL") ?? "https://openrouter.ai/api/v1"
         self.customModelID = defaults.string(forKey: "jarvis.custom.modelID") ?? "anthropic/claude-haiku-5-5"
         self.customCoordinateSpace = ModelCoordinateSpace(rawValue: defaults.string(forKey: "jarvis.custom.coordinateSpace") ?? "") ?? .auto
@@ -913,11 +923,14 @@ public final class AppState: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 self.errorPillLabel = nil
                 self.errorPillTask = nil
+                if self.phase == .error {
+                    self.phase = .sleeping
+                }
                 StatusPillController.shared.syncNow(appState: self)
             }
         } else if old == .error || errorPillLabel != nil {
-            // Any new activity replaces the error state.
-            if phase != .sleeping || old != .error {
+            // Any new activity or manual error dismissal replaces the error state.
+            if phase != .sleeping || old != .error || errorPillLabel == nil {
                 errorPillTask?.cancel()
                 errorPillTask = nil
                 errorPillLabel = nil
@@ -998,6 +1011,7 @@ public final class AppState: ObservableObject {
         hasOpenAIKey = KeychainStore.exists(.openAI)
         hasAnthropicKey = KeychainStore.exists(.anthropic)
         hasCustomKey = KeychainStore.exists(.custom)
+        hasOpenRouterKey = KeychainStore.exists(.openRouter)
         hasJevKey = KeychainStore.exists(.jev)
         hasGeminiDecisionKey = KeychainStore.exists(.geminiDecision)
         hasGroqKey = KeychainStore.exists(.groq)
@@ -1214,6 +1228,7 @@ public final class AppState: ObservableObject {
                 self.replyAvoidRect = nil
                 self.replyActionLabel = nil
                 self.replyAction = nil
+                ShortAnswerWindow.close()
             }
         }
     }
@@ -1349,6 +1364,7 @@ public final class AppState: ObservableObject {
         anchor: CGPoint? = nil,
         avoidRect: CGRect? = nil,
         actionLabel: String? = nil,
+        isError: Bool = false,
         action: (@MainActor () -> Void)? = nil
     ) {
         let rawTrimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1359,7 +1375,8 @@ public final class AppState: ObservableObject {
         var resolvedActionLabel = actionLabel
         var resolvedAction = action
         var minimumSeconds: Double = 0
-        let friendly = ErrorPresenter.present(rawReply: rawTrimmed, provider: providerChoice)
+        let friendly = isError ? nil : ErrorPresenter.present(rawReply: rawTrimmed, provider: providerChoice)
+        let isErrorReply = isError || friendly != nil
         if let friendly {
             spokenText = friendly.message
             recordError(friendly.message)
@@ -1369,12 +1386,18 @@ public final class AppState: ObservableObject {
                 resolvedAction = { ErrorPresenter.perform(target) }
             }
             minimumSeconds = 9.0
-        } else if phase == .error {
+        } else if isError || phase == .error {
             recordError(rawTrimmed)
+            if isError {
+                minimumSeconds = resolvedAction != nil ? 9.0 : 6.5
+                if phase == .error && errorPillLabel == nil {
+                    errorPillLabel = "Error"
+                }
+            }
         }
         // Errors and questions show what was heard, so a mis-hearing is obvious.
         let invitesAnswer = ShortAnswerWindow.replyInvitesAnswer(spokenText)
-        let trimmed = (friendly != nil || invitesAnswer)
+        let trimmed = (isErrorReply || invitesAnswer)
             ? Self.replyWithHeardLine(spokenText, heard: recentHeardCommand())
             : spokenText
 
@@ -1399,10 +1422,10 @@ public final class AppState: ObservableObject {
         } else {
             DarianTTSPlayer.shared.endStreamingReplySilently()
             // With no spoken voice, VoiceOver users still need to hear the reply.
-            AccessibilityAnnouncer.announce(spokenText, highPriority: friendly != nil)
+            AccessibilityAnnouncer.announce(spokenText, highPriority: isErrorReply)
         }
         // While Benson's own question is on screen, a one-word answer is an answer, not noise.
-        if invitesAnswer, friendly == nil {
+        if invitesAnswer, !isErrorReply {
             ShortAnswerWindow.open(forSeconds: max(seconds ?? 20.0, 12.0))
         } else {
             ShortAnswerWindow.close()

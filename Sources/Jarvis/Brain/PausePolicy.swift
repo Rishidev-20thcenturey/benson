@@ -27,18 +27,47 @@ public enum PausePolicy {
         "continue where you left off"
     ]
 
-    /// True for a bare "continue" style command (optionally with the wake word or a polite filler).
-    public static func isResumeCommand(_ raw: String, wakeWord: String = "") -> Bool {
-        let fillers: Set<String> = ["ok", "okay", "please", "now", "yes", "yeah", "alright", "hey", "so", "and", "then", "benson", "jarvis"]
-        let wake = wakeWord.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        let tokens = raw
+    private static func tokenize(_ raw: String) -> [String] {
+        raw
             .replacingOccurrences(of: "\u{2019}", with: "'")
             .lowercased()
             .split { !$0.isLetter && !$0.isNumber && $0 != "'" }
             .map(String.init)
-            .filter { !fillers.contains($0) && $0 != wake }
-        guard !tokens.isEmpty, tokens.count <= 7 else { return false }
-        return resumePhrases.contains(tokens.joined(separator: " "))
+    }
+
+    private static func removingSubsequence(_ sub: [String], from tokens: [String]) -> [String] {
+        guard !sub.isEmpty, tokens.count >= sub.count else { return tokens }
+        var out: [String] = []
+        out.reserveCapacity(tokens.count)
+        var i = 0
+        while i < tokens.count {
+            if i + sub.count <= tokens.count, Array(tokens[i..<(i + sub.count)]) == sub {
+                i += sub.count
+            } else {
+                out.append(tokens[i])
+                i += 1
+            }
+        }
+        return out
+    }
+
+    /// True for a bare "continue" style command (optionally with the wake word or a polite filler).
+    public static func isResumeCommand(_ raw: String, wakeWord: String = "") -> Bool {
+        let fillers: Set<String> = ["ok", "okay", "please", "now", "yes", "yeah", "alright", "hey", "so", "and", "then", "benson", "jarvis"]
+        let wakeTokens = tokenize(wakeWord)
+        var tokens = removingSubsequence(wakeTokens, from: tokenize(raw))
+            .filter { !fillers.contains($0) }
+        if !tokens.isEmpty, tokens.count <= 7, resumePhrases.contains(tokens.joined(separator: " ")) {
+            return true
+        }
+        let nonFillerWakeTokens = wakeTokens.filter { !fillers.contains($0) }
+        if !nonFillerWakeTokens.isEmpty && nonFillerWakeTokens != wakeTokens {
+            tokens = removingSubsequence(nonFillerWakeTokens, from: tokens)
+            if !tokens.isEmpty, tokens.count <= 7, resumePhrases.contains(tokens.joined(separator: " ")) {
+                return true
+            }
+        }
+        return false
     }
 
     public static func notExecutedLines(for actions: [ActionStep]) -> [String] {

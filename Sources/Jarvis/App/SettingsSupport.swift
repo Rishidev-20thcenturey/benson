@@ -185,6 +185,38 @@ public enum DiagnosticsReport {
         return out.joined(separator: "\n") + "\n"
     }
 
+    /// Pure provider setup/readiness summary for diagnostics (never exposes API keys or private custom URLs).
+    public static func providerReadinessSummary(
+        providerChoice: LLMProviderChoice,
+        hasAnthropicKey: Bool,
+        hasOpenAIKey: Bool,
+        hasOpenRouterKey: Bool,
+        hasCustomKey: Bool,
+        openRouterModelID: String,
+        customBaseURL: String,
+        customModelID: String
+    ) -> String {
+        switch providerChoice {
+        case .anthropic, .auto:
+            return hasAnthropicKey ? "ready" : "missing key"
+        case .openAI:
+            return hasOpenAIKey ? "ready" : "missing key"
+        case .openRouter:
+            if !hasOpenRouterKey { return "missing key" }
+            let model = openRouterModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            return model.isEmpty ? "missing model" : "ready (\(model))"
+        case .custom:
+            let model = customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !model.isEmpty else { return "missing model" }
+            let isLocal = CustomOpenAIClient.resolvedEndpointURL(from: customBaseURL)
+                .map(CustomOpenAIClient.isLocalEndpoint) ?? false
+            if hasCustomKey || isLocal {
+                return isLocal ? "ready (local)" : "ready"
+            }
+            return "missing key"
+        }
+    }
+
     @MainActor
     public static func snapshot(from state: AppState) -> Snapshot {
         func onOff(_ value: Bool) -> String { value ? "on" : "off" }
@@ -193,10 +225,21 @@ public enum DiagnosticsReport {
         let build = (info?["CFBundleVersion"] as? String) ?? "dev"
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let lexicon = VoiceLexicon.active
+        let providerSetup = providerReadinessSummary(
+            providerChoice: state.providerChoice,
+            hasAnthropicKey: state.hasAnthropicKey,
+            hasOpenAIKey: state.hasOpenAIKey,
+            hasOpenRouterKey: state.hasOpenRouterKey,
+            hasCustomKey: state.hasCustomKey,
+            openRouterModelID: state.openRouterModelID,
+            customBaseURL: state.customBaseURL,
+            customModelID: state.customModelID
+        )
 
         // Never the endpoint URL or model ID of a custom provider: both can carry private hostnames.
         let settings: [(String, String)] = [
             ("provider", state.providerChoice.rawValue),
+            ("provider setup", providerSetup),
             ("effort", state.reasoningEffort.rawValue),
             ("wake phrase words", "\(state.wakeWord.split(separator: " ").count)"),
             ("listening", onOff(state.isWakeListeningEnabled)),

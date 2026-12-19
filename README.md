@@ -41,7 +41,7 @@ Benson uses your own key, so you pay the model provider directly for what you us
 - Get an Anthropic key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys). Claude Haiku 5.5 is the recommended model.
 - Rough cost: about a tenth of a cent per step on Haiku 5.5, so most tasks cost less than a cent. That is an estimate from Anthropic's published prices; Benson's menu shows the real running cost.
 - Opening apps and sites, scrolling, tab and window commands, dictation and your own shortcuts run on your Mac and cost nothing.
-- An OpenAI key also works. Local and custom models are experimental.
+- **OpenAI** (`GPT-6 Luna`) and **OpenRouter** also work. For OpenRouter, save your [OpenRouter API key](https://openrouter.ai/settings/keys) and search the live model picker (filtered to models with image input and tool calling; defaults to `anthropic/claude-haiku-5.5`). OpenRouter stores its key and model separately from Custom. Local and custom models are experimental.
 
 ## Five things to try
 
@@ -62,7 +62,7 @@ After each command Benson keeps listening for follow-ups for about a minute, so 
 | To do this | Do this |
 |---|---|
 | Stop Benson right now | Press **Esc twice**, press **Option + Esc**, say **"stop"**, or click the square on the status pill |
-| Take over yourself | Just use the mouse or keyboard |
+| Pause and take over yourself | Move your mouse (pauses Benson with a Resume button; click Resume or say "continue" to carry on) |
 | Approve or refuse a risky action | Click the card, say "confirm" or "cancel", or press **Control + Option + Return** / **Control + Option + Esc** |
 | Undo what it just did | Say **"undo that"** or click the Undo chip |
 | Stop listening | Turn off **Listening** in the Benson menu |
@@ -123,7 +123,7 @@ swift build -c release
 
 ## Under the hood
 
-- **Models (bring your own key):** Tuned for **Anthropic Claude Haiku 5.5** *(strongly recommended for accurate clicking; also works via OpenRouter as `anthropic/claude-haiku-5-5`)*. Also supports **OpenAI GPT-6 Luna** (stateless `store: false`), plus **experimental** custom/local endpoints (**Ollama**, **LM Studio**, **MLX**, **OpenRouter**, plus a 1-click **Vercel DeepSeek 1k/s** preset) under Advanced. Non-Haiku models (especially Gemini via custom OpenAI-compatible endpoints) currently miss clicks more often; Gemini Decision 2 is an optional helper only, not a supported main brain yet. Includes opt-in **Deep Model Escalation** (Sonnet 5.5 / Sol on hard or stuck turns), **OpenAI Fast Mode** (`service_tier: fast`, ~2x token cost), **OpenAI WebSocket Mode (Beta)** (persistent connection with automatic REST fallback), **Speculative Open-Mic Overlap**, a faster static-screen and Turn-1 pipeline, adaptive screenshot resolution (`1024px` routine, `1280px` detail/annotations), and deterministic prompt caching.
+- **Models (bring your own key):** Tuned for **Anthropic Claude Haiku 5.5** *(strongly recommended for accurate clicking)*. Also supports **OpenAI GPT-6 Luna** (stateless `store: false`) and **OpenRouter** (dedicated Keychain key and live searchable vision + tools model picker, defaulting to `anthropic/claude-haiku-5.5`), plus **experimental** custom/local endpoints (**Ollama**, **LM Studio**, **MLX**, **vLLM**, plus a 1-click **Vercel DeepSeek 1k/s** preset) under Advanced. Non-Haiku models (especially Gemini via custom OpenAI-compatible endpoints) currently miss clicks more often; Gemini Decision 2 is an optional helper only, not a supported main brain yet. Includes automatic transient retry and overload failover, opt-in **Deep Model Escalation** (Sonnet 5.5 / Sol on hard or stuck turns), **OpenAI Fast Mode** (`service_tier: fast`, ~2x token cost), **OpenAI WebSocket Mode (Beta)** (persistent connection with automatic REST fallback), **Speculative Open-Mic Overlap**, a faster static-screen and Turn-1 pipeline, adaptive screenshot resolution (`1024px` routine, `1280px` detail/annotations), and deterministic prompt caching.
 - **Local voice ($0):** **Earlybird-29M** streaming recognition is bundled and works with no download. The optional **Parakeet** voice pack runs on the Apple Neural Engine (about 2.5x more accurate on casual speech, with automatic custom vocabulary boosting) and is kept loaded between commands. Built-in **Apple Speech** and optional cloud refine (**OpenAI** `gpt-4o-mini-transcribe` or **Groq** `whisper-large-v3-turbo`) are also available. Includes **Silero VAD** speech detection, opt-in **Smart Turn v3.2** (Beta, ~16 MB CoreML download), opt-in **Voice ID** (`wespeaker_v2`, Beta, macOS 15+, ~8 MB, stores only a ~1 KB local fingerprint and zero raw audio), and opt-in **Speaker Echo Cancellation** (`LocalVQE`, Beta, macOS 14.2+, ~19 MB, cancels loud laptop-speaker media via Core Audio Process Tap).
 - **Who it listens to:** While dormant, only direct address wakes Benson ("Benson, open ...", "Hey Benson"); a mention such as "the Benson team" does not. During the open-mic window a local check drops speech that reads as conversation with someone else. With Voice ID enrolled, open-mic commands, mid-task steering and spoken approvals must match your voice.
 - **Spoken replies (optional, off by default):** The macOS system voice works with no download and speaks sentence by sentence as the reply streams. The standalone [Darian Voice](https://github.com/AustinAWay/Darian-Voice) binaries are an alternative for source builds (not bundled in git; place them in `Resources/Darian/` before running `./scripts/build_app.sh`).
@@ -132,7 +132,7 @@ swift build -c release
 - **Private and secure by default:**
   - Hardened **Local Privacy Shield** excludes password managers and custom blocked apps from ScreenCaptureKit, Accessibility, and OCR, and masks password fields, API keys, JWTs, PEM keys, SSNs, and credit cards locally before upload.
   - API keys are stored only in macOS Keychain.
-  - Hardened OS-level **SafetyGate** blocks credential/system tampering, confirms destructive actions, and includes instant kill-switches (`"STOP"`, `Option + Esc`, `Esc × 2`, or moving your mouse).
+  - Hardened OS-level **SafetyGate** blocks credential/system tampering, confirms destructive actions, pauses with a **Resume** button when you move your mouse, and includes instant hard-stop kill-switches (`"STOP"`, `Option + Esc`, or `Esc × 2`).
   - Listening pauses while the Mac is locked or the display is asleep.
 - **Shared voice data:** Control words, wake and endpoint timings, localized stop/confirm/cancel words (Spanish, French, German, Italian, Portuguese, Dutch) and golden test vectors live in `Resources/Shared/*.json`, so the macOS and Windows apps can load the same data.
 - **Hardened MCP server (`Benson --mcp`):** Drive macOS safely from Claude Code, Cursor, or Codex with `benson_*` tools (legacy `jarvis_*` aliases still accepted), covered by macOS PR CI.

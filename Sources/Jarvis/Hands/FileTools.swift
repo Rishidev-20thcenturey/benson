@@ -30,17 +30,23 @@ public enum FileTools {
 
     public static let defaultResultLimit = 12
     public static let defaultMaxChars = 8000
-    /// Plain-text files larger than this are refused instead of read partially from disk.
+    /// Plain-text and document files larger than this are refused instead of read into memory.
     public static let maxTextFileBytes = 5 * 1024 * 1024
+    /// PDF files larger than this are refused before opening.
+    public static let maxPDFBytes = 25 * 1024 * 1024
 
     // MARK: - Path safety
 
     /// Path fragments that mark credential stores, keys and Benson's own settings.
     private static let blockedPathFragments: [String] = [
         "/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.docker/", "/.azure/", "/.config/gcloud/",
+        "/.config/gh/", "/.zsh_history", "/.bash_history", "/.pypirc", "/.cargo/credentials",
         "/library/keychains/", "/library/cookies/", "/library/application support/google/chrome/",
         "/library/application support/bravesoftware/", "/library/application support/firefox/",
-        "/library/application support/benson/", "/library/preferences/com.kenveroworks.benson",
+        "/library/application support/arc/", "/library/application support/microsoft edge/",
+        "/library/application support/benson/", "/library/application support/jarvis/",
+        "/library/group containers/",
+        "/library/preferences/com.kenveroworks.benson",
         "/library/preferences/com.jarvis.desktop", "/library/mail/", "/library/messages/",
         "/library/safari/", "/library/containers/com.apple.mail/", "/.password-store/"
     ]
@@ -93,10 +99,20 @@ public enum FileTools {
         "php", "sh", "zsh", "sql", "html", "htm", "css", "tex", "srt", "vtt", "plist", "strings"
     ]
 
-    private static let richTextExtensions: Set<String> = ["rtf", "rtfd", "doc", "docx", "odt", "webarchive"]
+    private static let richTextExtensions: Set<String> = ["rtf", "doc", "docx", "odt"]
 
-    /// Reads a file's text: PDF through PDFKit, rich text and Word documents through AppKit, everything else
-    /// as plain text. Returns at most `maxChars` characters.
+    private static func richTextDocumentType(forExtension ext: String) -> NSAttributedString.DocumentType? {
+        switch ext {
+        case "rtf": return .rtf
+        case "doc": return .docFormat
+        case "docx": return .officeOpenXML
+        case "odt": return .openDocument
+        default: return nil
+        }
+    }
+
+    /// Reads a file's text: PDF through PDFKit, rich text and Word documents through AppKit with explicit
+    /// non-WebKit document types, everything else as plain text. Returns at most `maxChars` characters.
     public static func readFile(atPath rawPath: String, maxChars: Int = defaultMaxChars) -> ReadOutcome {
         guard let path = normalizedPath(rawPath) else {
             return ReadOutcome(ok: false, text: "Give an absolute path (or one starting with ~).")
@@ -108,7 +124,14 @@ public enum FileTools {
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
             return ReadOutcome(ok: false, text: "No file at \(path).")
         }
-        if isDirectory.boolValue {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let fileType = attrs[.type] as? FileAttributeType else {
+            return ReadOutcome(ok: false, text: "Could not inspect that file (permission may be needed for this folder).")
+        }
+        if fileType == .typeDirectory || isDirectory.boolValue {
+            guard fileType == .typeDirectory else {
+                return ReadOutcome(ok: false, text: "Blocked: only regular files and folders can be read.")
+            }
             let entries = ((try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [])
                 .filter { !$0.hasPrefix(".") }
                 .sorted()
@@ -117,8 +140,28 @@ public enum FileTools {
             return ReadOutcome(ok: true, text: "FOLDER \(path) (\(entries.count) items):\n\(listed)\(more)")
         }
 
+        // Refuse FIFOs, character/block devices (such as /dev/zero or /dev/urandom), sockets, and symlinks
+        // BEFORE opening or reading the file in any branch.
+        guard fileType == .typeRegular else {
+            return ReadOutcome(ok: false, text: "Blocked: only regular files can be read (special devices, pipes, and sockets are not allowed).")
+        }
+
         let url = URL(fileURLWithPath: path)
         let ext = url.pathExtension.lowercased()
+        if ext == "webarchive" {
+            return ReadOutcome(ok: false, text: "Web archive files (.webarchive) are not supported.")
+        }
+
+        guard let rawSize = (attrs[.size] as? NSNumber)?.int64Value, rawSize >= 0 else {
+            return ReadOutcome(ok: false, text: "Could not determine the size of that file.")
+        }
+        let maxBytes = Int64(ext == "pdf" ? maxPDFBytes : maxTextFileBytes)
+        if rawSize > maxBytes {
+            let sizeMB = max(1, rawSize / (1024 * 1024))
+            let limitMB = maxBytes / (1024 * 1024)
+            return ReadOutcome(ok: false, text: "That file is \(sizeMB) MB, too large to read (limit is \(limitMB) MB).")
+        }
+
         let header: (String, Bool) -> String = { source, truncated in
             "FILE \(path) (\(source)\(truncated ? ", cut off at \(maxChars) characters" : "")):\n"
         }
@@ -130,8 +173,13 @@ public enum FileTools {
             return ReadOutcome(ok: pdf.ok, text: pdf.ok ? header("pdf", pdf.truncated) + pdf.text : pdf.text)
         }
 
-        if richTextExtensions.contains(ext) {
-            guard let attributed = try? NSAttributedString(url: url, options: [:], documentAttributes: nil) else {
+        if richTextExtensions.contains(ext), let docType = richTextDocumentType(forExtension: ext) {
+            guard let data = FileManager.default.contents(atPath: path),
+                  let attributed = try? NSAttributedString(
+                      data: data,
+                      options: [.documentType: docType],
+                      documentAttributes: nil
+                  ) else {
                 return ReadOutcome(ok: false, text: "Could not read that document.")
             }
             let assembled = WindowTextReader.assemble([attributed.string], maxChars: maxChars)
@@ -139,10 +187,6 @@ public enum FileTools {
             return ReadOutcome(ok: true, text: header("document", assembled.truncated) + assembled.text)
         }
 
-        let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? 0
-        if size > maxTextFileBytes {
-            return ReadOutcome(ok: false, text: "That file is \(size / 1024 / 1024) MB, too large to read as text.")
-        }
         guard let data = FileManager.default.contents(atPath: path) else {
             return ReadOutcome(ok: false, text: "Could not read that file (permission may be needed for this folder).")
         }
@@ -251,6 +295,8 @@ private final class SpotlightRun {
     private let limit: Int
     private var continuation: CheckedContinuation<[FileTools.FoundFile], Never>?
     private var observer: NSObjectProtocol?
+    private var timeoutTask: Task<Void, Never>?
+    private var isCancelled = false
 
     init(predicate: NSPredicate, limit: Int) {
         self.limit = limit
@@ -260,29 +306,64 @@ private final class SpotlightRun {
     }
 
     func start(timeoutSeconds: TimeInterval) async -> [FileTools.FoundFile] {
-        await withCheckedContinuation { (cont: CheckedContinuation<[FileTools.FoundFile], Never>) in
-            continuation = cont
-            observer = NotificationCenter.default.addObserver(
-                forName: .NSMetadataQueryDidFinishGathering,
-                object: query,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in self?.finish() }
+        if Task.isCancelled { return [] }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<[FileTools.FoundFile], Never>) in
+                if isCancelled || Task.isCancelled {
+                    cleanupQuery()
+                    cont.resume(returning: [])
+                    return
+                }
+                continuation = cont
+                observer = NotificationCenter.default.addObserver(
+                    forName: .NSMetadataQueryDidFinishGathering,
+                    object: query,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor in self?.finish() }
+                }
+                if !query.start() {
+                    finish()
+                    return
+                }
+                timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(max(0, timeoutSeconds) * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.finish()
+                }
             }
-            if !query.start() {
-                finish()
-                return
+        } onCancel: {
+            Task { @MainActor in
+                self.cancel()
             }
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                self?.finish()
-            }
+        }
+    }
+
+    private func cancel() {
+        isCancelled = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        cleanupQuery()
+        if let cont = continuation {
+            continuation = nil
+            cont.resume(returning: [])
+        }
+    }
+
+    private func cleanupQuery() {
+        query.disableUpdates()
+        query.stop()
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+            self.observer = nil
         }
     }
 
     private func finish() {
         guard let cont = continuation else { return }
         continuation = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
         query.disableUpdates()
         var found: [FileTools.FoundFile] = []
         let home = NSHomeDirectory()
@@ -298,11 +379,7 @@ private final class SpotlightRun {
             let size = (item.value(forAttribute: NSMetadataItemFSSizeKey) as? NSNumber)?.intValue
             found.append(FileTools.FoundFile(path: path, name: name, modified: modified, sizeBytes: size))
         }
-        query.stop()
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        observer = nil
+        cleanupQuery()
         cont.resume(returning: found)
     }
 }

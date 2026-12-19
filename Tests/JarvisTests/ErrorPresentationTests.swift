@@ -110,4 +110,102 @@ final class ErrorPresentationTests: XCTestCase {
         XCTAssertNil(AccessibilityAnnouncer.phaseAnnouncement(from: .acting, to: .confirming))
         XCTAssertNil(AccessibilityAnnouncer.phaseAnnouncement(from: .listening, to: .sleeping))
     }
+
+    func testOpenRouterErrorPresentationAndKeyValidation() throws {
+        let credits = ErrorPresenter.present(
+            rawReply: "API error: API HTTP 402: payment required",
+            provider: .openRouter
+        )
+        XCTAssertEqual(credits?.kind, .noCredits)
+        XCTAssertEqual(credits?.pillLabel, "No credits")
+        XCTAssertEqual(credits?.actionLabel, "Open Billing")
+        XCTAssertEqual(credits?.action, .openURL("https://openrouter.ai/credits"))
+        XCTAssertTrue(credits?.message.contains("OpenRouter") ?? false)
+
+        let rejected = ErrorPresenter.present(
+            rawReply: "API error: API HTTP 401: invalid key",
+            provider: .openRouter
+        )
+        XCTAssertEqual(rejected?.kind, .rejectedKey)
+        XCTAssertEqual(rejected?.actionLabel, "Fix Key")
+        XCTAssertEqual(rejected?.action, .openSettings)
+        XCTAssertTrue(rejected?.message.contains("OpenRouter") ?? false)
+
+        let missing = ErrorPresenter.present(rawReply: "No API key saved.", provider: .openRouter)
+        XCTAssertEqual(missing?.kind, .missingKey)
+        XCTAssertTrue(missing?.message.contains("OpenRouter") ?? false)
+
+        let req = try XCTUnwrap(APIKeyValidator.makeRequest(provider: .openRouter, key: " sk-or-v1-test "))
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertEqual(req.url?.absoluteString, "https://openrouter.ai/api/v1/key")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer sk-or-v1-test")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "X-Title"), "Benson")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "HTTP-Referer"), "https://github.com/kenveroworks/benson")
+        XCTAssertNil(APIKeyValidator.makeRequest(provider: .openRouter, key: "   "))
+
+        XCTAssertEqual(APIKeyValidator.interpret(statusCode: 200, body: "{}", provider: .openRouter), .valid)
+        XCTAssertEqual(APIKeyValidator.interpret(statusCode: 401, body: "", provider: .openRouter), .rejected)
+        XCTAssertEqual(APIKeyValidator.interpret(statusCode: 403, body: "", provider: .openRouter), .rejected)
+        XCTAssertEqual(APIKeyValidator.interpret(statusCode: 402, body: "", provider: .openRouter), .noCredits)
+    }
+
+    func testClassificationPresentationMapsEveryLLMErrorKind() {
+        func classify(_ kind: LLMErrorKind, provider: LLMProviderChoice = .anthropic, message: String = "Classified message.") -> FriendlyError {
+            ErrorPresenter.present(
+                classification: LLMErrorPresentation(kind: kind, message: message),
+                provider: provider
+            )
+        }
+
+        let invalid = classify(.invalidKey)
+        XCTAssertEqual(invalid.pillLabel, "Key rejected")
+        XCTAssertEqual(invalid.actionLabel, "Fix Key")
+        XCTAssertEqual(invalid.action, .openSettings)
+        XCTAssertEqual(invalid.message, "Classified message.")
+
+        let perm = classify(.permission)
+        XCTAssertEqual(perm.pillLabel, "Key rejected")
+        XCTAssertEqual(perm.actionLabel, "Fix Key")
+        XCTAssertEqual(perm.action, .openSettings)
+
+        let openRouterBilling = classify(.billing, provider: .openRouter)
+        XCTAssertEqual(openRouterBilling.pillLabel, "No credits")
+        XCTAssertEqual(openRouterBilling.actionLabel, "Open Billing")
+        XCTAssertEqual(openRouterBilling.action, .openURL("https://openrouter.ai/credits"))
+
+        let customBilling = classify(.billing, provider: .custom)
+        XCTAssertEqual(customBilling.pillLabel, "No credits")
+        XCTAssertNil(customBilling.actionLabel)
+        XCTAssertNil(customBilling.action)
+
+        XCTAssertEqual(classify(.rateLimited).pillLabel, "Rate limited")
+        XCTAssertEqual(classify(.overloaded).pillLabel, "Busy")
+        XCTAssertEqual(classify(.offline).pillLabel, "Offline")
+        XCTAssertEqual(classify(.network).pillLabel, "Offline")
+        XCTAssertEqual(classify(.timeout).pillLabel, "Timed out")
+
+        let modelErr = classify(.modelNotFound)
+        XCTAssertEqual(modelErr.pillLabel, "Model error")
+        XCTAssertEqual(modelErr.actionLabel, "Open Settings")
+        XCTAssertEqual(modelErr.action, .openSettings)
+
+        XCTAssertEqual(classify(.requestTooLarge).pillLabel, "Too large")
+        XCTAssertEqual(classify(.refusal).pillLabel, "Refused")
+        XCTAssertEqual(classify(.serverError).pillLabel, "Server error")
+        XCTAssertEqual(classify(.badRequest).pillLabel, "Error")
+        XCTAssertEqual(classify(.truncated).pillLabel, "Error")
+        XCTAssertEqual(classify(.invalidOutput).pillLabel, "Error")
+        XCTAssertEqual(classify(.unknown).pillLabel, "Error")
+
+        let missing = classify(.missingKey, message: "")
+        XCTAssertEqual(missing.pillLabel, "No API key")
+        XCTAssertEqual(missing.actionLabel, "Add Key")
+        XCTAssertEqual(missing.action, .openSettings)
+        XCTAssertTrue(missing.message.contains("OpenRouter"))
+
+        let endpoint = classify(.invalidEndpoint)
+        XCTAssertEqual(endpoint.pillLabel, "Error")
+        XCTAssertEqual(endpoint.actionLabel, "Open Settings")
+        XCTAssertEqual(endpoint.action, .openSettings)
+    }
 }

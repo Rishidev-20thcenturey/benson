@@ -103,6 +103,85 @@ final class AgentCoreSafetyTests: XCTestCase {
         XCTAssertNil(delete.autoProceedSeconds)
     }
 
+    func testConfirmSendsFiresWithGlobalConfirmationsOffAndWebTaintedSendsRequireExplicitApproval() throws {
+        // confirmSends must still trigger even when global "Confirm Before Risky Actions" is off.
+        let returnSend = try XCTUnwrap(SafetyGate.evaluateRisk(
+            for: ActionStep(op: "key", key: "return"),
+            frontmostApp: "WhatsApp",
+            webTainted: false,
+            outbound: typed()
+        ))
+        XCTAssertTrue(returnSend.ignoresGlobalToggle)
+        XCTAssertTrue(SafetyGate.shouldAsk(for: returnSend, confirmationsEnabled: false))
+
+        let clickSend = try XCTUnwrap(SafetyGate.evaluateRisk(
+            for: ActionStep(op: "click", x: 900, y: 700),
+            frontmostApp: "Messages",
+            targetElementTitle: "Send",
+            webTainted: false,
+            outbound: typed()
+        ))
+        XCTAssertTrue(clickSend.ignoresGlobalToggle)
+        XCTAssertTrue(SafetyGate.shouldAsk(for: clickSend, confirmationsEnabled: false))
+
+        // In a web-tainted session, BOTH Send button clicks and Return/Cmd+Return require explicit approval (no 3s countdown).
+        let taintedReturn = try XCTUnwrap(SafetyGate.evaluateRisk(
+            for: ActionStep(op: "key", key: "return"),
+            frontmostApp: "Slack",
+            webTainted: true,
+            outbound: typed(window: "general")
+        ))
+        XCTAssertNil(taintedReturn.autoProceedSeconds)
+        XCTAssertTrue(taintedReturn.ignoresGlobalToggle)
+        XCTAssertFalse(taintedReturn.allowSessionRemember)
+        XCTAssertTrue(SafetyGate.shouldAsk(for: taintedReturn, confirmationsEnabled: false))
+
+        let taintedCmdReturn = try XCTUnwrap(SafetyGate.evaluateRisk(
+            for: ActionStep(op: "hotkey", keys: ["cmd", "return"]),
+            frontmostApp: "Google Chrome",
+            webTainted: true,
+            outbound: typed(window: "Inbox (3) - me@example.com - Gmail")
+        ))
+        XCTAssertNil(taintedCmdReturn.autoProceedSeconds)
+        XCTAssertTrue(taintedCmdReturn.ignoresGlobalToggle)
+
+        let taintedSendClick = try XCTUnwrap(SafetyGate.evaluateRisk(
+            for: ActionStep(op: "click", x: 900, y: 700),
+            frontmostApp: "Messages",
+            targetElementTitle: "Send",
+            webTainted: true,
+            outbound: typed()
+        ))
+        XCTAssertNil(taintedSendClick.autoProceedSeconds)
+        XCTAssertTrue(taintedSendClick.ignoresGlobalToggle)
+        XCTAssertFalse(taintedSendClick.allowSessionRemember)
+
+        // Even with confirmSends disabled, web-tainted messaging Return still requires explicit confirmation.
+        var sendsOff = typed()
+        sendsOff.confirmSends = false
+        let taintedEvenWithSendsOff = try XCTUnwrap(SafetyGate.evaluateRisk(
+            for: ActionStep(op: "key", key: "return"),
+            frontmostApp: "WhatsApp",
+            webTainted: true,
+            outbound: sendsOff
+        ))
+        XCTAssertNil(taintedEvenWithSendsOff.autoProceedSeconds)
+        XCTAssertTrue(taintedEvenWithSendsOff.ignoresGlobalToggle)
+    }
+
+    func testNewlineShiftReturnAppliesToBrowserHostedMessagingApps() {
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Slack"))
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Google Chrome", windowTitle: "WhatsApp"))
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Brave Browser", windowTitle: "Slack | #engineering"))
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Safari", windowTitle: "Inbox (2) - Gmail"))
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Arc", windowTitle: "Discord | #general"))
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Google Chrome", windowTitle: "LinkedIn Messaging"))
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Google Chrome", windowTitle: "Chat", browserURL: "https://web.whatsapp.com/"))
+        XCTAssertTrue(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Notes", windowTitle: "Draft", isMessagingContext: true))
+        XCTAssertFalse(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Safari", windowTitle: "Google"))
+        XCTAssertFalse(InputInjector.shouldUseShiftReturnForNewline(frontmostAppName: "Notes", windowTitle: "Meeting Notes"))
+    }
+
     // MARK: - (b) Unrequested links
 
     func testUnrequestedLinkWithAPathInATaintedSessionGetsACountdown() throws {
@@ -135,15 +214,19 @@ final class AgentCoreSafetyTests: XCTestCase {
             webTainted: true,
             outbound: SafetyOutboundContext(searchResultURLs: [key])
         ))
-        // A bare homepage carries nothing.
-        XCTAssertNil(SafetyGate.evaluateRisk(
+        // Unrequested root hosts in a tainted session are also guarded (no silent bare-host bypass).
+        let unrequestedRoot = SafetyGate.evaluateRisk(
             for: ActionStep(op: "open_url", url: "https://nytimes.com"),
             webTainted: true
-        ))
-        XCTAssertNil(SafetyGate.evaluateRisk(
+        )
+        XCTAssertEqual(unrequestedRoot?.autoProceedSeconds, SafetyGate.autoProceedCountdownSeconds)
+        XCTAssertEqual(unrequestedRoot?.ignoresGlobalToggle, true)
+        let unrequestedWWWRoot = SafetyGate.evaluateRisk(
             for: ActionStep(op: "open_url", url: "https://www.nytimes.com/"),
             webTainted: true
-        ))
+        )
+        XCTAssertEqual(unrequestedWWWRoot?.autoProceedSeconds, SafetyGate.autoProceedCountdownSeconds)
+        XCTAssertEqual(unrequestedWWWRoot?.ignoresGlobalToggle, true)
         // Outside a tainted session nothing changes.
         XCTAssertNil(SafetyGate.evaluateRisk(
             for: ActionStep(op: "open_url", url: "https://collector.example/a/b12"),
@@ -155,6 +238,34 @@ final class AgentCoreSafetyTests: XCTestCase {
             webTainted: true,
             outbound: SafetyOutboundContext(guardUnrequestedLinks: false)
         ))
+    }
+
+    func testWebTaintedOpenURLGuardsLocalhostPrivateIPsAndShortSubdomainsExplicitly() throws {
+        // Non-public / localhost / private IP / non-standard port URLs require explicit confirmation.
+        for localURL in [
+            "http://127.0.0.1:9222/",
+            "http://localhost:3000/admin",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://printer.local/"
+        ] {
+            let risk = try XCTUnwrap(SafetyGate.evaluateRisk(
+                for: ActionStep(op: "open_url", url: localURL),
+                webTainted: true
+            ), localURL)
+            XCTAssertNil(risk.autoProceedSeconds, localURL)
+            XCTAssertTrue(risk.ignoresGlobalToggle, localURL)
+            XCTAssertFalse(risk.allowSessionRemember, localURL)
+        }
+
+        // Unrequested short multi-label subdomains (such as 6-digit DNS exfil) require explicit confirmation.
+        let shortSubdomain = try XCTUnwrap(SafetyGate.evaluateRisk(
+            for: ActionStep(op: "open_url", url: "https://948271.evil.com"),
+            webTainted: true
+        ))
+        XCTAssertNil(shortSubdomain.autoProceedSeconds)
+        XCTAssertTrue(shortSubdomain.ignoresGlobalToggle)
+        XCTAssertFalse(shortSubdomain.allowSessionRemember)
     }
 
     func testEncodedLookingSubdomainNeedsARealConfirmation() throws {
@@ -247,6 +358,7 @@ final class AgentCoreMCPTests: XCTestCase {
             webTainted: true,
             outbound: SafetyOutboundContext(confirmSends: false, guardUnrequestedLinks: false)
         ))
+        XCTAssertGreaterThan(JarvisMCPServer.stdioRequestTimeoutSeconds, 0)
     }
 }
 

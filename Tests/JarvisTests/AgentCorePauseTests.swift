@@ -15,6 +15,16 @@ final class AgentCorePauseTests: XCTestCase {
         XCTAssertTrue(PausePolicy.isResumeCommand("Friday, resume", wakeWord: "Friday"))
     }
 
+    func testMultiWordCustomWakeWordsAreStrippedInResumeCommand() {
+        XCTAssertTrue(PausePolicy.isResumeCommand("Hey Friday, continue", wakeWord: "hey friday"))
+        XCTAssertTrue(PausePolicy.isResumeCommand("hey friday keep going please", wakeWord: "Hey Friday"))
+        XCTAssertTrue(PausePolicy.isResumeCommand("Friday, resume", wakeWord: "hey friday"))
+        XCTAssertTrue(PausePolicy.isResumeCommand("My computer, carry on", wakeWord: "my computer"))
+        XCTAssertTrue(PausePolicy.isResumeCommand("ok, hey friday, proceed", wakeWord: "hey friday"))
+        XCTAssertFalse(PausePolicy.isResumeCommand("hey friday", wakeWord: "hey friday"))
+        XCTAssertFalse(PausePolicy.isResumeCommand("hey friday, go ahead and delete it", wakeWord: "hey friday"))
+    }
+
     func testRealInstructionsAreNotMistakenForResume() {
         for phrase in ["continue to the next page and export it", "open Spotify", "stop", "wait",
                        "resume the download in Safari and then quit", "what are you doing", "",

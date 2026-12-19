@@ -106,6 +106,9 @@ public final class SystemVoiceSpeaker {
     /// cancel callback from an interrupted reply can never finish the reply that replaced it.
     private var activeUtterances: Set<ObjectIdentifier> = []
     private var onSentenceFinished: (@MainActor () -> Void)?
+    private var cachedVoiceLanguage: String?
+    private var cachedVoiceIdentifier: String?
+    private var hasResolvedVoice: Bool = false
 
     public init() {}
 
@@ -169,16 +172,31 @@ public final class SystemVoiceSpeaker {
     private func ensureSynthesizer() -> AVSpeechSynthesizer {
         if let synthesizer { return synthesizer }
         let synth = AVSpeechSynthesizer()
+        let speakerID = SystemVoiceSpeakerRegistry.register(self)
         let bridge = SystemVoiceDelegateBridge { utteranceID in
             Task { @MainActor in
-                SystemVoiceSpeakerRegistry.shared?.handleUtteranceEnded(utteranceID)
+                SystemVoiceSpeakerRegistry.speaker(for: speakerID)?.handleUtteranceEnded(utteranceID)
             }
         }
         synth.delegate = bridge
         self.bridge = bridge
         self.synthesizer = synth
-        SystemVoiceSpeakerRegistry.shared = self
         return synth
+    }
+
+    private func resolvedVoice(for preferredLanguage: String) -> AVSpeechSynthesisVoice? {
+        if !hasResolvedVoice || cachedVoiceLanguage != preferredLanguage {
+            cachedVoiceLanguage = preferredLanguage
+            cachedVoiceIdentifier = Self.pickVoiceIdentifier(
+                from: Self.currentCandidates(),
+                preferredLanguage: preferredLanguage
+            )
+            hasResolvedVoice = true
+        }
+        if let id = cachedVoiceIdentifier, let voice = AVSpeechSynthesisVoice(identifier: id) {
+            return voice
+        }
+        return AVSpeechSynthesisVoice(language: preferredLanguage)
     }
 
     /// Speaks one sentence. `onFinished` runs when it ends naturally (not when `stop()` cut it off).
@@ -191,10 +209,7 @@ public final class SystemVoiceSpeaker {
         let synth = ensureSynthesizer()
         let utterance = AVSpeechUtterance(string: text)
         let preferred = Locale.preferredLanguages.first ?? "en-US"
-        if let id = Self.pickVoiceIdentifier(from: Self.currentCandidates(), preferredLanguage: preferred),
-           let voice = AVSpeechSynthesisVoice(identifier: id) {
-            utterance.voice = voice
-        } else if let voice = AVSpeechSynthesisVoice(language: preferred) {
+        if let voice = resolvedVoice(for: preferred) {
             utterance.voice = voice
         }
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
@@ -223,9 +238,33 @@ public final class SystemVoiceSpeaker {
     }
 }
 
-/// Weak-free single registration so the nonisolated delegate bridge can reach the speaker on the
-/// main actor without capturing it in a `@Sendable` closure.
+/// Weak reference box so the nonisolated delegate bridge can reach the speaker on the
+/// main actor without creating a strong retain cycle or capturing it in a `@Sendable` closure.
+@MainActor
+private final class WeakSystemVoiceSpeakerBox {
+    weak var speaker: SystemVoiceSpeaker?
+    init(_ speaker: SystemVoiceSpeaker) {
+        self.speaker = speaker
+    }
+}
+
 @MainActor
 private enum SystemVoiceSpeakerRegistry {
-    static var shared: SystemVoiceSpeaker?
+    private static var speakers: [ObjectIdentifier: WeakSystemVoiceSpeakerBox] = [:]
+
+    static func register(_ speaker: SystemVoiceSpeaker) -> ObjectIdentifier {
+        let id = ObjectIdentifier(speaker)
+        speakers = speakers.filter { $0.value.speaker != nil }
+        speakers[id] = WeakSystemVoiceSpeakerBox(speaker)
+        return id
+    }
+
+    static func speaker(for id: ObjectIdentifier) -> SystemVoiceSpeaker? {
+        guard let box = speakers[id] else { return nil }
+        guard let speaker = box.speaker else {
+            speakers.removeValue(forKey: id)
+            return nil
+        }
+        return speaker
+    }
 }

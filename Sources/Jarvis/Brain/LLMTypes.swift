@@ -182,8 +182,8 @@ public struct ConversationMessage: Sendable {
     public var imageWidth: Int?
     public var imageHeight: Int?
     /// Anthropic per-message effort: when set on a user message, an effort-only `system` message with this
-    /// `output_config.effort` value is sent right after it, on this request and every later one, so the level
-    /// changes from this turn on while the cached prefix stays byte-identical.
+    /// `output_config.effort` value is sent right before it (or applied to top-level effort on the first message),
+    /// on this request and every later one, so the level changes from this turn on while the cached prefix stays byte-identical.
     public var effortMarker: String? = nil
 
     public init(
@@ -545,6 +545,9 @@ public struct LLMRequestPayload: Sendable {
     /// Anthropic only, opt-in: offer the server-side web search tool, whose results arrive inside the same
     /// response. It needs `tool_choice: auto`, so every request that carries it is sent that way.
     public var serverWebSearch: Bool = false
+    /// Invoked as soon as a provider server-side web search starts streaming (or completes in non-streaming mode),
+    /// allowing the orchestrator to taint the session only when a search actually ran.
+    public var onServerSearchStarted: (@Sendable () -> Void)? = nil
 
     public init(
         systemPrompt: String,

@@ -44,16 +44,58 @@ final class AgentCoreSchedulerTests: XCTestCase {
         XCTAssertEqual(LocalScheduler.describe(delay: 600), "10 minutes")
         XCTAssertEqual(LocalScheduler.describe(delay: 7200), "2 hours")
         XCTAssertEqual(LocalScheduler.describe(delay: 9000), "2.5 hours")
+
+        // Edge case: clock time less than 5 seconds ahead clamps cleanly instead of wrapping to tomorrow (86401s) and failing.
+        let nearMinute = calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 14, minute: 0, second: 57))!
+        let nearResult = LocalScheduler.resolveFireDate(now: nearMinute, delaySeconds: nil, at: "14:01", calendar: calendar)
+        switch nearResult {
+        case .success(let fireDate):
+            XCTAssertEqual(fireDate.timeIntervalSince(nearMinute), LocalScheduler.minDelaySeconds, accuracy: 0.001)
+            XCTAssertEqual(calendar.component(.day, from: fireDate), 19)
+        case .failure(let error):
+            XCTFail("Expected <5s ahead clock time to succeed cleanly, got \(error)")
+        }
     }
 
     func testOnlyTheUsersOwnWordsCanAskForLater() {
         for command in ["remind me in 10 minutes to stretch", "at 5 open my calendar", "check the build in an hour",
-                        "set a timer for 20 minutes", "tomorrow email Sam the report", "wake me at 7:30 am"] {
+                        "set a timer for 20 minutes", "tomorrow email Sam the report", "wake me at 7:30 am",
+                        "in 5 minutes open Slack", "after 10 minutes close Safari", "every 15 minutes check email",
+                        "at 5pm email Sam"] {
             XCTAssertTrue(LocalScheduler.commandAsksForLater(command), command)
         }
-        for command in ["open my calendar", "summarize this page", "click the blue button", "look at this chart"] {
+        for command in ["open my calendar", "summarize this page", "click the blue button", "look at this chart",
+                        "summarize the last 5 minutes", "look at 5 items", "click at 500 300",
+                        "clip that quote from the last minute", "I am reading 3 files"] {
             XCTAssertFalse(LocalScheduler.commandAsksForLater(command), command)
         }
+    }
+
+    @MainActor
+    func testWakeCheckFiresWallClockDueItemsImmediately() {
+        let scheduler = LocalScheduler()
+        let base = Date()
+        var fired: [String] = []
+        let result = scheduler.schedule(
+            label: "post-wake reminder",
+            command: "",
+            fireAt: base.addingTimeInterval(600),
+            now: base
+        ) { item in
+            fired.append(item.label)
+        }
+        if case .failure(let error) = result { XCTFail("unexpected \(error)") }
+        XCTAssertEqual(scheduler.items.count, 1)
+
+        // Still before deadline: nothing fires.
+        scheduler.checkDueItemsNow(now: base.addingTimeInterval(300))
+        XCTAssertTrue(fired.isEmpty)
+        XCTAssertEqual(scheduler.items.count, 1)
+
+        // Wall-clock jumped past deadline (for example after Mac wakes from sleep): fires immediately.
+        scheduler.checkDueItemsNow(now: base.addingTimeInterval(605))
+        XCTAssertEqual(fired, ["post-wake reminder"])
+        XCTAssertTrue(scheduler.items.isEmpty)
     }
 
     @MainActor

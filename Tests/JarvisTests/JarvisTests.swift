@@ -1527,8 +1527,8 @@ final class JarvisTests: XCTestCase {
 
         let oaMed = OpenAIClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "gpt-6.1-terra", apiKey: "k", reasoningEffort: .medium))
         let oaMax = OpenAIClient.shared.buildRequestBody(LLMRequestPayload(systemPrompt: "sys", messages: baseMsgs, tier: .vision, modelID: "gpt-6.1-terra", apiKey: "k", reasoningEffort: .max))
-        XCTAssertEqual(oaMed["max_output_tokens"] as? Int, 2048)
-        XCTAssertEqual(oaMax["max_output_tokens"] as? Int, 4096)
+        XCTAssertEqual(oaMed["max_output_tokens"] as? Int, 8192)
+        XCTAssertEqual(oaMax["max_output_tokens"] as? Int, 32000)
 
         // A14: Bounds-aware unchangedScreenStreak does NOT false-reset when switching to zoomed 640x640 Retina crop
         let fullBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
