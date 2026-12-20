@@ -5,7 +5,7 @@
 <h1 align="center">Benson</h1>
 
 <p align="center">
-  <strong>The fastest open-source Skydive alternative for macOS.</strong><br/>
+  <strong>The fastest open-source Skydive alternative for macOS and Windows.</strong><br/>
   100% local voice, streaming actions that start before you finish speaking, BYOK, zero subscription.
 </p>
 
@@ -18,6 +18,10 @@ https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 <sub>The video and the picture above were recorded on an earlier version. The status pill looks different now: it shows what Benson is doing ("Opening YouTube") and never shows your words.</sub>
 
 ## Install
+
+Every [release](https://github.com/kenveroworks/benson/releases/latest) has both apps: one zip for the Mac and one for each kind of Windows PC.
+
+### Mac
 
 Needs an Apple Silicon Mac on macOS 14 or later.
 
@@ -33,6 +37,16 @@ Needs an Apple Silicon Mac on macOS 14 or later.
 5. Benson appears in the menu bar and walks you through setup: an API key, three permissions (Microphone, Accessibility, Screen Recording), and your voice.
 
 Setup finishes right away. A more accurate voice pack (about 632 MB) downloads in the background while you start using Benson, and you can skip it.
+
+### Windows
+
+Needs Windows 10 (version 2004 or later) or Windows 11.
+
+1. **Download** `Benson-…-win-x64.zip` from [Releases](https://github.com/kenveroworks/benson/releases/latest). On an ARM PC (Snapdragon), take `Benson-…-win-arm64.zip` instead.
+2. **Unzip it** and run `Benson.exe`. If Windows SmartScreen says it protected your PC, click **More info**, then **Run anyway**.
+3. Benson appears in the system tray and walks you through setup. `Alt + Space` opens the command bar.
+
+The Windows app is a native .NET port that lives in [`windows/`](windows/). Its own [README](windows/README.md) covers its features, shortcuts and how to build it.
 
 ### The API key and what it costs
 
@@ -101,7 +115,9 @@ After an update macOS may forget Benson's permissions, because release builds ar
 
 ## Build from source
 
-Requires Xcode with Swift 6.2.
+This repo holds both apps. The Mac app (Swift) is at the root; the Windows app (C# / .NET 9) is in [`windows/`](windows/), with its build steps in [its README](windows/README.md). Each has its own CI, and one tag releases both.
+
+The Mac app requires Xcode with Swift 6.2.
 
 ```zsh
 git clone https://github.com/kenveroworks/benson.git

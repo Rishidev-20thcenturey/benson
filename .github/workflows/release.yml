@@ -1,17 +1,31 @@
 name: Release
 
+# One tag releases both apps: the Mac app and the Windows app are built and tested from the same
+# commit, and a single GitHub Release carries all three archives and one SHA256SUMS.txt.
+# Run it by hand (Actions > Release > Run workflow) to build and test everything without
+# publishing. Only a pushed v* tag publishes.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+  # A pull request that changes this workflow runs it too, as a dry run, so a broken release
+  # pipeline is caught before the next tag rather than after it.
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
 
 permissions:
   contents: write
 
+env:
+  # The release tag, or a placeholder for a manual dry run.
+  RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0-dryrun' }}
+
 jobs:
-  # A tag never publishes unless the same commit builds and passes the test suite
-  # (which includes the offline voice regression harness and the shared golden vectors).
-  test:
+  # A tag never publishes unless the same commit builds and passes both test suites
+  # (which include the offline voice regression harness and the shared golden vectors).
+  mac-test:
     # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
     runs-on: macos-latest
     timeout-minutes: 30
@@ -35,8 +49,8 @@ jobs:
           echo "$RESP"
           printf '%s' "$RESP" | grep -q '"protocolVersion"'
 
-  release:
-    needs: test
+  mac-build:
+    needs: mac-test
     # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
     runs-on: macos-latest
     timeout-minutes: 45
@@ -178,7 +192,7 @@ jobs:
           SIGN_SHA1: ${{ steps.signing.outputs.sign_sha1 }}
         run: |
           set -euo pipefail
-          export BENSON_VERSION="${GITHUB_REF_NAME#v}"
+          export BENSON_VERSION="${RELEASE_TAG#v}"
           if [ "${SIGNING_MODE}" = "signed" ]; then
             export BENSON_SIGN_IDENTITY="${SIGN_SHA1:-${SIGN_IDENTITY}}"
             if [ "${SIGNER_UNTRUSTED}" = "1" ]; then
@@ -247,42 +261,137 @@ jobs:
             "${RUNNER_TEMP}/benson-sign-probe" "${RUNNER_TEMP}/benson-probe.log" \
             "${RUNNER_TEMP}/benson-verify.log" "${RUNNER_TEMP}/benson-original-keychains.txt"
 
-      - name: Package release archive & checksums
+      - name: Package release archive
         run: |
           set -euo pipefail
-          ARCHIVE="Benson-${GITHUB_REF_NAME}-macos-arm64.zip"
+          ARCHIVE="Benson-${RELEASE_TAG}-macos-arm64.zip"
           ditto -c -k --sequesterRsrc --keepParent build/Benson.app "$ARCHIVE"
-          shasum -a 256 "$ARCHIVE" > SHA256SUMS.txt
+          shasum -a 256 "$ARCHIVE"
+
+      - name: Upload Mac archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: Benson-${{ env.RELEASE_TAG }}-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Restore
+        run: dotnet restore Benson.sln
+
+      - name: Build solution (Release)
+        run: dotnet build Benson.sln -c Release --no-restore
+
+      - name: Run unit tests
+        run: dotnet test src/Benson.Tests/Benson.Tests.csproj -c Release --no-build --verbosity normal
+
+      # build.ps1 takes the version from GITHUB_REF_NAME when it is a v* tag, and otherwise
+      # keeps the version in the .csproj files.
+      - name: Publish self-contained win-x64
+        shell: pwsh
+        run: ./scripts/build.ps1 -Runtime win-x64 -Configuration Release -SkipTests
+
+      - name: Publish self-contained win-arm64
+        shell: pwsh
+        run: ./scripts/build.ps1 -Runtime win-arm64 -Configuration Release -SkipTests
+
+      - name: Smoke-test MCP initialize over stdio (win-x64)
+        shell: pwsh
+        run: |
+          $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+          $resp = $req | & .\dist\Benson-win-x64\Benson.exe --mcp
+          Write-Host $resp
+          if ($resp -notmatch '"benson-windows"') { throw "Unexpected MCP response: $resp" }
+
+      - name: Package release zips
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw "RELEASE_TAG is empty." }
+          $outDir = "dist/release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          foreach ($rid in @("win-x64", "win-arm64")) {
+            $zipPath = Join-Path $outDir "Benson-$tag-$rid.zip"
+            Compress-Archive -Path "dist/Benson-$rid/*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+            Write-Host "$((Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant())  $zipPath"
+          }
+
+      - name: Upload Windows archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: windows/dist/release/Benson-*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes only for a pushed v* tag, and only once both apps have built and passed.
+  publish:
+    needs: [mac-build, windows-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+
+      - name: Write SHA256SUMS.txt
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sha256sum Benson-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 3
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          ARCHIVE="Benson-${GITHUB_REF_NAME}-macos-arm64.zip"
-          NOTES=".github/releases/${GITHUB_REF_NAME}.md"
+          NOTES=".github/releases/${RELEASE_TAG}.md"
           PRERELEASE=""
-          case "$GITHUB_REF_NAME" in
+          case "$RELEASE_TAG" in
             *-*) PRERELEASE="1" ;;
           esac
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" SHA256SUMS.txt --clobber
+          ASSETS=(
+            "release/Benson-${RELEASE_TAG}-macos-arm64.zip"
+            "release/Benson-${RELEASE_TAG}-win-x64.zip"
+            "release/Benson-${RELEASE_TAG}-win-arm64.zip"
+            "release/SHA256SUMS.txt"
+          )
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
             if [ -f "$NOTES" ]; then
-              gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES"
+              gh release edit "$RELEASE_TAG" --notes-file "$NOTES"
             fi
           elif [ -f "$NOTES" ]; then
-            gh release create "$GITHUB_REF_NAME" \
-              "$ARCHIVE" \
-              SHA256SUMS.txt \
-              --title "$GITHUB_REF_NAME" \
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --title "$RELEASE_TAG" \
               --notes-file "$NOTES" \
               ${PRERELEASE:+--prerelease}
           else
-            gh release create "$GITHUB_REF_NAME" \
-              "$ARCHIVE" \
-              SHA256SUMS.txt \
-              --title "$GITHUB_REF_NAME" \
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --title "$RELEASE_TAG" \
               --generate-notes \
               ${PRERELEASE:+--prerelease}
           fi

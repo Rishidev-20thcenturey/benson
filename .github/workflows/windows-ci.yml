@@ -1,10 +1,16 @@
-name: Build & Test Benson (Windows)
+name: CI (Windows)
 
+# The Windows app lives in windows/. This runs only when it (or this workflow) changes.
 on:
   push:
     branches: [ main ]
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows-ci.yml"
   pull_request:
-    branches: [ main ]
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows-ci.yml"
   workflow_dispatch:
     inputs:
       darian_commit_sha:
@@ -19,6 +25,10 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
     steps:
       - uses: actions/checkout@v4
 
@@ -59,4 +69,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Benson-win-x64
-          path: dist/Benson-win-x64/
+          path: windows/dist/Benson-win-x64/

@@ -13,7 +13,7 @@
   <img src="docs/hud-states.png" width="560" alt="Benson Listening, Thinking, and Working status pills" />
 </p>
 
-> Ported directly from [kenveroworks/benson](https://github.com/kenveroworks/benson) (`v0.5.8`) as a standalone Windows-native repository. Bug reports and PRs are welcome.
+> The Windows app. It lives in the `windows/` folder of [kenveroworks/benson](https://github.com/kenveroworks/benson), next to the Mac app, and ships in the same releases. Bug reports and PRs are welcome there.
 
 ## Features
 
@@ -56,7 +56,9 @@
 
 ## Build & Run (Windows 10/11)
 
-Requires [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows 10 (19041+) or Windows 11 to build from source. Prebuilt self-contained `win-x64` and `win-arm64` release zips (with `SHA256SUMS.txt`) are also attached on [GitHub Releases](https://github.com/kenveroworks/benson-windows/releases).
+Requires [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) on Windows 10 (19041+) or Windows 11 to build from source. Prebuilt self-contained `win-x64` and `win-arm64` release zips (with `SHA256SUMS.txt`) are also attached on [GitHub Releases](https://github.com/kenveroworks/benson/releases/latest).
+
+Run these from the `windows/` folder:
 
 ```powershell
 # Run core unit tests (also runs on macOS/Linux)

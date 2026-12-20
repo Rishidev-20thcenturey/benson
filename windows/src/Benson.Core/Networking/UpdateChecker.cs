@@ -13,8 +13,8 @@ namespace Benson.Core.Networking;
 /// </summary>
 public static class UpdateChecker
 {
-    public const string ReleasesPageUrl = "https://github.com/kenveroworks/benson-windows/releases/latest";
-    private const string LatestApiUrl = "https://api.github.com/repos/kenveroworks/benson-windows/releases/latest";
+    public const string ReleasesPageUrl = "https://github.com/kenveroworks/benson/releases/latest";
+    private const string LatestApiUrl = "https://api.github.com/repos/kenveroworks/benson/releases/latest";
     private const int MaxResponseBytes = 262_144;
 
     /// <summary>
