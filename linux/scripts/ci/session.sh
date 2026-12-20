@@ -111,5 +111,15 @@ stopped=1
 for _ in $(seq 1 40); do if ! kill -0 "$GUI" 2>/dev/null; then stopped=0; break; fi; sleep 0.25; done
 check $stopped "benson --quit stops the app"
 kill "$GUI" 2>/dev/null || true
+wait "$GUI" 2>/dev/null
+echo "Desktop app exit code: $?"
+cp "$APPHOME/.local/share/Benson/Logs/events.log" "$OUT/app-events.log" 2>/dev/null || true
+if [ -s "$APPHOME/.local/share/Benson/Logs/crash.log" ]; then
+  cp "$APPHOME/.local/share/Benson/Logs/crash.log" "$OUT/app-crash.log"
+  echo "--- crash.log ---"
+  cat "$OUT/app-crash.log"
+fi
+! grep -q "fatal" "$OUT/app-crash.log" 2>/dev/null
+check $? "desktop app quits without an unhandled exception"
 
 exit $fail

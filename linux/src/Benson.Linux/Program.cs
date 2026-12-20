@@ -34,6 +34,12 @@ public static class Program
     public static int Main(string[] args)
     {
         HostPlatform.Use(HostOs.Linux);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLog.Write(e.ExceptionObject as Exception, fatal: true);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            CrashLog.Write(e.Exception, fatal: false);
+            e.SetObserved();
+        };
 
         if (args.Contains("--version"))
         {
@@ -263,5 +269,29 @@ internal static class LinuxDefaults
             if (!items.Contains(e, StringComparer.OrdinalIgnoreCase)) items.Add(e);
         items.RemoveAll(i => i.Equals("Windows Security", StringComparison.OrdinalIgnoreCase));
         return string.Join(", ", items);
+    }
+}
+
+/// <summary>Writes unhandled exceptions to ~/.local/share/Benson/Logs/crash.log (redacted) and to stderr.</summary>
+internal static class CrashLog
+{
+    private static readonly object Lock = new();
+
+    public static void Write(Exception? ex, bool fatal)
+    {
+        if (ex is null) return;
+        try
+        {
+            string text = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {(fatal ? "fatal" : "unobserved")}: {Benson.Core.Security.PrivacyRedactor.RedactText(ex.ToString())}";
+            lock (Lock)
+            {
+                Directory.CreateDirectory(BensonPaths.LogsDirectory);
+                File.AppendAllText(Path.Combine(BensonPaths.LogsDirectory, "crash.log"), text + Environment.NewLine);
+            }
+            if (fatal) Console.Error.WriteLine(text);
+        }
+        catch
+        {
+        }
     }
 }

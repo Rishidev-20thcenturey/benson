@@ -67,16 +67,17 @@ internal sealed unsafe class X11InputMonitor : IInputMonitor
             _thread = null;
             Wake();
         }
-        if (t is not null && t != Thread.CurrentThread) t.Join(1000);
+        bool exited = t is null || t == Thread.CurrentThread || t.Join(1500);
         lock (_lifecycle)
         {
             if (_conn is not null)
             {
                 UngrabAllLocked(_conn);
-                _conn.Dispose();
+                // Closing the display under a thread that still uses it would crash; leave it to process exit then.
+                if (exited) _conn.Dispose();
                 _conn = null;
             }
-            ClosePipe();
+            if (exited) ClosePipe();
         }
     }
 
