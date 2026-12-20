@@ -120,7 +120,7 @@ public sealed class CloudSttClient
         string trimmedPrompt = (contextPrompt ?? string.Empty).Trim();
         string promptHint = trimmedPrompt.Length > 0
             ? (trimmedPrompt.Length <= 480 ? trimmedPrompt : trimmedPrompt[..480])
-            : $"Voice command for {wakeWord} Windows assistant.";
+            : $"Voice command for {wakeWord} {HostPlatform.OsName} assistant.";
         byte[] body = BuildMultipartBody(wavData, model, "en", promptHint, boundary);
 
         using var req = new HttpRequestMessage(HttpMethod.Post, endpointUri)
@@ -270,7 +270,7 @@ public sealed class CloudSttClient
         string cleanWake = (wakeWord ?? string.Empty).Trim();
         var parts = new List<string>(3)
         {
-            $"Voice command for {(cleanWake.Length == 0 ? "Benson" : cleanWake)}, a Windows assistant."
+            $"Voice command for {(cleanWake.Length == 0 ? "Benson" : cleanWake)}, a {HostPlatform.OsName} assistant."
         };
         string app = (frontmostApp ?? string.Empty).Trim();
         if (app.Length > 0)

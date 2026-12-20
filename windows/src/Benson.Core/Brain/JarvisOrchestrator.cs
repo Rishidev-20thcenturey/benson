@@ -71,6 +71,27 @@ public sealed class JarvisOrchestrator : IDisposable
 
     public IWindowTextReader? WindowTextReader { get; set; }
 
+    /// <summary>
+    /// Fixed turn budget for every task (headless runs such as benchmarks). Null keeps the adaptive
+    /// 30-turn budget that can extend to 60. See <see cref="TurnBudgetPolicy.InitialLimit"/>.
+    /// </summary>
+    public int? TurnLimitOverride { get; set; }
+
+    /// <summary>Raised once when a command's task ends, with how it ended.</summary>
+    public event Action<TaskRunSummary>? TaskFinished;
+
+    private sealed class RunTracker
+    {
+        public int Turns;
+        public int Actions;
+        public int Declined;
+        public bool Local;
+        public TaskRunOutcome? Outcome;
+        public string? Detail;
+    }
+
+    private RunTracker? _activeRun;
+
     private readonly object _lock = new();
     private readonly List<ConversationMessage> _sessionMessages = [];
     private readonly HashSet<string> _allowedWebHosts = new(StringComparer.OrdinalIgnoreCase);
@@ -719,8 +740,10 @@ public sealed class JarvisOrchestrator : IDisposable
         Guid taskId = Guid.NewGuid();
         var cts = new CancellationTokenSource();
         var taskToken = cts.Token;
+        var run = new RunTracker();
         lock (_lock)
         {
+            _activeRun = run;
             _steeringQueue.Clear();
             _taskExecutedAnyAction = false;
             if (preserveTaintSkipHostSeed)
@@ -738,16 +761,19 @@ public sealed class JarvisOrchestrator : IDisposable
             try
             {
                 taskToken.ThrowIfCancellationRequested();
-                await RunCommandPipelineAsync(taskId, command, fromOpenSession, openWav, matchingDraft, preserveTaintSkipHostSeed, shouldSettleScroll, taskToken).ConfigureAwait(false);
+                await RunCommandPipelineAsync(taskId, command, fromOpenSession, openWav, matchingDraft, preserveTaintSkipHostSeed, shouldSettleScroll, run, taskToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
+                run.Outcome ??= TaskRunOutcome.Cancelled;
                 if (_state.IsReplyStreaming) _state.HideReply();
             }
             catch (Exception ex)
             {
                 if (_state.IsReplyStreaming) _state.HideReply();
                 var safeMsg = ScrubExceptionMessage(ex.Message);
+                run.Outcome = TaskRunOutcome.Error;
+                run.Detail = safeMsg;
                 _state.AppendLog($"Pipeline error: {safeMsg}");
                 bool actionsAlreadyRan;
                 lock (_lock) actionsAlreadyRan = _taskExecutedAnyAction;
@@ -781,6 +807,11 @@ public sealed class JarvisOrchestrator : IDisposable
                     }
                 }
                 try { cts.Dispose(); } catch { }
+                lock (_lock)
+                {
+                    if (ReferenceEquals(_activeRun, run)) _activeRun = null;
+                }
+                RaiseTaskFinished(taskId, command, run, taskToken.IsCancellationRequested);
                 if (isCurrentTask)
                 {
                     ClearPauseState();
@@ -796,6 +827,19 @@ public sealed class JarvisOrchestrator : IDisposable
                 _resetOpenSessionTimer();
             }
         }, CancellationToken.None);
+    }
+
+    private void RaiseTaskFinished(Guid taskId, string command, RunTracker run, bool cancelled)
+    {
+        var handler = TaskFinished;
+        if (handler is null) return;
+        TaskRunOutcome outcome = run.Outcome ?? (cancelled ? TaskRunOutcome.Cancelled : TaskRunOutcome.Stopped);
+        TaskRunSummary summary;
+        lock (_lock)
+        {
+            summary = new TaskRunSummary(taskId, command, outcome, run.Turns, run.Actions, run.Declined, run.Local, run.Detail);
+        }
+        try { handler(summary); } catch { }
     }
 
     private (string? Label, Action? Callback) ResolveFriendlyErrorAction(
@@ -1280,17 +1324,20 @@ public sealed class JarvisOrchestrator : IDisposable
         return (step, null);
     }
 
-    private async Task RunCommandPipelineAsync(Guid taskId, string command, bool fromOpenSession, byte[]? openWav, ActiveDraft? matchingDraft, bool skipTier0, bool shouldSettleScroll, CancellationToken ct)
+    private async Task RunCommandPipelineAsync(Guid taskId, string command, bool fromOpenSession, byte[]? openWav, ActiveDraft? matchingDraft, bool skipTier0, bool shouldSettleScroll, RunTracker run, CancellationToken ct)
     {
         if (!skipTier0 && await TryLocalFastPathAsync(command, fromOpenSession, ct).ConfigureAwait(false))
         {
             matchingDraft?.Bridge.Cancel();
+            run.Local = true;
+            run.Outcome = TaskRunOutcome.Completed;
             return;
         }
 
         var route = ResolveProviderRoute();
         if (route is null)
         {
+            run.Outcome = TaskRunOutcome.NoProvider;
             var missingKeyMsg = _state.ProviderChoice == LLMProviderChoice.OpenRouter
                 ? "Add an OpenRouter API key in Settings before Benson can act."
                 : "Add an Anthropic, OpenAI, OpenRouter, or Custom API key in Settings first.";
@@ -1341,7 +1388,8 @@ public sealed class JarvisOrchestrator : IDisposable
         string? lastUnsentSay = null;
         string? extraTrustedNoteForNextTurn = null;
         var pendingCompletionCheck = CompletionCheckMode.None;
-        int turnLimit = TurnBudgetPolicy.BaseTurns;
+        int? turnLimitOverride = TurnLimitOverride;
+        int turnLimit = TurnBudgetPolicy.InitialLimit(turnLimitOverride);
         int turnsCompleted = 0;
 
         void MarkMemoReplyShown(ConversationMessage target, string shownSay, string actionsPart)
@@ -1378,6 +1426,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 return;
 
             turnsCompleted = turn;
+            lock (_lock) run.Turns = turn;
             List<string> liveSteering;
             bool resumedFromPause;
             bool engagedRecently;
@@ -1861,7 +1910,7 @@ public sealed class JarvisOrchestrator : IDisposable
                             lastStepAt = DateTimeOffset.UtcNow;
                             streamExecutedCount++;
                             anyActionsExecutedInTask = true;
-                            lock (_lock) _taskExecutedAnyAction = true;
+                            lock (_lock) { _taskExecutedAnyAction = true; run.Actions++; }
                             if (res.Ok && IsScreenMutatingOp(resolvedStep.Op)) taskChangedSomething = true;
                             if (OrchestratorHelpers.InfoGatheringOps.Contains(resolvedStep.Op)) taskRanInfoTool = true;
                             if (res.RequeriedAx)
@@ -2074,6 +2123,7 @@ public sealed class JarvisOrchestrator : IDisposable
                     if (lookVerdict == IdleTurnVerdict.Finish)
                     {
                         var stallMsg = IdleTurnPolicy.StalledFallbackReply;
+                        run.Outcome = TaskRunOutcome.Stalled;
                         MarkMemoReplyShown(memoMsg, stallMsg, actionsMemo);
                         NoteReplyDisplayed(stallMsg);
                         _state.AppendLog($"Jarvis: {stallMsg}");
@@ -2154,6 +2204,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (idleVerdict == IdleTurnVerdict.Finish)
                 {
                     var stallMsg = IdleTurnPolicy.StalledFallbackReply;
+                    run.Outcome = TaskRunOutcome.Stalled;
                     MarkMemoReplyShown(memoMsg, stallMsg, actionsMemo);
                     NoteReplyDisplayed(stallMsg);
                     _state.AppendLog($"Jarvis: {stallMsg}");
@@ -2241,6 +2292,8 @@ public sealed class JarvisOrchestrator : IDisposable
                         {
                             if (_state.IsReplyStreaming) _state.HideReply();
                             allResults.Add($"{resolvedStep.Op}: HARD-BLOCKED {risk.Reason}");
+                            run.Outcome = TaskRunOutcome.Blocked;
+                            run.Detail = risk.Reason;
                             _state.AppendLog($"Hard-blocked {resolvedStep.Op}: {risk.Reason}");
                             _state.PendingConfirmation = null;
                             _state.Phase = JarvisPhase.Sleeping;
@@ -2256,6 +2309,8 @@ public sealed class JarvisOrchestrator : IDisposable
                             if (!approved)
                             {
                                 allResults.Add($"{resolvedStep.Op}: CANCELLED by user ({risk.Summary})");
+                                run.Outcome = TaskRunOutcome.Declined;
+                                run.Detail = risk.Summary;
                                 _state.AppendLog($"Cancelled: {risk.Summary}");
                                 _state.PendingConfirmation = null;
                                 _state.Phase = JarvisPhase.Sleeping;
@@ -2311,7 +2366,7 @@ public sealed class JarvisOrchestrator : IDisposable
                         return;
                     }
                     anyActionsExecutedInTask = true;
-                    lock (_lock) _taskExecutedAnyAction = true;
+                    lock (_lock) { _taskExecutedAnyAction = true; run.Actions++; }
                     if (res.Ok && IsScreenMutatingOp(resolvedStep.Op)) taskChangedSomething = true;
                     if (OrchestratorHelpers.InfoGatheringOps.Contains(resolvedStep.Op)) taskRanInfoTool = true;
                     if (res.RequeriedAx)
@@ -2410,6 +2465,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 if (waitVerdict == IdleTurnVerdict.Finish)
                 {
                     var stallMsg = IdleTurnPolicy.StalledFallbackReply;
+                    run.Outcome = TaskRunOutcome.Stalled;
                     MarkMemoReplyShown(memoMsg, stallMsg, actionsMemo);
                     NoteReplyDisplayed(stallMsg);
                     _state.AppendLog($"Jarvis: {stallMsg}");
@@ -2483,6 +2539,7 @@ public sealed class JarvisOrchestrator : IDisposable
             }
 
             if (turn == turnLimit &&
+                TurnBudgetPolicy.AllowsAdaptiveExtension(turnLimitOverride) &&
                 TurnBudgetPolicy.ShouldExtend(turn, turnLimit, _journal.CurrentProgressNotes, consecutiveFailedTurns, unchangedStreak))
             {
                 turnLimit = TurnBudgetPolicy.NextLimit(turnLimit);
@@ -2514,6 +2571,11 @@ public sealed class JarvisOrchestrator : IDisposable
                 _state.LiveStatusText = "Checking screen";
             }
         }
+
+        if (finishedWithOutcome)
+            run.Outcome ??= TaskRunOutcome.Completed;
+        else if (!ct.IsCancellationRequested && turnsCompleted >= turnLimit)
+            run.Outcome ??= TaskRunOutcome.TurnLimit;
 
         if (finishedWithOutcome && pendingCompletionCheck.Kind != CompletionCheckModeKind.None && !ct.IsCancellationRequested)
         {
@@ -3767,7 +3829,7 @@ public sealed class JarvisOrchestrator : IDisposable
             case "new terminal tab" or "open new terminal tab" or "open a new terminal tab":
             {
                 if (IsFrontmostProtectedOrPrivacyBlocked(out var termFront, excluded)) return true;
-                if (IsAppProtectedOrPrivacyBlocked("Windows Terminal", "Windows Terminal", 0, excluded)) return true;
+                if (IsAppProtectedOrPrivacyBlocked(HostPlatform.TerminalAppName, HostPlatform.TerminalAppName, 0, excluded)) return true;
                 if (SafetyGate.TerminalAndScriptingApps.Contains(PrivacyAppPolicy.NormalizeProcessName(termFront.ProcessName)) ||
                     SafetyGate.TerminalAndScriptingApps.Contains(PrivacyAppPolicy.NormalizeProcessName(termFront.AppName)))
                 {
@@ -3775,7 +3837,7 @@ public sealed class JarvisOrchestrator : IDisposable
                 }
                 else
                 {
-                    var openRes = await _tools.OpenAppAsync("Windows Terminal", excluded, ct).ConfigureAwait(false);
+                    var openRes = await _tools.OpenAppAsync(HostPlatform.TerminalAppName, excluded, ct).ConfigureAwait(false);
                     if (openRes.Ok)
                     {
                         await Task.Delay(250, ct).ConfigureAwait(false);
@@ -3788,8 +3850,8 @@ public sealed class JarvisOrchestrator : IDisposable
             case "new terminal window" or "open new terminal window" or "open a new terminal window":
             {
                 if (InjectBlocked()) return true;
-                if (IsAppProtectedOrPrivacyBlocked("Windows Terminal", "Windows Terminal", 0, excluded)) return true;
-                await _tools.OpenAppAsync("Windows Terminal", excluded, ct).ConfigureAwait(false);
+                if (IsAppProtectedOrPrivacyBlocked(HostPlatform.TerminalAppName, HostPlatform.TerminalAppName, 0, excluded)) return true;
+                await _tools.OpenAppAsync(HostPlatform.TerminalAppName, excluded, ct).ConfigureAwait(false);
                 return true;
             }
             case "close tab" or "close this tab": if (InjectBlocked()) return true; _input.PressHotkey(["ctrl", "w"]); return true;
@@ -4639,7 +4701,20 @@ public sealed class JarvisOrchestrator : IDisposable
         return false;
     }
 
-    private Task<bool> RequestConfirmationAsync(SafetyRisk risk) =>
+    private async Task<bool> RequestConfirmationAsync(SafetyRisk risk)
+    {
+        bool approved = await RequestConfirmationCoreAsync(risk).ConfigureAwait(false);
+        if (!approved)
+        {
+            lock (_lock)
+            {
+                if (_activeRun is { } run) run.Declined++;
+            }
+        }
+        return approved;
+    }
+
+    private Task<bool> RequestConfirmationCoreAsync(SafetyRisk risk) =>
         _safety.RequestVerbalConfirmationAsync(
             risk,
             _state.RequireVoiceConfirmation,

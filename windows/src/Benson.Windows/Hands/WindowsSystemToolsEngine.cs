@@ -29,8 +29,6 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
     private const int MaxStderrCaptureBytes = 4_096;
     private const int MaxStdoutReturnChars = 6_000;
     private const int MaxStderrReturnChars = 2_000;
-    private const int MaxCdpJsonBytes = 2 * 1024 * 1024;
-    private const int MaxCdpMessageBytes = 8 * 1024 * 1024;
     private const long BrowserCacheTtlMs = 30_000;
     private const long AppPathCacheTtlMs = 60_000;
 
@@ -79,26 +77,17 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
 
     private readonly IAccessibilityEngine _ax;
     private readonly IInputInjector _input;
-    private readonly HttpClient _cdpHttp;
+    private readonly CdpBrowserClient _cdp = new();
     private readonly object _cacheLock = new();
     private (string Name, long ExpiresAt)? _defaultBrowserCache;
     private readonly Dictionary<string, (string Target, long ExpiresAt)> _appPathCache = new(StringComparer.OrdinalIgnoreCase);
     private (List<(string Name, string Path)> Items, long ExpiresAt)? _storeAppsCache;
-    private int _cdpRequestSeq;
     private bool _disposed;
 
     public WindowsSystemToolsEngine(IAccessibilityEngine ax, IInputInjector input)
     {
         _ax = ax ?? throw new ArgumentNullException(nameof(ax));
         _input = input ?? throw new ArgumentNullException(nameof(input));
-        var handler = new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false,
-            UseProxy = false,
-            ConnectTimeout = TimeSpan.FromSeconds(4),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
-        };
-        _cdpHttp = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
     }
 
     public string DefaultBrowserName()
@@ -456,19 +445,10 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             var match = tabs.FirstOrDefault(t =>
                 BrowserUrlHelpers.TabUrlMatchesHost(t.Url, target) ||
                 t.Title.Contains(target, StringComparison.OrdinalIgnoreCase));
-            if (match is not null && BrowserUrlHelpers.IsValidCdpTabId(match.Id))
+            if (match is not null && BrowserUrlHelpers.IsValidCdpTabId(match.Id) &&
+                await _cdp.CloseTabAsync(safePort, match.Id, ct).ConfigureAwait(false))
             {
-                try
-                {
-                    using var resp = await _cdpHttp.GetAsync($"http://127.0.0.1:{safePort}/json/close/{match.Id}", ct).ConfigureAwait(false);
-                    if (resp.IsSuccessStatusCode)
-                    {
-                        return new ToolExecResult(true, $"Closed tab: {PrivacyRedactor.RedactText(match.Title)}");
-                    }
-                }
-                catch
-                {
-                }
+                return new ToolExecResult(true, $"Closed tab: {PrivacyRedactor.RedactText(match.Title)}");
             }
         }
 
@@ -778,258 +758,48 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
         }, ct);
     }
 
-    public async Task<IReadOnlyList<CdpTabInfo>> ListCdpTabsAsync(int port, CancellationToken ct = default)
-    {
-        int safePort = ClampPort(port);
-        try
-        {
-            using var resp = await _cdpHttp.GetAsync(
-                $"http://127.0.0.1:{safePort}/json",
-                HttpCompletionOption.ResponseHeadersRead,
-                ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return [];
-            if (resp.Content.Headers.ContentLength is > MaxCdpJsonBytes) return [];
-            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            using var ms = new MemoryStream(8192);
-            var buf = new byte[8192];
-            int read;
-            while ((read = await stream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
-            {
-                if (ms.Length + read > MaxCdpJsonBytes) return [];
-                ms.Write(buf, 0, read);
-            }
-            string json = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return [];
+    public Task<IReadOnlyList<CdpTabInfo>> ListCdpTabsAsync(int port, CancellationToken ct = default) =>
+        _cdp.ListTabsAsync(port, ct);
 
-            var tabs = new List<CdpTabInfo>();
-            foreach (var el in doc.RootElement.EnumerateArray())
-            {
-                if (el.ValueKind != JsonValueKind.Object) continue;
-                string type = GetJsonString(el, "type");
-                if (!string.Equals(type, "page", StringComparison.Ordinal)) continue;
-                string id = GetJsonString(el, "id");
-                if (!BrowserUrlHelpers.IsValidCdpTabId(id)) continue;
-                string title = GetJsonString(el, "title");
-                string url = GetJsonString(el, "url");
-                string? wsUrl = el.TryGetProperty("webSocketDebuggerUrl", out var wp) && wp.ValueKind == JsonValueKind.String
-                    ? wp.GetString()
-                    : null;
-                tabs.Add(new CdpTabInfo(id, title, url, type, wsUrl));
-            }
-            return tabs;
-        }
-        catch
+    public Task<string?> CdpSummaryAsync(int port, CancellationToken ct = default) =>
+        _cdp.SummaryAsync(port, ct);
+
+    public Task<string?> CaptureCdpInteractiveDomAsync(int port, int maxElements = 40, CancellationToken ct = default) =>
+        _cdp.CaptureInteractiveDomAsync(port, _ax.FocusedWindowHint(_ax.GetFrontmostApp().Pid), maxElements, ct);
+
+    public Task<ToolExecResult> BrowserEvalJsAsync(string script, int? cdpPort = null, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(script) || script.Contains('\0') || cdpPort is null)
         {
-            return [];
+            return _cdp.EvalJsAsync(script, cdpPort, preferredTitle: null, ct);
         }
+        return _cdp.EvalJsAsync(script, cdpPort, _ax.FocusedWindowHint(_ax.GetFrontmostApp().Pid), ct);
     }
 
-    public async Task<string?> CdpSummaryAsync(int port, CancellationToken ct = default)
-    {
-        int safePort = ClampPort(port);
-        var tabs = await ListCdpTabsAsync(safePort, ct).ConfigureAwait(false);
-        if (tabs.Count == 0) return null;
+    public Task<byte[]?> CdpCaptureScreenshotAsync(int port, string? tabId = null, CancellationToken ct = default) =>
+        _cdp.CaptureScreenshotAsync(port, tabId, _ax.FocusedWindowHint(_ax.GetFrontmostApp().Pid), ct);
 
-        var sb = new StringBuilder();
-        sb.AppendLine($"Browser CDP Tabs (port {safePort}):");
-        int count = Math.Min(12, tabs.Count);
-        for (int i = 0; i < count; i++)
-        {
-            var t = tabs[i];
-            string redactedTitle = PrivacyRedactor.RedactText(t.Title);
-            string title = redactedTitle.Length <= 50 ? redactedTitle : redactedTitle[..50];
-            sb.AppendLine($"  Tab {i + 1}: \"{title}\" ({BrowserUrlHelpers.SanitizedTabUrl(t.Url)})");
-        }
-        return sb.ToString().TrimEnd();
-    }
-
-    public async Task<string?> CaptureCdpInteractiveDomAsync(int port, int maxElements = 40, CancellationToken ct = default)
-    {
-        int cap = Math.Clamp(maxElements, 5, 60);
-        string js = $$"""
-            (() => {
-              const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
-              const nodes = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[contenteditable="true"]');
-              const out = [];
-              for (const el of nodes) {
-                if (out.length >= {{cap}}) break;
-                if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') continue;
-                const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
-                if (ac.some(t => t === 'current-password' || t === 'new-password' || t === 'one-time-code' || t === 'cc-number' || t === 'cc-csc')) continue;
-                const r = el.getBoundingClientRect();
-                if (r.width < 6 || r.height < 6 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
-                const st = window.getComputedStyle(el);
-                if (st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity) === 0) continue;
-                const label = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 48);
-                if (!label && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') continue;
-                out.push(`${el.tagName.toLowerCase()} "${label}" @(${Math.round(r.left + r.width/2)},${Math.round(r.top + r.height/2)}) ${Math.round(r.width)}x${Math.round(r.height)}`);
-              }
-              return out.join('\n');
-            })()
-            """;
-
-        string? preferredTitle = _ax.FocusedWindowHint(_ax.GetFrontmostApp().Pid);
-        var (ok, fullJson, _) = await SendCdpCommandAsync(
-            port,
-            tabId: null,
-            preferredTitle,
-            "Runtime.evaluate",
-            new { expression = js, returnByValue = true },
-            TimeSpan.FromMilliseconds(1800),
-            ct).ConfigureAwait(false);
-
-        if (!ok || string.IsNullOrEmpty(fullJson)) return null;
-        try
-        {
-            using var doc = JsonDocument.Parse(fullJson);
-            if (doc.RootElement.TryGetProperty("result", out var res) &&
-                res.TryGetProperty("result", out var inner) &&
-                inner.TryGetProperty("value", out var val) &&
-                val.ValueKind == JsonValueKind.String)
-            {
-                string trimmed = PrivacyRedactor.RedactText((val.GetString() ?? string.Empty).Trim());
-                return trimmed.Length > 0
-                    ? "Interactive Browser DOM (viewport CSS px - reference only; use screenshot px for click/annotate):\n" + trimmed
-                    : null;
-            }
-        }
-        catch
-        {
-        }
-        return null;
-    }
-
-    public async Task<ToolExecResult> BrowserEvalJsAsync(string script, int? cdpPort = null, CancellationToken ct = default)
-    {
-        if (string.IsNullOrEmpty(script) || script.Contains('\0'))
-        {
-            return new ToolExecResult(false, "Blocked empty or NUL-containing script");
-        }
-        if (cdpPort is not { } port)
-        {
-            return new ToolExecResult(false, "Browser CDP is disabled in Settings");
-        }
-
-        string? preferredTitle = _ax.FocusedWindowHint(_ax.GetFrontmostApp().Pid);
-        var (ok, fullJson, errOrSummary) = await SendCdpCommandAsync(
-            port,
-            tabId: null,
-            preferredTitle,
-            "Runtime.evaluate",
-            new { expression = script, returnByValue = true, awaitPromise = true },
-            TimeSpan.FromSeconds(3),
-            ct).ConfigureAwait(false);
-
-        if (!ok)
-        {
-            string err = PrivacyRedactor.RedactText(errOrSummary);
-            if (err.Length > 3000) err = err[..3000];
-            return new ToolExecResult(false, err);
-        }
-        string output = PrivacyRedactor.RedactText(fullJson ?? errOrSummary);
-        if (output.Length > 3000) output = output[..3000];
-        return new ToolExecResult(true, output);
-    }
-
-    public async Task<byte[]?> CdpCaptureScreenshotAsync(int port, string? tabId = null, CancellationToken ct = default)
-    {
-        string? preferredTitle = _ax.FocusedWindowHint(_ax.GetFrontmostApp().Pid);
-        var (ok, fullJson, _) = await SendCdpCommandAsync(
-            port,
-            tabId,
-            preferredTitle,
-            "Page.captureScreenshot",
-            new { format = "jpeg", quality = 58 },
-            TimeSpan.FromMilliseconds(2500),
-            ct).ConfigureAwait(false);
-
-        if (!ok || string.IsNullOrEmpty(fullJson)) return null;
-        try
-        {
-            using var doc = JsonDocument.Parse(fullJson);
-            if (doc.RootElement.TryGetProperty("result", out var res) &&
-                res.TryGetProperty("data", out var dataProp) &&
-                dataProp.ValueKind == JsonValueKind.String)
-            {
-                string? b64 = dataProp.GetString();
-                return string.IsNullOrEmpty(b64) ? null : Convert.FromBase64String(b64);
-            }
-        }
-        catch
-        {
-        }
-        return null;
-    }
-
-    public async Task<bool> CdpDispatchClickAsync(
+    public Task<bool> CdpDispatchClickAsync(
         int port,
         string tabId,
         double x,
         double y,
         bool doubleClick = false,
         bool rightClick = false,
-        CancellationToken ct = default)
-    {
-        if (!BrowserUrlHelpers.IsValidCdpTabId(tabId) || !double.IsFinite(x) || !double.IsFinite(y)) return false;
-        string button = rightClick ? "right" : "left";
-        int clicks = doubleClick ? 2 : 1;
+        CancellationToken ct = default) =>
+        _cdp.DispatchClickAsync(port, tabId, x, y, doubleClick, rightClick, ct);
 
-        _ = await SendCdpCommandAsync(port, tabId, null, "Input.dispatchMouseEvent", new { type = "mouseMoved", x, y }, TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
-        for (int n = 1; n <= clicks; n++)
-        {
-            var down = await SendCdpCommandAsync(port, tabId, null, "Input.dispatchMouseEvent", new { type = "mousePressed", x, y, button, clickCount = n }, TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
-            if (!down.Ok) return false;
-            var up = await SendCdpCommandAsync(port, tabId, null, "Input.dispatchMouseEvent", new { type = "mouseReleased", x, y, button, clickCount = n }, TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
-            if (!up.Ok) return false;
-        }
-        return true;
-    }
+    public Task<bool> CdpInsertTextAsync(int port, string tabId, string text, CancellationToken ct = default) =>
+        _cdp.InsertTextAsync(port, tabId, text, ct);
 
-    public async Task<bool> CdpInsertTextAsync(int port, string tabId, string text, CancellationToken ct = default)
-    {
-        if (!BrowserUrlHelpers.IsValidCdpTabId(tabId) || text is null) return false;
-        var res = await SendCdpCommandAsync(port, tabId, null, "Input.insertText", new { text }, TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
-        return res.Ok;
-    }
-
-    public async Task<bool> CdpDispatchKeyAsync(int port, string tabId, string key, CancellationToken ct = default)
-    {
-        if (!BrowserUrlHelpers.IsValidCdpTabId(tabId) || string.IsNullOrEmpty(key)) return false;
-        (string normKey, int vk) = key.Trim().ToLowerInvariant() switch
-        {
-            "return" or "enter" => ("Enter", 13),
-            "escape" or "esc" => ("Escape", 27),
-            "tab" => ("Tab", 9),
-            "backspace" or "bksp" => ("Backspace", 8),
-            "delete" or "del" => ("Delete", 46),
-            "space" or " " => (" ", 32),
-            "up" or "arrowup" => ("ArrowUp", 38),
-            "down" or "arrowdown" => ("ArrowDown", 40),
-            "left" or "arrowleft" => ("ArrowLeft", 37),
-            "right" or "arrowright" => ("ArrowRight", 39),
-            "home" => ("Home", 36),
-            "end" => ("End", 35),
-            "pageup" => ("PageUp", 33),
-            "pagedown" => ("PageDown", 34),
-            _ => (key, key.Length == 1 ? char.ToUpperInvariant(key[0]) : 0)
-        };
-
-        var down = await SendCdpCommandAsync(port, tabId, null, "Input.dispatchKeyEvent", new { type = "keyDown", key = normKey, windowsVirtualKeyCode = vk }, TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
-        if (!down.Ok) return false;
-        var up = await SendCdpCommandAsync(port, tabId, null, "Input.dispatchKeyEvent", new { type = "keyUp", key = normKey, windowsVirtualKeyCode = vk }, TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
-        return up.Ok;
-    }
+    public Task<bool> CdpDispatchKeyAsync(int port, string tabId, string key, CancellationToken ct = default) =>
+        _cdp.DispatchKeyAsync(port, tabId, key, ct);
 
     public async Task<bool> CdpFocusTabAsync(int port, string tabId, CancellationToken ct = default)
     {
-        int safePort = ClampPort(port);
-        if (!BrowserUrlHelpers.IsValidCdpTabId(tabId)) return false;
-
         try
         {
-            using var resp = await _cdpHttp.GetAsync($"http://127.0.0.1:{safePort}/json/activate/{tabId}", ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return false;
+            if (!await _cdp.ActivateTabAsync(port, tabId, ct).ConfigureAwait(false)) return false;
 
             string browser = DefaultBrowserName();
             string procAlias = browser switch
@@ -1158,108 +928,6 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
             SpeechRecognition: speechAvailable,
             Accessibility: true,
             ScreenRecording: true);
-    }
-
-    private async Task<(bool Ok, string? FullJson, string Summary)> SendCdpCommandAsync(
-        int port,
-        string? tabId,
-        string? preferredTitle,
-        string method,
-        object parameters,
-        TimeSpan timeout,
-        CancellationToken ct)
-    {
-        int safePort = ClampPort(port);
-        var tabs = await ListCdpTabsAsync(safePort, ct).ConfigureAwait(false);
-        CdpTabInfo? targetTab = null;
-
-        if (!string.IsNullOrEmpty(tabId))
-        {
-            if (!BrowserUrlHelpers.IsValidCdpTabId(tabId))
-                return (false, null, "Invalid CDP tab ID");
-            targetTab = tabs.FirstOrDefault(t =>
-                t.Id == tabId && BrowserUrlHelpers.IsValidLocalCdpWebSocketUrl(t.WebSocketDebuggerUrl, safePort));
-        }
-        else
-        {
-            targetTab = BrowserUrlHelpers.SelectBestCdpTab(tabs, safePort, preferredTitle);
-        }
-
-        if (targetTab is null ||
-            string.IsNullOrEmpty(targetTab.WebSocketDebuggerUrl) ||
-            !BrowserUrlHelpers.IsValidLocalCdpWebSocketUrl(targetTab.WebSocketDebuggerUrl, safePort))
-        {
-            return (false, null, "No local CDP browser tab available");
-        }
-
-        int reqId = (Interlocked.Increment(ref _cdpRequestSeq) & 0x7FFF_FFFF) % 900_000 + 1;
-        string payload = JsonSerializer.Serialize(new { id = reqId, method, @params = parameters });
-        byte[] payloadBytes = Encoding.UTF8.GetBytes(payload);
-
-        using var ws = new ClientWebSocket();
-        ws.Options.Proxy = null;
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(timeout);
-
-        try
-        {
-            await ws.ConnectAsync(new Uri(targetTab.WebSocketDebuggerUrl), timeoutCts.Token).ConfigureAwait(false);
-            await ws.SendAsync(payloadBytes, WebSocketMessageType.Text, endOfMessage: true, timeoutCts.Token).ConfigureAwait(false);
-
-            var recvBuf = new byte[16_384];
-            using var msgStream = new MemoryStream(16_384);
-
-            while (ws.State == WebSocketState.Open && !timeoutCts.IsCancellationRequested)
-            {
-                msgStream.SetLength(0);
-                WebSocketReceiveResult recv;
-                do
-                {
-                    recv = await ws.ReceiveAsync(recvBuf, timeoutCts.Token).ConfigureAwait(false);
-                    if (recv.MessageType == WebSocketMessageType.Close)
-                    {
-                        return (false, null, "CDP WebSocket closed");
-                    }
-                    if (msgStream.Length + recv.Count > MaxCdpMessageBytes)
-                    {
-                        return (false, null, "CDP response exceeded maximum size");
-                    }
-                    msgStream.Write(recvBuf, 0, recv.Count);
-                } while (!recv.EndOfMessage);
-
-                if (recv.MessageType is not (WebSocketMessageType.Text or WebSocketMessageType.Binary))
-                    continue;
-
-                string rawText = Encoding.UTF8.GetString(msgStream.GetBuffer(), 0, (int)msgStream.Length);
-                var parsed = BrowserUrlHelpers.ExtractCdpResponse(rawText, reqId, MaxCdpMessageBytes);
-                if (!parsed.Matched) continue;
-
-                try
-                {
-                    if (ws.State == WebSocketState.Open)
-                    {
-                        using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        closeCts.CancelAfter(250);
-                        await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, string.Empty, closeCts.Token).ConfigureAwait(false);
-                    }
-                }
-                catch { }
-
-                return parsed.Ok
-                    ? (true, rawText, parsed.ValueOrError)
-                    : (false, rawText, parsed.ValueOrError);
-            }
-
-            return (false, null, "CDP WebSocket closed before reply");
-        }
-        catch (OperationCanceledException)
-        {
-            return (false, null, ct.IsCancellationRequested ? "CDP request cancelled" : "CDP command timed out");
-        }
-        catch (Exception ex)
-        {
-            return (false, null, $"CDP error: {ex.Message}");
-        }
     }
 
     private bool TryReuseBrowserTabViaUia(string normalizedUrl, string host, bool activateBrowser, out string detail)
@@ -2054,6 +1722,6 @@ public sealed class WindowsSystemToolsEngine : ISystemToolsEngine, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _cdpHttp.Dispose();
+        _cdp.Dispose();
     }
 }

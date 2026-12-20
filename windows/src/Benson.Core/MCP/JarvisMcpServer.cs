@@ -19,7 +19,9 @@ namespace Benson.Core.MCP;
 public sealed class JarvisMcpServer
 {
     public const string ProtocolVersion = "2024-11-05";
-    public const string ServerName = "benson-windows";
+    public static string ServerName => HostPlatform.IsLinux ? "benson-linux" : "benson-windows";
+
+    private static string AxTreeName => HostPlatform.IsLinux ? "AT-SPI accessibility" : "UI Automation";
     public const string FallbackServerVersion = "0.5.8";
     private const int MaxStdioLineBytes = 4 * 1024 * 1024;
 
@@ -167,7 +169,9 @@ public sealed class JarvisMcpServer
         {
             path = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(path))
-                path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Benson", "Benson.exe");
+                path = HostPlatform.IsLinux
+                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "benson")
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Benson", "Benson.exe");
         }
         var root = new JsonObject
         {
@@ -810,18 +814,18 @@ public sealed class JarvisMcpServer
     {
         JsonArray baseDefs =
         [
-            Tool("benson_observe", "Observe the current desktop state: frontmost window metadata, live cursor position, Privacy-Shield-redacted UI Automation tree, and an optional screenshot.",
+            Tool("benson_observe", $"Observe the current desktop state: frontmost window metadata, live cursor position, Privacy-Shield-redacted {AxTreeName} tree, and an optional screenshot.",
                 new JsonObject
                 {
-                    ["max_elements"] = Prop("integer", "Max UIA elements to return (default 60)."),
+                    ["max_elements"] = Prop("integer", $"Max {HostPlatform.AccessibilityApiName} elements to return (default 60)."),
                     ["include_screenshot"] = Prop("boolean", "If true, also capture a Privacy-Shield-redacted JPEG screenshot."),
                     ["active_window_only"] = Prop("boolean", "When include_screenshot is true, crop strictly to the focused window.")
                 }),
-            Tool("benson_desktop_context", "Read the frontmost Windows window metadata, live cursor position, and Privacy-Shield-redacted UI Automation tree.",
-                new JsonObject { ["max_elements"] = Prop("integer", "Max UIA elements to return (default 60).") }),
+            Tool("benson_desktop_context", $"Read the frontmost {HostPlatform.OsName} window metadata, live cursor position, and Privacy-Shield-redacted {AxTreeName} tree.",
+                new JsonObject { ["max_elements"] = Prop("integer", $"Max {HostPlatform.AccessibilityApiName} elements to return (default 60).") }),
             Tool("benson_screenshot", "Capture the active display (or focused window) as a Privacy-Shield-redacted JPEG image.",
                 new JsonObject { ["active_window_only"] = Prop("boolean", "If true, crop strictly to the focused window.") }),
-            Tool("benson_click", "Safely click a Windows UI element by UIA `ax_id`, visible `text` (OCR + Jev icon grounding), or global screen `(x, y)` coordinates. Supports `background: true`.",
+            Tool("benson_click", $"Safely click a {HostPlatform.OsName} UI element by {HostPlatform.AccessibilityApiName} `ax_id`, visible `text` (OCR + Jev icon grounding), or global screen `(x, y)` coordinates. Supports `background: true`.",
                 new JsonObject
                 {
                     ["ax_id"] = Prop("integer"),
@@ -848,7 +852,7 @@ public sealed class JarvisMcpServer
                     ["x"] = Prop("number"),
                     ["y"] = Prop("number")
                 }),
-            Tool("benson_open_app", "Launch an installed Windows app (blocks hidden privacy apps).",
+            Tool("benson_open_app", $"Launch an installed {HostPlatform.OsName} app (blocks hidden privacy apps).",
                 new JsonObject { ["app"] = Prop("string") }, ["app"]),
             Tool("benson_open_url", "Open a public HTTP(S) URL in the default browser, reusing an existing tab on the same domain.",
                 new JsonObject { ["url"] = Prop("string"), ["background"] = Prop("boolean") }, ["url"]),

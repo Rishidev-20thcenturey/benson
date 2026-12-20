@@ -136,6 +136,20 @@ public sealed class SafetyGate
         "/library/messages/",
         "/library/safari/",
         "/library/containers/com.apple.mail/",
+        // Linux keyrings, browser profiles and Benson's own data
+        ".local/share/keyrings",
+        "secret-tool lookup",
+        "secret-tool search",
+        "secret-tool clear",
+        "kwallet-query",
+        "kwalletcli",
+        ".config/google-chrome/",
+        ".config/chromium/",
+        ".config/bravesoftware/",
+        ".config/microsoft-edge/",
+        ".mozilla/firefox/",
+        ".local/share/benson/",
+        ".config/benson/",
         "login data",
         "logins.json",
         "key4.db",
@@ -191,6 +205,7 @@ public sealed class SafetyGate
         "python", "python3", "perl", "ruby", "node", "swift", "osascript",
         "awk", "sed", "xargs", "sqlite3", "tar", "zip",
         "env", "printenv", "pbcopy", "pbpaste", "keychain",
+        "pkexec", "doas", "systemctl", "passwd", "secret-tool", "xclip", "xsel", "wl-copy", "wl-paste",
         "cat", "more",
         // Windows / PowerShell
         "del", "erase", "rd", "remove-item", "clear-content", "set-content", "out-file",
@@ -258,6 +273,9 @@ public sealed class SafetyGate
         "powershell", "powershell 7", "pwsh", "windows powershell", "windowspowershell", "powershell_ise", "conhost", "openconsole",
         "git bash", "mintty", "bash", "wsl", "ubuntu",
         "iterm", "iterm2", "warp", "ghostty", "alacritty", "kitty", "hyper", "wezterm", "tabby",
+        "gnome-terminal", "gnome-terminal-server", "gnome terminal", "konsole", "xterm", "uxterm", "tilix", "terminator",
+        "xfce4-terminal", "mate-terminal", "lxterminal", "qterminal", "guake", "yakuake", "kgx", "ptyxis", "foot",
+        "urxvt", "rxvt", "sakura", "terminology", "st", "x-terminal-emulator", "seahorse",
         "script editor", "automator", "shortcuts", "keychain access", "regedit", "registry editor",
         "mshta", "rundll32", "regsvr32", "wscript", "cscript", "certutil", "bitsadmin",
         "msiexec", "runas", "mmc", "control", "taskmgr", "reg", "forfiles", "pcalua"
@@ -294,7 +312,8 @@ public sealed class SafetyGate
     public static readonly HashSet<string> BrowserApps = new(StringComparer.OrdinalIgnoreCase)
     {
         "brave", "brave browser", "chrome", "google chrome", "msedge", "edge", "microsoft edge",
-        "firefox", "mozilla firefox", "safari", "arc", "orion", "vivaldi", "opera", "opera gx", "zen", "floorp", "waterfox"
+        "firefox", "mozilla firefox", "safari", "arc", "orion", "vivaldi", "opera", "opera gx", "zen", "floorp", "waterfox",
+        "chromium", "chromium browser", "chromium-browser", "google-chrome", "brave-browser", "microsoft-edge", "librewolf", "epiphany"
     };
 
     private static readonly HashSet<string> UiOps = new(StringComparer.Ordinal)

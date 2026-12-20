@@ -27,7 +27,21 @@ public static class PrivacyAppPolicy
         "lsaiso",
         "regedit",
         "taskmgr",
-        "mmc"
+        "mmc",
+        // Linux authentication and keyring prompts
+        "gcr-prompter",
+        "gcr4-ssh-askpass",
+        "polkit-gnome-authentication-agent-1",
+        "polkit-kde-authentication-agent-1",
+        "polkit-mate-authentication-agent-1",
+        "lxpolkit",
+        "xfce-polkit",
+        "pinentry",
+        "pinentry-gnome3",
+        "pinentry-gtk-2",
+        "pinentry-qt",
+        "ksshaskpass",
+        "ssh-askpass"
     ];
 
     public static readonly string[] SensitiveProcessOrBundlePrefixes =
@@ -71,6 +85,14 @@ public static class PrivacyAppPolicy
         "pwsafe",
         "passwordsafe",
         "signal",
+        // Linux keyring managers and Flatpak IDs
+        "seahorse",
+        "org.gnome.seahorse",
+        "kwalletmanager",
+        "kwalletmanager5",
+        "org.kde.kwalletmanager",
+        "org.keepassxc",
+        "com.bitwarden.desktop",
         // Cross-check macOS bundle IDs for shared test/policy consistency
         "com.apple.securityagent",
         "com.apple.localauthentication.uiagent",
