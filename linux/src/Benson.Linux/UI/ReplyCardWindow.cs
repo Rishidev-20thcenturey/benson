@@ -145,7 +145,7 @@ internal sealed class ReplyCardWindow : Window
     {
         if (!IsVisible) return null;
         double scale = Screens.Primary?.Scaling ?? 1.0;
-        return new RectD(Position.X, Position.Y, Bounds.Width * scale, Bounds.Height * scale);
+        return new RectD(Position.X, Position.Y, ClientSize.Width * scale, ClientSize.Height * scale);
     }
 
     public void DisposeCard()

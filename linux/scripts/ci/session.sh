@@ -79,6 +79,16 @@ for _ in $(seq 1 60); do
 done
 check $found "desktop app shows its top bar"
 sleep 2
+BAR="$(xdotool search --onlyvisible --name "^Benson$" 2>/dev/null | head -n 1)"
+if [ -n "$BAR" ]; then
+  eval "$(xdotool getwindowgeometry --shell "$BAR")"
+  center=$((X + WIDTH / 2))
+  echo "Top bar at x=$X, width $WIDTH, center $center (screen center 640)"
+  [ "$center" -gt 610 ] && [ "$center" -lt 670 ]
+  check $? "top bar is centered at the top of the screen"
+else
+  check 1 "top bar is centered at the top of the screen"
+fi
 import -window root "$OUT/desktop.png" 2>/dev/null || true
 kill -0 "$GUI" 2>/dev/null
 check $? "desktop app keeps running"

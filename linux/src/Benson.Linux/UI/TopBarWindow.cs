@@ -555,13 +555,21 @@ internal sealed class TopBarWindow : Window
         }
     }
 
+    // The window sizes itself to its content, so it is placed again whenever that size changes.
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == ClientSizeProperty && !_disposed) PlaceAtTop();
+    }
+
     private void PlaceAtTop()
     {
         var screen = Screens.Primary ?? Screens.All.FirstOrDefault();
         if (screen is null) return;
         var work = screen.WorkingArea;
         double scale = screen.Scaling;
-        double width = (Bounds.Width > 1 ? Bounds.Width : (_typing ? TypingWidth : ReadyWidth) + 20) * scale;
+        double expected = (_typing ? TypingWidth : ReadyWidth) + 20;
+        double width = (ClientSize.Width > 1 ? ClientSize.Width : expected) * scale;
         var frame = new RectD(work.X, work.Y, work.Width, work.Height);
         var placement = StatusPillPolicy.ParsePlacement(_state.StatusPillPlacement);
         double x = StatusPillPolicy.PanelOriginX(placement, frame, width, margin: 8 * scale);
@@ -574,7 +582,7 @@ internal sealed class TopBarWindow : Window
     {
         if (!IsVisible) return null;
         double scale = Screens.Primary?.Scaling ?? 1.0;
-        return new RectD(Position.X, Position.Y, Bounds.Width * scale, Bounds.Height * scale);
+        return new RectD(Position.X, Position.Y, ClientSize.Width * scale, ClientSize.Height * scale);
     }
 
     // ---------------- typing ----------------
