@@ -16,8 +16,8 @@ export NO_AT_BRIDGE=0
 export GTK_A11Y=atspi
 # Wake the accessibility bus (D-Bus activation starts at-spi-bus-launcher and the registry).
 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress >/dev/null 2>&1 || true
-# A login keyring unlocked with an empty password.
-eval "$(printf '' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null)" || true
+# A login keyring, created and unlocked the way PAM does it at login (--login reads the password from stdin).
+printf 'benson-ci' | gnome-keyring-daemon --daemonize --login > /dev/null 2>&1 || true
 eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null)" || true
 openbox --sm-disable >/dev/null 2>&1 &
 sleep 1.5

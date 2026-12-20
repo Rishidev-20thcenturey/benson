@@ -325,6 +325,10 @@ internal sealed class SecretServiceStore : ISecretStore, IDisposable
         }
     }
 
+    /// <summary>
+    /// The default collection; else the first existing one; else a new "Login" collection made the default
+    /// (the keyring then asks the user to choose its password, as GNOME does for a first keyring).
+    /// </summary>
     private static async Task<string> ResolveCollectionAsync(DBusConnection bus)
     {
         try
@@ -337,8 +341,48 @@ internal sealed class SecretServiceStore : ISecretStore, IDisposable
         catch
         {
         }
-        // No default collection yet (a fresh keyring): the alias path still works with most providers.
-        return DefaultAlias;
+
+        try
+        {
+            var collections = await bus.GetPropertyAsync(Service, ServicePath, ServiceIface, "Collections").ConfigureAwait(false);
+            if (collections.Type == VariantValueType.Array)
+            {
+                for (int i = 0; i < collections.Count; i++)
+                {
+                    string c = collections.GetItem(i).GetObjectPathAsString();
+                    if (c.Length > 1 && !c.EndsWith("/session", StringComparison.Ordinal)) return c;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            var (created, prompt) = await bus.CallAsync(Service, ServicePath, ServiceIface, "CreateCollection", "a{sv}s",
+                (ref MessageWriter w) =>
+                {
+                    var props = w.WriteDictionaryStart();
+                    w.WriteDictionaryEntryStart();
+                    w.WriteString("org.freedesktop.Secret.Collection.Label");
+                    w.WriteVariantString("Login");
+                    w.WriteDictionaryEnd(props);
+                    w.WriteString("default");
+                },
+                static (Message m, object? _) =>
+                {
+                    var r = m.GetBodyReader();
+                    return (r.ReadObjectPathAsString(), r.ReadObjectPathAsString());
+                }, TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            if (created != "/") return created;
+            if (prompt != "/" && await RunPromptAsync(bus, prompt).ConfigureAwait(false))
+                return DefaultAlias;
+        }
+        catch
+        {
+        }
+        return "/";
     }
 
     private async Task<bool> DeleteAsync(SecretAccount account)

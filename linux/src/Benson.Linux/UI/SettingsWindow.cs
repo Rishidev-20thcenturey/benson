@@ -80,7 +80,8 @@ internal sealed class SettingsWindow : Window
         _tabs.Items.Add(Tab("Privacy", BuildPrivacy()));
         _tabs.Items.Add(Tab("About", BuildAbout()));
         _tabs.SelectedIndex = Math.Min(selected, _tabs.Items.Count - 1);
-        Content = new DockPanel { Margin = new Thickness(12), Children = { _tabs } };
+        // The tab control is created once and only its pages are rebuilt; re-parenting it would throw.
+        Content ??= new DockPanel { Margin = new Thickness(12), Children = { _tabs } };
     }
 
     public void ShowTab(int index)
