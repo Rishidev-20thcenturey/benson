@@ -869,10 +869,7 @@ public struct SettingsView: View {
                 Link("Get an OpenRouter key", destination: url).font(.caption)
             }
             Divider()
-            OpenRouterModelPicker(
-                selection: $appState.openRouterModelID,
-                imageSelection: $appState.openRouterImageModelID
-            )
+            OpenRouterModelPicker(selection: $appState.openRouterModelID)
         }
     }
 
