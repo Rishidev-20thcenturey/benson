@@ -137,8 +137,11 @@ public sealed class AgentCoreSchedulerTests
             Assert.That(fired, Is.Empty);
 
             // After wake past deadline: fires immediately via wall-clock comparison!
-            clock = clock.AddMinutes(15);
-            Assert.That(reloaded.CheckDueItemsNow(clock), Is.EqualTo(1));
+            // The wake time is passed in rather than set on `clock`: the scheduler's own background
+            // driver reads `clock` too, and moving it would let the driver fire the item first and
+            // leave this explicit check with nothing to do.
+            var afterWake = clock.AddMinutes(15);
+            Assert.That(reloaded.CheckDueItemsNow(afterWake), Is.EqualTo(1));
             Assert.That(fired, Has.Count.EqualTo(1));
             Assert.That(fired[0].FromUntrustedPlan, Is.True);
             Assert.That(reloaded.Items, Is.Empty);
