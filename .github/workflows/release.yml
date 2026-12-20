@@ -1,7 +1,7 @@
 name: Release
 
-# One tag releases both apps: the Mac app and the Windows app are built and tested from the same
-# commit, and a single GitHub Release carries all three archives and one SHA256SUMS.txt.
+# One tag releases every app: the Mac, Windows and Linux apps are built and tested from the same
+# commit, and a single GitHub Release carries all five archives and one SHA256SUMS.txt.
 # Run it by hand (Actions > Release > Run workflow) to build and test everything without
 # publishing. Only a pushed v* tag publishes.
 on:
@@ -23,7 +23,7 @@ env:
   RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0-dryrun' }}
 
 jobs:
-  # A tag never publishes unless the same commit builds and passes both test suites
+  # A tag never publishes unless the same commit builds and passes every test suite
   # (which include the offline voice regression harness and the shared golden vectors).
   mac-test:
     # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
@@ -339,9 +339,64 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Publishes only for a pushed v* tag, and only once both apps have built and passed.
+  linux-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Run unit tests
+        run: dotnet test src/Benson.Linux.Tests/Benson.Linux.Tests.csproj -c Release --verbosity normal
+
+      # build.sh takes the version from GITHUB_REF_NAME when it is a v* tag, and otherwise keeps the
+      # version in the .csproj files.
+      - name: Publish self-contained linux-x64
+        run: ./scripts/build.sh linux-x64 --skip-tests
+
+      - name: Publish self-contained linux-arm64
+        run: ./scripts/build.sh linux-arm64 --skip-tests
+
+      - name: Smoke-test MCP initialize over stdio (linux-x64)
+        run: |
+          set -euo pipefail
+          RESP="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | env -u DISPLAY -u WAYLAND_DISPLAY timeout 60 dist/Benson-linux-x64/Benson --mcp)"
+          echo "$RESP"
+          printf '%s' "$RESP" | grep -q '"benson-linux"'
+
+      - name: Package release archives
+        run: |
+          set -euo pipefail
+          test -n "${RELEASE_TAG}"
+          mkdir -p dist/release
+          for rid in linux-x64 linux-arm64; do
+            STAGE="dist/stage/Benson-${RELEASE_TAG}-${rid}"
+            rm -rf "$STAGE"
+            mkdir -p "$(dirname "$STAGE")"
+            cp -R "dist/Benson-${rid}" "$STAGE"
+            ARCHIVE="dist/release/Benson-${RELEASE_TAG}-${rid}.tar.gz"
+            tar -C dist/stage -czf "$ARCHIVE" "Benson-${RELEASE_TAG}-${rid}"
+            sha256sum "$ARCHIVE"
+          done
+
+      - name: Upload Linux archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: linux/dist/release/Benson-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes only for a pushed v* tag, and only once every app has built and passed.
   publish:
-    needs: [mac-build, windows-build]
+    needs: [mac-build, windows-build, linux-build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -359,9 +414,9 @@ jobs:
         working-directory: release
         run: |
           set -euo pipefail
-          sha256sum Benson-*.zip > SHA256SUMS.txt
+          sha256sum Benson-*.zip Benson-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          test "$(wc -l < SHA256SUMS.txt)" -eq 3
+          test "$(wc -l < SHA256SUMS.txt)" -eq 5
 
       - name: Create GitHub Release
         env:
@@ -377,6 +432,8 @@ jobs:
             "release/Benson-${RELEASE_TAG}-macos-arm64.zip"
             "release/Benson-${RELEASE_TAG}-win-x64.zip"
             "release/Benson-${RELEASE_TAG}-win-arm64.zip"
+            "release/Benson-${RELEASE_TAG}-linux-x64.tar.gz"
+            "release/Benson-${RELEASE_TAG}-linux-arm64.tar.gz"
             "release/SHA256SUMS.txt"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

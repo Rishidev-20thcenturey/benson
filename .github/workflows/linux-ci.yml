@@ -1,0 +1,93 @@
+name: CI (Linux)
+
+# The Linux app lives in linux/ and shares windows/src/Benson.Core with the Windows app, so it runs when
+# either changes (plus the shared voice data and the two speech files it compiles from windows/).
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "linux/**"
+      - "windows/src/Benson.Core/**"
+      - "windows/src/Benson.Tests/**"
+      - "windows/src/Benson.Windows/Audio/SherpaParakeetStt.cs"
+      - "windows/src/Benson.Windows/Audio/SherpaSileroVad.cs"
+      - "windows/resources/**"
+      - "docs/icon.png"
+      - ".github/workflows/linux-ci.yml"
+  pull_request:
+    paths:
+      - "linux/**"
+      - "windows/src/Benson.Core/**"
+      - "windows/src/Benson.Tests/**"
+      - "windows/src/Benson.Windows/Audio/SherpaParakeetStt.cs"
+      - "windows/src/Benson.Windows/Audio/SherpaSileroVad.cs"
+      - "windows/resources/**"
+      - "docs/icon.png"
+      - ".github/workflows/linux-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Unit tests (Linux app)
+        run: dotnet test src/Benson.Linux.Tests/Benson.Linux.Tests.csproj -c Release --verbosity normal
+
+      # The shared core runs on Linux here, so its suite runs on Linux too (case-sensitive paths and all).
+      - name: Unit tests (shared core)
+        run: dotnet test ../windows/src/Benson.Tests/Benson.Tests.csproj -c Release --verbosity normal
+
+      - name: Publish self-contained linux-x64
+        run: ./scripts/build.sh linux-x64 --skip-tests
+
+      - name: Publish self-contained linux-arm64
+        run: ./scripts/build.sh linux-arm64 --skip-tests
+
+      - name: Smoke-test MCP initialize over stdio (no display)
+        run: |
+          set -euo pipefail
+          RESP="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | env -u DISPLAY -u WAYLAND_DISPLAY timeout 60 dist/Benson-linux-x64/Benson --mcp)"
+          echo "$RESP"
+          printf '%s' "$RESP" | grep -q '"benson-linux"'
+          dist/Benson-linux-x64/Benson --version
+
+      - name: Install desktop packages for the smoke test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb x11-utils xdotool openbox dbus dbus-x11 at-spi2-core gnome-keyring libglib2.0-bin \
+            python3-gi gir1.2-gtk-3.0 imagemagick \
+            gstreamer1.0-plugins-base gstreamer1.0-tools libgstreamer1.0-0 libpulse0
+
+      # Under Xvfb: capture, pointer, frontmost window, AT-SPI tree, typing into a GTK field and pressing
+      # its button, the keyring, the GStreamer capture bindings, the MCP server and the desktop app.
+      - name: Platform smoke test (Xvfb)
+        run: ./scripts/ci/run_smoke.sh dist/Benson-linux-x64/Benson smoke-out
+
+      - name: Upload smoke-test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-smoke-output
+          path: linux/smoke-out/
+          if-no-files-found: ignore
+
+      - name: Upload Benson linux-x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Benson-linux-x64
+          path: linux/dist/Benson-linux-x64/
