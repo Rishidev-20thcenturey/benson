@@ -10,8 +10,8 @@ namespace Benson.Windows.UI;
 
 /// <summary>
 /// Searchable, virtualized OpenRouter model picker matching the dark Benson Settings UI.
-/// Displays subtle right-aligned pricing next to each model and an optional collapsible Image model selector
-/// populated from the same single <see cref="OpenRouterCatalog.FetchCatalogAsync(CancellationToken)"/> call.
+/// Displays subtle right-aligned pricing next to each model, from
+/// <see cref="OpenRouterCatalog.FetchCatalogAsync(CancellationToken)"/>.
 /// </summary>
 internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, IDisposable
 {
@@ -51,9 +51,7 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
         public event PropertyChangedEventHandler? PropertyChanged;
     }
 
-    private readonly bool _showImageModelPicker;
     private readonly ObservableCollection<ModelRowItem> _visibleRows = [];
-    private readonly ObservableCollection<ModelRowItem> _visibleImageRows = [];
     private readonly WpfControls.TextBlock _selectedIdText;
     private readonly WpfControls.Button _refreshButton;
     private readonly WpfControls.Border _warningBanner;
@@ -62,38 +60,20 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
     private readonly WpfControls.ListBox _listBox;
     private readonly WpfControls.TextBlock _captionText;
 
-    // Optional collapsible Image model controls
-    private readonly WpfControls.TextBlock? _imageChevronText;
-    private readonly WpfControls.TextBlock? _selectedImageIdText;
-    private readonly WpfControls.Button? _clearImageButton;
-    private readonly WpfControls.StackPanel? _imageBodyPanel;
-    private readonly WpfControls.Border? _imageWarningBanner;
-    private readonly WpfControls.TextBlock? _imageWarningText;
-    private readonly WpfControls.TextBox? _imageSearchBox;
-    private readonly WpfControls.ListBox? _imageListBox;
-    private readonly WpfControls.TextBlock? _imageCaptionText;
-
     private IReadOnlyList<OpenRouterCatalog.Model> _allModels = [];
-    private IReadOnlyList<OpenRouterCatalog.Model> _allImageModels = [];
     private string _selectedModelId = OpenRouterCatalog.DefaultModel;
-    private string _selectedImageModelId = string.Empty;
-    private bool _imageExpanded;
     private bool _hasAttemptedLoad;
     private bool _isLoading;
     private string? _fetchError;
     private bool _suppressListSelection;
-    private bool _suppressImageListSelection;
     private int _fetchGeneration;
     private CancellationTokenSource? _fetchCts;
     private bool _disposed;
 
     public event Action<string>? SelectionChanged;
-    public event Action<string>? ImageSelectionChanged;
 
-    public OpenRouterModelPickerControl(bool showImageModelPicker = false)
+    public OpenRouterModelPickerControl()
     {
-        _showImageModelPicker = showImageModelPicker;
-
         var root = new WpfControls.StackPanel
         {
             Orientation = WpfControls.Orientation.Vertical
@@ -210,138 +190,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
         };
         root.Children.Add(_captionText);
 
-        if (_showImageModelPicker)
-        {
-            root.Children.Add(WpfHelpers.MakeDivider(8));
-
-            var imgHeader = new WpfControls.Grid
-            {
-                Margin = new Wpf.Thickness(0, 0, 0, 4)
-            };
-            imgHeader.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
-            imgHeader.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
-
-            var togglePanel = new WpfControls.StackPanel
-            {
-                Orientation = WpfControls.Orientation.Horizontal,
-                VerticalAlignment = Wpf.VerticalAlignment.Center,
-                Cursor = WpfInput.Cursors.Hand
-            };
-            _imageChevronText = new WpfControls.TextBlock
-            {
-                Text = "\u25B8",
-                FontFamily = WpfHelpers.UiFont,
-                FontSize = 11,
-                Foreground = WpfHelpers.TextSecondaryBrush,
-                VerticalAlignment = Wpf.VerticalAlignment.Center,
-                Width = 12
-            };
-            var imgTitle = new WpfControls.TextBlock
-            {
-                Text = "Image model",
-                FontFamily = WpfHelpers.UiFont,
-                FontSize = 11.5,
-                FontWeight = Wpf.FontWeights.Medium,
-                Foreground = WpfHelpers.TextSecondaryBrush,
-                VerticalAlignment = Wpf.VerticalAlignment.Center,
-                Margin = new Wpf.Thickness(2, 0, 8, 0)
-            };
-            _selectedImageIdText = new WpfControls.TextBlock
-            {
-                Text = "Off",
-                FontFamily = WpfHelpers.MonoFont,
-                FontSize = 10.5,
-                Foreground = WpfHelpers.TextMutedBrush,
-                VerticalAlignment = Wpf.VerticalAlignment.Center,
-                TextTrimming = Wpf.TextTrimming.CharacterEllipsis,
-                MaxWidth = 190,
-                ToolTip = "Optional OpenRouter image generation model"
-            };
-            togglePanel.Children.Add(_imageChevronText);
-            togglePanel.Children.Add(imgTitle);
-            togglePanel.Children.Add(_selectedImageIdText);
-            togglePanel.MouseLeftButtonUp += (_, _) => SetImageExpanded(!_imageExpanded);
-            WpfControls.Grid.SetColumn(togglePanel, 0);
-            imgHeader.Children.Add(togglePanel);
-
-            _clearImageButton = WpfHelpers.MakeModernButton(
-                content: "Off",
-                onClick: ClearImageModel,
-                cornerRadius: 6,
-                padding: new Wpf.Thickness(7, 1.5, 7, 1.5),
-                background: WpfHelpers.HexBrush("#16FFFFFF"),
-                hoverBackground: WpfHelpers.HexBrush("#28FFFFFF"),
-                pressedBackground: WpfHelpers.HexBrush("#36FFFFFF"),
-                foreground: WpfHelpers.TextSecondaryBrush,
-                borderBrush: WpfHelpers.BorderSubtleBrush,
-                borderThickness: 0.75,
-                fontSize: 10.2,
-                fontWeight: Wpf.FontWeights.Medium,
-                toolTip: "Turn off OpenRouter image generation");
-            _clearImageButton.Visibility = Wpf.Visibility.Collapsed;
-            WpfControls.Grid.SetColumn(_clearImageButton, 1);
-            imgHeader.Children.Add(_clearImageButton);
-            root.Children.Add(imgHeader);
-
-            _imageBodyPanel = new WpfControls.StackPanel
-            {
-                Orientation = WpfControls.Orientation.Vertical,
-                Visibility = Wpf.Visibility.Collapsed,
-                Margin = new Wpf.Thickness(0, 2, 0, 0)
-            };
-
-            _imageWarningText = new WpfControls.TextBlock
-            {
-                FontFamily = WpfHelpers.UiFont,
-                FontSize = 10.5,
-                Foreground = WpfHelpers.AccentAmberBrush,
-                TextWrapping = Wpf.TextWrapping.Wrap
-            };
-            _imageWarningBanner = WpfHelpers.MakeRoundedBorder(
-                child: _imageWarningText,
-                cornerRadius: 7,
-                background: WpfHelpers.HexBrush("#24FFB340"),
-                borderBrush: WpfHelpers.HexBrush("#66FFB340"),
-                borderThickness: 0.75,
-                padding: new Wpf.Thickness(8, 5, 8, 5));
-            _imageWarningBanner.Margin = new Wpf.Thickness(0, 0, 0, 6);
-            _imageWarningBanner.Visibility = Wpf.Visibility.Collapsed;
-            _imageBodyPanel.Children.Add(_imageWarningBanner);
-
-            var (imgSearchContainer, imgSearchBox, _) = WpfHelpers.MakeDarkTextBox(
-                placeholder: "Search image models",
-                initialText: string.Empty,
-                fontSize: 11.5,
-                height: 27);
-            _imageSearchBox = imgSearchBox;
-            _imageSearchBox.TextChanged += (_, _) => RebuildFilteredImageRows();
-            imgSearchContainer.Margin = new Wpf.Thickness(0, 0, 0, 6);
-            _imageBodyPanel.Children.Add(imgSearchContainer);
-
-            _imageListBox = CreateModelListBox(_visibleImageRows, 114);
-            _imageListBox.SelectionChanged += OnImageListBoxSelectionChanged;
-
-            var imgListFrame = WpfHelpers.MakeRoundedBorder(
-                child: _imageListBox,
-                cornerRadius: 8,
-                background: WpfHelpers.SurfaceInputBrush,
-                borderBrush: WpfHelpers.BorderSubtleBrush,
-                borderThickness: 0.85,
-                padding: new Wpf.Thickness(0));
-            _imageBodyPanel.Children.Add(imgListFrame);
-
-            _imageCaptionText = new WpfControls.TextBlock
-            {
-                Text = "Loading image models...",
-                FontFamily = WpfHelpers.UiFont,
-                FontSize = 10,
-                Foreground = WpfHelpers.TextMutedBrush,
-                Margin = new Wpf.Thickness(2, 5, 2, 0),
-                TextWrapping = Wpf.TextWrapping.Wrap
-            };
-            _imageBodyPanel.Children.Add(_imageCaptionText);
-            root.Children.Add(_imageBodyPanel);
-        }
 
         Content = root;
     }
@@ -363,23 +211,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
             _selectedIdText.ToolTip = normalized;
             UpdateRowSelectionVisuals();
             UpdateWarningBanner();
-        }
-    }
-
-    public string SelectedImageModelId
-    {
-        get => _selectedImageModelId;
-        set
-        {
-            string normalized = (value ?? string.Empty).Trim();
-            if (string.Equals(_selectedImageModelId, normalized, StringComparison.Ordinal))
-            {
-                return;
-            }
-            _selectedImageModelId = normalized;
-            UpdateImageHeaderText();
-            UpdateImageRowSelectionVisuals();
-            UpdateImageWarningBanner();
         }
     }
 
@@ -406,8 +237,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
         UpdateLoadingUi();
         UpdateWarningBanner();
         UpdateCaption();
-        UpdateImageWarningBanner();
-        UpdateImageCaption();
 
         _ = Task.Run(async () =>
         {
@@ -418,16 +247,12 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
                 {
                     if (_disposed || gen != _fetchGeneration) return;
                     _allModels = catalog.ChatModels;
-                    _allImageModels = catalog.ImageModels;
                     _isLoading = false;
                     _fetchError = null;
                     UpdateLoadingUi();
                     RebuildFilteredRows();
-                    RebuildFilteredImageRows();
                     UpdateWarningBanner();
-                    UpdateImageWarningBanner();
                     UpdateCaption();
-                    UpdateImageCaption();
                 });
             }
             catch (OperationCanceledException)
@@ -446,41 +271,10 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
                     _fetchError = detail;
                     UpdateLoadingUi();
                     UpdateWarningBanner();
-                    UpdateImageWarningBanner();
                     UpdateCaption();
-                    UpdateImageCaption();
                 });
             }
         });
-    }
-
-    private void SetImageExpanded(bool expanded)
-    {
-        _imageExpanded = expanded;
-        if (_imageChevronText is not null)
-            _imageChevronText.Text = expanded ? "\u25BE" : "\u25B8";
-        if (_imageBodyPanel is not null)
-            _imageBodyPanel.Visibility = expanded ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
-    }
-
-    private void ClearImageModel()
-    {
-        if (string.IsNullOrEmpty(_selectedImageModelId)) return;
-        _selectedImageModelId = string.Empty;
-        UpdateImageHeaderText();
-        UpdateImageRowSelectionVisuals();
-        UpdateImageWarningBanner();
-        ImageSelectionChanged?.Invoke(string.Empty);
-    }
-
-    private void UpdateImageHeaderText()
-    {
-        if (_selectedImageIdText is null || _clearImageButton is null) return;
-        bool hasModel = !string.IsNullOrEmpty(_selectedImageModelId);
-        _selectedImageIdText.Text = hasModel ? _selectedImageModelId : "Off";
-        _selectedImageIdText.Foreground = hasModel ? WpfHelpers.TextPrimaryBrush : WpfHelpers.TextMutedBrush;
-        _selectedImageIdText.ToolTip = hasModel ? _selectedImageModelId : "Optional OpenRouter image generation model";
-        _clearImageButton.Visibility = hasModel ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
     }
 
     private void OnListBoxSelectionChanged(object sender, WpfControls.SelectionChangedEventArgs e)
@@ -496,21 +290,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
             UpdateRowSelectionVisuals();
             UpdateWarningBanner();
             SelectionChanged?.Invoke(picked.Id);
-        }
-    }
-
-    private void OnImageListBoxSelectionChanged(object sender, WpfControls.SelectionChangedEventArgs e)
-    {
-        if (_suppressImageListSelection || _imageListBox is null) return;
-        if (_imageListBox.SelectedItem is not ModelRowItem picked) return;
-
-        if (!string.Equals(_selectedImageModelId, picked.Id, StringComparison.Ordinal))
-        {
-            _selectedImageModelId = picked.Id;
-            UpdateImageHeaderText();
-            UpdateImageRowSelectionVisuals();
-            UpdateImageWarningBanner();
-            ImageSelectionChanged?.Invoke(picked.Id);
         }
     }
 
@@ -542,36 +321,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
         UpdateCaption();
     }
 
-    private void RebuildFilteredImageRows()
-    {
-        if (!_showImageModelPicker || _imageSearchBox is null || _imageListBox is null) return;
-        string query = (_imageSearchBox.Text ?? string.Empty).Trim();
-        _suppressImageListSelection = true;
-        try
-        {
-            _visibleImageRows.Clear();
-            ModelRowItem? selectedRow = null;
-            foreach (var model in _allImageModels)
-            {
-                if (!model.Matches(query)) continue;
-                bool isSel = !string.IsNullOrEmpty(_selectedImageModelId) &&
-                    string.Equals(model.Id, _selectedImageModelId, StringComparison.OrdinalIgnoreCase);
-                string tooltip = model.Pricing?.ImagePriceDetail is { Length: > 0 } detail
-                    ? $"{model.Id}\n{detail}"
-                    : model.Id;
-                var row = new ModelRowItem(model.Id, model.Name, model.ImagePriceLabel, tooltip, isSel);
-                _visibleImageRows.Add(row);
-                if (isSel) selectedRow = row;
-            }
-            _imageListBox.SelectedItem = selectedRow;
-        }
-        finally
-        {
-            _suppressImageListSelection = false;
-        }
-        UpdateImageCaption();
-    }
-
     private void UpdateRowSelectionVisuals()
     {
         _suppressListSelection = true;
@@ -589,28 +338,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
         finally
         {
             _suppressListSelection = false;
-        }
-    }
-
-    private void UpdateImageRowSelectionVisuals()
-    {
-        if (!_showImageModelPicker || _imageListBox is null) return;
-        _suppressImageListSelection = true;
-        try
-        {
-            ModelRowItem? match = null;
-            foreach (var row in _visibleImageRows)
-            {
-                bool isSel = !string.IsNullOrEmpty(_selectedImageModelId) &&
-                    string.Equals(row.Id, _selectedImageModelId, StringComparison.OrdinalIgnoreCase);
-                row.IsSelected = isSel;
-                if (isSel) match = row;
-            }
-            _imageListBox.SelectedItem = match;
-        }
-        finally
-        {
-            _suppressImageListSelection = false;
         }
     }
 
@@ -643,22 +370,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
         _warningBanner.Visibility = Wpf.Visibility.Collapsed;
     }
 
-    private void UpdateImageWarningBanner()
-    {
-        if (!_showImageModelPicker || _imageWarningBanner is null || _imageWarningText is null) return;
-        if (!_isLoading && _allImageModels.Count > 0 && !string.IsNullOrWhiteSpace(_selectedImageModelId))
-        {
-            bool found = _allImageModels.Any(m => string.Equals(m.Id, _selectedImageModelId, StringComparison.OrdinalIgnoreCase));
-            if (!found)
-            {
-                _imageWarningText.Text = $"Selected image model \"{_selectedImageModelId}\" is no longer listed. Pick another or turn it off.";
-                _imageWarningBanner.Visibility = Wpf.Visibility.Visible;
-                return;
-            }
-        }
-        _imageWarningBanner.Visibility = Wpf.Visibility.Collapsed;
-    }
-
     private void UpdateCaption()
     {
         if (_isLoading && _allModels.Count == 0)
@@ -679,25 +390,6 @@ internal sealed class OpenRouterModelPickerControl : WpfControls.UserControl, ID
         _captionText.Text = query.Length > 0
             ? $"{_visibleRows.Count} of {_allModels.Count} models with image input and tool calling"
             : $"{_allModels.Count} models with image input and tool calling";
-    }
-
-    private void UpdateImageCaption()
-    {
-        if (!_showImageModelPicker || _imageCaptionText is null || _imageSearchBox is null) return;
-        if (_isLoading && _allImageModels.Count == 0)
-        {
-            _imageCaptionText.Text = "Loading OpenRouter image models...";
-            return;
-        }
-        if (_allImageModels.Count == 0)
-        {
-            _imageCaptionText.Text = "No image-generation models loaded yet.";
-            return;
-        }
-        string query = (_imageSearchBox.Text ?? string.Empty).Trim();
-        _imageCaptionText.Text = query.Length > 0
-            ? $"{_visibleImageRows.Count} of {_allImageModels.Count} image models"
-            : $"{_allImageModels.Count} image models \u00B7 Generated images float on screen with Copy and Save";
     }
 
     private static WpfControls.ListBox CreateModelListBox(ObservableCollection<ModelRowItem> source, double height)

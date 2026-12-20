@@ -125,7 +125,6 @@ public sealed record ActionStep
     [JsonPropertyName("delay_s")] public int? DelaySeconds { get; init; }
     [JsonPropertyName("at")] public string? At { get; init; }
     [JsonPropertyName("seconds")] public int? Seconds { get; init; }
-    [JsonPropertyName("aspect_ratio")] public string? AspectRatio { get; init; }
     [JsonPropertyName("steps")] public List<GuideStepSpec>? Steps { get; init; }
     [JsonPropertyName("condition")] public string? Condition { get; init; }
     [JsonPropertyName("then_command")] public string? ThenCommand { get; init; }

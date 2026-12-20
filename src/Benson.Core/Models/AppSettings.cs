@@ -42,7 +42,6 @@ public sealed class AppSettings
     public string AnthropicFastModel { get; set; } = "claude-haiku-5-5";
     public string AnthropicDeepModel { get; set; } = "claude-haiku-5-5";
     public string OpenRouterModelId { get; set; } = "anthropic/claude-haiku-5.5";
-    public string OpenRouterImageModelId { get; set; } = string.Empty;
     public string CustomBaseUrl { get; set; } = "https://openrouter.ai/api/v1";
     public string CustomModelId { get; set; } = "anthropic/claude-haiku-5-5";
     public ModelCoordinateSpace CustomCoordinateSpace { get; set; } = ModelCoordinateSpace.Auto;
@@ -229,7 +228,6 @@ public static class SettingsStore
         if (s.SystemAudioBufferSeconds is not (30 or 60 or 90 or 120 or 180)) s.SystemAudioBufferSeconds = 90;
         if (string.IsNullOrWhiteSpace(s.WakeWord)) s.WakeWord = "benson";
         if (string.IsNullOrWhiteSpace(s.OpenRouterModelId)) s.OpenRouterModelId = "anthropic/claude-haiku-5.5";
-        s.OpenRouterImageModelId = (s.OpenRouterImageModelId ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(s.CustomBaseUrl)) s.CustomBaseUrl = "https://openrouter.ai/api/v1";
         if (string.IsNullOrWhiteSpace(s.CustomModelId)) s.CustomModelId = "anthropic/claude-haiku-5-5";
         if (string.IsNullOrWhiteSpace(s.OpenAIFastModel) || s.OpenAIFastModel.Equals("gpt-6.1-luna", StringComparison.OrdinalIgnoreCase)) s.OpenAIFastModel = "gpt-6-luna";

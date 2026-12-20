@@ -38,7 +38,6 @@ public sealed class HudOverlayManager : IDisposable
     private readonly List<MonitorOverlay> _overlays = [];
     private readonly OverlayWindow _replyWindow;
     private readonly TypewriterReplyCard _replyCard;
-    private readonly GeneratedImageWindow _generatedImageWindow;
     private readonly WpfThreading.DispatcherTimer _fgWatchTimer;
 
     private IReadOnlyList<HUDDrawing>? _lastDrawings;
@@ -99,8 +98,6 @@ public sealed class HudOverlayManager : IDisposable
         WpfHelpers.SetStealthExcludeFromCapture(_replyWindow, _appState.StealthOnScreenShare);
         WpfHelpers.EnsureWindowHandle(_replyWindow);
 
-        _generatedImageWindow = new GeneratedImageWindow(_appState);
-
         _fgWatchTimer = new WpfThreading.DispatcherTimer(WpfThreading.DispatcherPriority.Background, _dispatcher)
         {
             Interval = TimeSpan.FromMilliseconds(300)
@@ -157,12 +154,7 @@ public sealed class HudOverlayManager : IDisposable
                     foreach (var ov in _overlays)
                         WpfHelpers.SetStealthExcludeFromCapture(ov.Window, stealth);
                     WpfHelpers.SetStealthExcludeFromCapture(_replyWindow, stealth);
-                    _generatedImageWindow.SetStealth(stealth);
                 });
-                break;
-
-            case nameof(AppState.GeneratedImage):
-                RunOnUi(() => _generatedImageWindow.Sync(_appState.GeneratedImage));
                 break;
 
             case nameof(AppState.Drawings):
@@ -595,7 +587,6 @@ public sealed class HudOverlayManager : IDisposable
                 _replyCard.Stop();
                 _replyWindow.DpiChangedCallback = null;
                 try { _replyWindow.Close(); } catch { }
-                _generatedImageWindow.Dispose();
                 foreach (var ov in _overlays) ov.Dispose();
                 _overlays.Clear();
             }

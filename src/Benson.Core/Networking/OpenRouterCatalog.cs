@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace Benson.Core.Networking;
 
 /// <summary>
-/// OpenRouter model catalog metadata, pricing, image-model filtering, and discovery client.
+/// OpenRouter model catalog metadata, chat pricing, and discovery client.
 /// </summary>
 public static class OpenRouterCatalog
 {
@@ -70,9 +70,7 @@ public static class OpenRouterCatalog
 
     public sealed record Pricing(
         double? PromptPerToken = null,
-        double? CompletionPerToken = null,
-        double? ImagePrice = null,
-        double? RequestPrice = null)
+        double? CompletionPerToken = null)
     {
         /// <summary>
         /// Compact chat price tag (e.g. "$0.10/$0.50 /M" or "Free"). Null when dynamic (-1) or unavailable.
@@ -89,31 +87,6 @@ public static class OpenRouterCatalog
             }
         }
 
-        /// <summary>
-        /// Compact image generation price tag (e.g. "$0.04/img", "$30/M out", or "Free").
-        /// </summary>
-        public string? ImagePriceLabel
-        {
-            get
-            {
-                if (ImagePrice is { } img && img > 0)
-                    return $"{FormatUsd(img)}/img";
-                if (RequestPrice is { } req && req > 0)
-                    return $"{FormatUsd(req)}/img";
-                if (CompletionPerToken is { } comp && comp > 0)
-                    return $"{FormatUsd(comp * 1_000_000.0)}/M out";
-
-                bool pZero = (PromptPerToken ?? 0) == 0;
-                bool cZero = (CompletionPerToken ?? 0) == 0;
-                bool imgZero = (ImagePrice ?? 0) == 0;
-                bool reqZero = (RequestPrice ?? 0) == 0;
-                bool hasAnyZero = PromptPerToken == 0 || CompletionPerToken == 0 || ImagePrice == 0 || RequestPrice == 0;
-                if (hasAnyZero && pZero && cZero && imgZero && reqZero)
-                    return "Free";
-                return null;
-            }
-        }
-
         public string? ChatPriceDetail
         {
             get
@@ -123,20 +96,6 @@ public static class OpenRouterCatalog
                 if (p == 0 && c == 0)
                     return "Free";
                 return $"{FormatUsd(p * 1_000_000.0)} input / {FormatUsd(c * 1_000_000.0)} output per 1M tokens";
-            }
-        }
-
-        public string? ImagePriceDetail
-        {
-            get
-            {
-                if (ImagePrice is { } img && img > 0)
-                    return $"{FormatUsd(img)} per generated image";
-                if (RequestPrice is { } req && req > 0)
-                    return $"{FormatUsd(req)} per image request";
-                if (CompletionPerToken is { } comp && comp > 0)
-                    return $"{FormatUsd(comp * 1_000_000.0)} per 1M output tokens (token-priced image model)";
-                return ImagePriceLabel == "Free" ? "Free" : null;
             }
         }
 
@@ -165,11 +124,9 @@ public static class OpenRouterCatalog
     public sealed record Model(
         string Id,
         string Name,
-        Pricing? Pricing = null,
-        bool SupportsTextOutput = true)
+        Pricing? Pricing = null)
     {
         public string? ChatPriceLabel => Pricing?.ChatPriceLabel;
-        public string? ImagePriceLabel => Pricing?.ImagePriceLabel;
 
         public bool Matches(string? query)
         {
@@ -180,13 +137,11 @@ public static class OpenRouterCatalog
         }
     }
 
-    public sealed record Catalog(
-        IReadOnlyList<Model> ChatModels,
-        IReadOnlyList<Model> ImageModels);
+    public sealed record Catalog(IReadOnlyList<Model> ChatModels);
 
     /// <summary>
-    /// Parses an OpenRouter <c>/api/v1/models</c> JSON response into both chat/vision tool-calling models
-    /// and image-generation models from a single pass.
+    /// Parses an OpenRouter <c>/api/v1/models</c> JSON response into the chat models Benson can use:
+    /// image input, text output and tool calling.
     /// </summary>
     public static Catalog ParseCatalog(ReadOnlyMemory<byte> data)
     {
@@ -200,9 +155,7 @@ public static class OpenRouterCatalog
         }
 
         var seenChat = new HashSet<string>(StringComparer.Ordinal);
-        var seenImage = new HashSet<string>(StringComparer.Ordinal);
         var chatModels = new List<Model>();
-        var imageModels = new List<Model>();
 
         foreach (var entry in dataEl.EnumerateArray())
         {
@@ -218,7 +171,6 @@ public static class OpenRouterCatalog
 
             bool hasImageIn = JsonArrayContainsString(arch, "input_modalities", "image");
             bool hasTextOut = JsonArrayContainsString(arch, "output_modalities", "text");
-            bool hasImageOut = JsonArrayContainsString(arch, "output_modalities", "image");
             bool hasTools = JsonArrayContainsString(entry, "supported_parameters", "tools");
 
             string? rawName = TryGetString(entry, "name");
@@ -227,18 +179,12 @@ public static class OpenRouterCatalog
 
             if (hasImageIn && hasTextOut && hasTools && seenChat.Add(id))
             {
-                chatModels.Add(new Model(id, name, pricing, SupportsTextOutput: true));
-            }
-
-            if (hasImageOut && seenImage.Add(id))
-            {
-                imageModels.Add(new Model(id, name, pricing, SupportsTextOutput: hasTextOut));
+                chatModels.Add(new Model(id, name, pricing));
             }
         }
 
         chatModels.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-        imageModels.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-        return new Catalog(chatModels, imageModels);
+        return new Catalog(chatModels);
     }
 
     public static Catalog ParseCatalog(string json) =>
@@ -252,15 +198,6 @@ public static class OpenRouterCatalog
 
     public static IReadOnlyList<Model> ParseModels(string json) =>
         ParseCatalog(json).ChatModels;
-
-    /// <summary>
-    /// Parses image-generating models (<c>output_modalities</c> containing <c>"image"</c>).
-    /// </summary>
-    public static IReadOnlyList<Model> ParseImageModels(ReadOnlyMemory<byte> data) =>
-        ParseCatalog(data).ImageModels;
-
-    public static IReadOnlyList<Model> ParseImageModels(string json) =>
-        ParseCatalog(json).ImageModels;
 
     /// <summary>
     /// Builds the read-only catalog discovery GET request (sends ranking headers, never sends an API key).
@@ -326,11 +263,9 @@ public static class OpenRouterCatalog
             return null;
         double? prompt = TryParseDouble(pr, "prompt");
         double? completion = TryParseDouble(pr, "completion");
-        double? image = TryParseDouble(pr, "image");
-        double? request = TryParseDouble(pr, "request");
-        if (prompt is null && completion is null && image is null && request is null)
+        if (prompt is null && completion is null)
             return null;
-        return new Pricing(prompt, completion, image, request);
+        return new Pricing(prompt, completion);
     }
 
     private static double? TryParseDouble(JsonElement obj, string name)

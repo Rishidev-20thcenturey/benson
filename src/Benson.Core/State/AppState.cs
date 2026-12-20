@@ -343,9 +343,6 @@ public sealed class AppState : INotifyPropertyChanged
     private string? _activeWatcherSummary;
     public string? ActiveWatcherSummary { get => _activeWatcherSummary; set => SetField(ref _activeWatcherSummary, value); }
 
-    private GeneratedImageArtifact? _generatedImage;
-    public GeneratedImageArtifact? GeneratedImage { get => _generatedImage; set => SetField(ref _generatedImage, value); }
-
     private bool _isScreenRecording;
     public bool IsScreenRecording { get => _isScreenRecording; set => SetField(ref _isScreenRecording, value); }
 
@@ -653,15 +650,6 @@ public sealed class AppState : INotifyPropertyChanged
         {
             var v = string.IsNullOrWhiteSpace(value) ? OpenRouterCatalog.DefaultModel : value.Trim();
             if (_settings.OpenRouterModelId != v) { _settings.OpenRouterModelId = v; Persist(); OnPropertyChanged(); }
-        }
-    }
-    public string OpenRouterImageModelId
-    {
-        get => (_settings.OpenRouterImageModelId ?? string.Empty).Trim();
-        set
-        {
-            var v = (value ?? string.Empty).Trim();
-            if (_settings.OpenRouterImageModelId != v) { _settings.OpenRouterImageModelId = v; Persist(); OnPropertyChanged(); }
         }
     }
     public bool HighResScreenshots { get => _settings.HighResScreenshots; set { if (_settings.HighResScreenshots != value) { _settings.HighResScreenshots = value; Persist(); OnPropertyChanged(); } } }
@@ -1061,14 +1049,6 @@ public sealed class AppState : INotifyPropertyChanged
         if (remaining.Count == 0) _drawingsOwnerPid = 0;
         if (remaining.Count != Drawings.Count)
             Drawings = remaining;
-    }
-
-    public void ShowGeneratedImage(GeneratedImageArtifact artifact) => GeneratedImage = artifact;
-
-    public void DismissGeneratedImage()
-    {
-        if (_generatedImage is not null)
-            GeneratedImage = null;
     }
 
     public void ClearDrawings()
