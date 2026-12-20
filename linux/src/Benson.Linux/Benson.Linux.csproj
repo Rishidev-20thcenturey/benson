@@ -1,0 +1,77 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>13</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Benson.Linux</RootNamespace>
+    <AssemblyName>Benson</AssemblyName>
+    <Version>0.5.11</Version>
+    <Product>Benson</Product>
+    <Company>Kenvero Works</Company>
+    <Description>Linux voice and vision desktop agent</Description>
+    <Deterministic>true</Deterministic>
+    <RuntimeIdentifiers>linux-x64;linux-arm64</RuntimeIdentifiers>
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- Avalonia's X11 backend and the platform layer only run on Linux; the library still builds and unit-tests anywhere. -->
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\windows\src\Benson.Core\Benson.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Benson.Linux.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.24" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.24" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.24" />
+    <PackageReference Include="Tmds.DBus.Protocol" Version="0.21.3" />
+    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="1.12.20" />
+  </ItemGroup>
+
+  <!-- Parakeet and Silero VAD are shared with the Windows app; the sources are portable C# over sherpa-onnx. -->
+  <ItemGroup>
+    <Compile Include="..\..\..\windows\src\Benson.Windows\Audio\SherpaParakeetStt.cs" Link="Shared\SherpaParakeetStt.cs" />
+    <Compile Include="..\..\..\windows\src\Benson.Windows\Audio\SherpaSileroVad.cs" Link="Shared\SherpaSileroVad.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="..\..\..\docs\icon.png" Link="Assets\icon.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="../../../windows/resources/Earlybird/**/*.*">
+      <Link>Resources/Earlybird/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </Content>
+    <Content Include="../../../windows/resources/Shared/*.json">
+      <Link>Resources/Shared/%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </Content>
+    <Content Include="../../../windows/resources/LICENSES/EARLYBIRD-LICENSE.txt;../../../windows/resources/LICENSES/SHERPA-ONNX-LICENSE.txt;../../resources/LICENSES/*.txt">
+      <Link>Resources/LICENSES/%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </Content>
+    <Content Include="../../../docs/icon.png">
+      <Link>Resources/benson.png</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </Content>
+  </ItemGroup>
+</Project>
