@@ -36,6 +36,7 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
     private HashSet<string> _excludedApps = new(StringComparer.OrdinalIgnoreCase);
     private (long At, RunningAppInfo App, string Title, AtspiRef? Frame)? _frontCache;
     private (long At, AtspiRef? Ref, string Role, RectD? Rect, bool Password)? _focusCache;
+    private (long At, List<(string Title, RunningAppInfo App, RectD Frame)> Windows)? _windowsCache;
     private bool _disposed;
 
     public LinuxAccessibilityEngine(LinuxSession session, X11Desktop? desktop, Func<IReadOnlyList<DesktopEntry>> entries)
@@ -935,6 +936,11 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
     /// <summary>Every visible window as (title, app, frame), for the Privacy Shield and the window text reader.</summary>
     public List<(string Title, RunningAppInfo App, RectD Frame)> VisibleWindows()
     {
+        // The live frame buffer asks for this on every frame; the window list rarely changes faster than this.
+        lock (_lock)
+        {
+            if (_windowsCache is { } wc && Environment.TickCount64 - wc.At < 300) return wc.Windows;
+        }
         var list = new List<(string, RunningAppInfo, RectD)>();
         if (_desktop is null) return list;
         try
@@ -950,6 +956,7 @@ internal sealed class LinuxAccessibilityEngine : IAccessibilityEngine, IDisposab
         catch
         {
         }
+        lock (_lock) _windowsCache = (Environment.TickCount64, list);
         return list;
     }
 

@@ -125,9 +125,33 @@ public static class Program
     private static int RunMcp()
     {
         using var cts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            SafeCancel(cts);
+        };
+        EventHandler exitHandler = (_, _) => SafeCancel(cts);
+        Console.CancelKeyPress += cancelHandler;
+        AppDomain.CurrentDomain.ProcessExit += exitHandler;
+        try
+        {
+            return ServeMcp(cts.Token);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
+            AppDomain.CurrentDomain.ProcessExit -= exitHandler;
+        }
+    }
 
+    private static void SafeCancel(CancellationTokenSource cts)
+    {
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private static int ServeMcp(CancellationToken ct)
+    {
         var session = LinuxSession.Current();
         // The MCP server must answer initialize even without a desktop (for example in CI); tools then report it.
         using var platform = LinuxPlatform.CreateAsync(session, monitorInput: false, new CommandLineClipboard(session.IsWayland), () => false, () => 9222,
@@ -140,7 +164,7 @@ public static class Program
         {
             using var stdin = Console.OpenStandardInput();
             using var stdout = Console.OpenStandardOutput();
-            server.RunStdioAsync(stdin, stdout, cts.Token).GetAwaiter().GetResult();
+            server.RunStdioAsync(stdin, stdout, ct).GetAwaiter().GetResult();
             return 0;
         }
         catch (OperationCanceledException)
@@ -170,8 +194,24 @@ public static class Program
             return 2;
         }
         using var cts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            SafeCancel(cts);
+        };
+        Console.CancelKeyPress += cancelHandler;
+        try
+        {
+            return RunHeadlessCore(session, options, provider, cts.Token);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
+        }
+    }
 
+    private static int RunHeadlessCore(LinuxSession session, HeadlessRunOptions options, HeadlessProviderConfig provider, CancellationToken ct)
+    {
         Action<string> log = line => Console.Error.WriteLine($"[benson] {line}");
         LinuxPlatform platform;
         try
@@ -192,7 +232,7 @@ public static class Program
                 provider,
                 new HeadlessPlatform(platform.Accessibility, platform.Input, platform.Vision, platform.Tools, platform.Recorder, platform.TextReader),
                 log,
-                cts.Token).GetAwaiter().GetResult();
+                ct).GetAwaiter().GetResult();
             Console.Out.WriteLine(options.Json ? report.ToJson() : report.ToText());
             Console.Out.Flush();
             return report.ExitCode;
