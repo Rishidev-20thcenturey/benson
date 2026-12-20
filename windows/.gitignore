@@ -1,0 +1,53 @@
+# .NET build artifacts
+bin/
+obj/
+publish/
+build/
+dist/
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+TestResults/
+coverage*.xml
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Optional compiled Darian Windows helpers (built via scripts/build_darian.ps1 or CI)
+resources/Darian/*.exe
+
+# Optional runtime-downloaded models (stored in %LOCALAPPDATA%\Benson\Models, never committed)
+/models/
+/Models/
+*.onnx
+*.tar.bz2
+
+# Secrets, certificates, and signing keys
+.env
+.env.*
+*.p12
+*.pfx
+*.cer
+*.key
+*.pem
+*.snk
+
+# Logs, temporary files, and release archives/installers
+*.log
+*.tmp
+*.zip
+*.msi
+*.msix
+
+# Local editor/agent/toolchain state and personal memory
+.claude/
+.cursor/
+.local/
+.dotnet/
+.nuget/
+Library/
+memory.md

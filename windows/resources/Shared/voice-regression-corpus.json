@@ -1,0 +1,734 @@
+{
+  "schemaVersion": 1,
+  "description": "Offline voice regression corpus shared by the macOS and Windows test suites. Transcripts are replayed word by word through the wake, endpoint and addressee logic; no audio is needed. gapsMs[i] is the silence between word i and word i+1. Utterance kinds: complete (no pause), deictic (short and ends on this/that), instant (a local instant command), midPause (a natural 350 to 520 ms pause mid-sentence), thinkingPause (a long pause after a function word or filler), contentPause (a long pause after a content word, which no silence threshold can tell from the end of a command). Pause lengths are hand-written to be representative; they are not measured from recordings.",
+  "wakeWord": "benson",
+  "wakePositives": [
+    {
+      "id": "p01",
+      "text": "Benson open YouTube",
+      "command": "open YouTube"
+    },
+    {
+      "id": "p02",
+      "text": "Benson",
+      "command": ""
+    },
+    {
+      "id": "p03",
+      "text": "hey Benson",
+      "command": ""
+    },
+    {
+      "id": "p04",
+      "text": "Hey Benson what time is it",
+      "command": "what time is it"
+    },
+    {
+      "id": "p05",
+      "text": "Benson, scroll down",
+      "command": "scroll down"
+    },
+    {
+      "id": "p06",
+      "text": "okay Benson open my calendar",
+      "command": "open my calendar"
+    },
+    {
+      "id": "p07",
+      "text": "Benson what is this",
+      "command": "what is this"
+    },
+    {
+      "id": "p08",
+      "text": "Benson, can you summarize this page",
+      "command": "can you summarize this page"
+    },
+    {
+      "id": "p09",
+      "text": "um Benson close this tab",
+      "command": "close this tab"
+    },
+    {
+      "id": "p10",
+      "text": "Bensen open Safari",
+      "command": "open Safari",
+      "speak": false
+    },
+    {
+      "id": "p11",
+      "text": "see you later. Benson, pause the music",
+      "command": "pause the music"
+    },
+    {
+      "id": "p12",
+      "text": "talk to you at five Benson open YouTube",
+      "command": "open YouTube"
+    },
+    {
+      "id": "p13",
+      "text": "alright Benson could you reply to that email",
+      "command": "could you reply to that email"
+    },
+    {
+      "id": "p14",
+      "text": "Benson, open the Benson folder",
+      "command": "open the Benson folder"
+    },
+    {
+      "id": "p15",
+      "text": "a Benson open Notes",
+      "command": "open Notes",
+      "speak": false
+    },
+    {
+      "id": "p16",
+      "text": "so Benson type in the chat running late",
+      "command": "type in the chat running late"
+    },
+    {
+      "id": "p17",
+      "text": "Benson new tab",
+      "command": "new tab"
+    },
+    {
+      "id": "p18",
+      "text": "hello Benson show last reply",
+      "command": "show last reply"
+    },
+    {
+      "id": "p19",
+      "text": "yes Benson go ahead and send it",
+      "command": "go ahead and send it"
+    },
+    {
+      "id": "p20",
+      "text": "Benson, remember that I use Apple Mail for email",
+      "command": "remember that I use Apple Mail for email"
+    }
+  ],
+  "wakeNegatives": [
+    {
+      "id": "n01",
+      "text": "the Benson team shipped the update last night"
+    },
+    {
+      "id": "n02",
+      "text": "I told Benson about it yesterday"
+    },
+    {
+      "id": "n03",
+      "text": "this is Benson from accounting calling about your invoice"
+    },
+    {
+      "id": "n04",
+      "text": "we were talking about Benson earlier today"
+    },
+    {
+      "id": "n05",
+      "text": "Detective Benson walked into the room"
+    },
+    {
+      "id": "n06",
+      "text": "Captain Benson open the case file"
+    },
+    {
+      "id": "n07",
+      "text": "there is an app called Benson that controls your Mac"
+    },
+    {
+      "id": "n08",
+      "text": "have you seen the new Benson Boone video"
+    },
+    {
+      "id": "n09",
+      "text": "my friend Benson is coming over later"
+    },
+    {
+      "id": "n10",
+      "text": "she works with Benson and Stabler"
+    },
+    {
+      "id": "n11",
+      "text": "I think Benson was right about that"
+    },
+    {
+      "id": "n12",
+      "text": "if I say Benson open YouTube it opens YouTube"
+    },
+    {
+      "id": "n13",
+      "text": "the name Benson comes from an English surname"
+    },
+    {
+      "id": "n14",
+      "text": "that was a great lesson for everyone"
+    },
+    {
+      "id": "n15",
+      "text": "give it to Benson when you see him"
+    },
+    {
+      "id": "n16",
+      "text": "a Benson burner is a kind of lab burner",
+      "speak": false
+    },
+    {
+      "id": "n17",
+      "text": "people keep asking for Benson on Windows"
+    },
+    {
+      "id": "n18",
+      "text": "I was reading a review of Benson this morning"
+    },
+    {
+      "id": "n19",
+      "text": "Sergeant Benson, stop right there"
+    },
+    {
+      "id": "n20",
+      "text": "did you tell Benson to open the door"
+    }
+  ],
+  "utterances": [
+    {
+      "id": "c01",
+      "kind": "complete",
+      "text": "open the quarterly report in numbers",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c02",
+      "kind": "complete",
+      "text": "reply to the last email and say thanks",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c03",
+      "kind": "complete",
+      "text": "find the cheapest flight to lisbon next friday",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c04",
+      "kind": "complete",
+      "text": "scroll down to the comments section",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c05",
+      "kind": "complete",
+      "text": "click the blue subscribe button",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c06",
+      "kind": "complete",
+      "text": "search youtube for lofi beats",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c07",
+      "kind": "complete",
+      "text": "move this window to the left half",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c08",
+      "kind": "complete",
+      "text": "copy the second paragraph into notes",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c09",
+      "kind": "complete",
+      "text": "turn the volume down a little",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "c10",
+      "kind": "complete",
+      "text": "draft a reply saying I will be late",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "d01",
+      "kind": "deictic",
+      "text": "what is this",
+      "gapsMs": [
+        120,
+        120
+      ]
+    },
+    {
+      "id": "d02",
+      "kind": "deictic",
+      "text": "explain that",
+      "gapsMs": [
+        120
+      ]
+    },
+    {
+      "id": "d03",
+      "kind": "deictic",
+      "text": "summarize this",
+      "gapsMs": [
+        120
+      ]
+    },
+    {
+      "id": "d04",
+      "kind": "deictic",
+      "text": "can you read that",
+      "gapsMs": [
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "d05",
+      "kind": "deictic",
+      "text": "translate this",
+      "gapsMs": [
+        120
+      ]
+    },
+    {
+      "id": "d06",
+      "kind": "deictic",
+      "text": "what does that mean",
+      "gapsMs": [
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "i01",
+      "kind": "instant",
+      "text": "open youtube",
+      "gapsMs": [
+        120
+      ]
+    },
+    {
+      "id": "i02",
+      "kind": "instant",
+      "text": "new tab",
+      "gapsMs": [
+        120
+      ]
+    },
+    {
+      "id": "i03",
+      "kind": "instant",
+      "text": "next tab",
+      "gapsMs": [
+        120
+      ]
+    },
+    {
+      "id": "i04",
+      "kind": "instant",
+      "text": "go to github",
+      "gapsMs": [
+        120,
+        120
+      ]
+    },
+    {
+      "id": "i05",
+      "kind": "instant",
+      "text": "switch to safari",
+      "gapsMs": [
+        120,
+        120
+      ]
+    },
+    {
+      "id": "i06",
+      "kind": "instant",
+      "text": "volume up",
+      "gapsMs": [
+        120
+      ]
+    },
+    {
+      "id": "t01",
+      "kind": "thinkingPause",
+      "text": "open youtube and search for lofi beats",
+      "gapsMs": [
+        120,
+        120,
+        900,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "t02",
+      "kind": "thinkingPause",
+      "text": "send a message to sarah saying I am late",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        1100,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "t03",
+      "kind": "thinkingPause",
+      "text": "find the best pizza place near me",
+      "gapsMs": [
+        120,
+        120,
+        1300,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "t04",
+      "kind": "thinkingPause",
+      "text": "click the um blue button",
+      "gapsMs": [
+        120,
+        120,
+        800,
+        120
+      ]
+    },
+    {
+      "id": "t05",
+      "kind": "thinkingPause",
+      "text": "open my notes and add a reminder",
+      "gapsMs": [
+        120,
+        700,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "t06",
+      "kind": "thinkingPause",
+      "text": "go to the settings page of this app",
+      "gapsMs": [
+        120,
+        120,
+        1000,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "t07",
+      "kind": "thinkingPause",
+      "text": "search for the latest marvel trailer",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        1200,
+        120
+      ]
+    },
+    {
+      "id": "t08",
+      "kind": "thinkingPause",
+      "text": "email the report to my manager",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        900
+      ]
+    },
+    {
+      "id": "m01",
+      "kind": "midPause",
+      "text": "open youtube and search for lofi beats",
+      "gapsMs": [
+        120,
+        420,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "m02",
+      "kind": "midPause",
+      "text": "send a message to sarah saying I am late",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        520,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "m03",
+      "kind": "midPause",
+      "text": "close this tab and open a new one",
+      "gapsMs": [
+        120,
+        120,
+        480,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "m04",
+      "kind": "midPause",
+      "text": "scroll down slowly until the end",
+      "gapsMs": [
+        120,
+        120,
+        430,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "m05",
+      "kind": "midPause",
+      "text": "play the next song on spotify",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        400,
+        120
+      ]
+    },
+    {
+      "id": "m06",
+      "kind": "midPause",
+      "text": "what is this error on line twelve",
+      "gapsMs": [
+        120,
+        120,
+        450,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "m07",
+      "kind": "midPause",
+      "text": "new tab and go to github",
+      "gapsMs": [
+        120,
+        350,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "m08",
+      "kind": "midPause",
+      "text": "copy that and paste it into slack",
+      "gapsMs": [
+        120,
+        380,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "x01",
+      "kind": "contentPause",
+      "text": "send a message to sarah saying I am late",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        1000,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "x02",
+      "kind": "contentPause",
+      "text": "open youtube and search for lofi beats",
+      "gapsMs": [
+        120,
+        900,
+        120,
+        120,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "x03",
+      "kind": "contentPause",
+      "text": "find flights to lisbon leaving next friday",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        800,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "x04",
+      "kind": "contentPause",
+      "text": "reply to this email and say thanks",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        1100,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "x05",
+      "kind": "contentPause",
+      "text": "click the blue button then scroll down",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        700,
+        120,
+        120
+      ]
+    },
+    {
+      "id": "x06",
+      "kind": "contentPause",
+      "text": "search amazon for running shoes under fifty dollars",
+      "gapsMs": [
+        120,
+        120,
+        120,
+        120,
+        120,
+        900,
+        120
+      ]
+    }
+  ],
+  "sideConversation": [
+    "I think we should leave around six",
+    "did you see the game last night",
+    "she said the meeting moved to Friday",
+    "we're going to be late again",
+    "how are you doing today",
+    "he was really annoyed about it",
+    "you know what I mean",
+    "thanks",
+    "good morning",
+    "because the train was delayed again"
+  ],
+  "openMicCommands": [
+    "open my calendar",
+    "scroll down",
+    "what is this",
+    "can you summarize this page",
+    "please close that tab",
+    "no the other one",
+    "new tab",
+    "how do I export this as a PDF",
+    "the blue one",
+    "I want you to open the report"
+  ]
+}
