@@ -14,6 +14,9 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         var includeReasoningEffort: Bool = true
         var includeThinkingToggle: Bool = true
         var supportsStreaming: Bool = true
+        /// OpenRouter `reasoning: {effort: "none"}` at the Lowest effort. Dropped on its own after a 400, so a
+        /// model whose reasoning is mandatory keeps a forced tool call.
+        var allowsReasoningOff: Bool = true
     }
 
     private let session: URLSession = LLMNetworking.makeHardenedSession(requestTimeout: 35, resourceTimeout: 70)
@@ -126,10 +129,10 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let clock = ContinuousClock()
         let start = clock.now
         let key = capKey(url: endpointURL, modelID: payload.modelID)
-        let caps = capLock.withLock { capabilities[key] ?? EndpointCapabilities() }
-
+        var caps = capLock.withLock { capabilities[key] ?? EndpointCapabilities() }
         var trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: false)
-        let (data, status): (Data, Int)
+        var data: Data
+        var status: Int
         do {
             (data, status) = try await sendRequest(
                 payload: payload,
@@ -138,8 +141,30 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 includeReasoningEffort: caps.includeReasoningEffort,
                 includeThinkingToggle: caps.includeThinkingToggle,
                 isLocal: isLocal,
+                disableReasoning: OpenRouterReasoning.disablesReasoning(payload: payload, endpointURL: endpointURL, allowed: caps.allowsReasoningOff && caps.includeReasoningEffort),
                 trace: trace
             )
+            if (status == 400 || status == 422),
+               OpenRouterReasoning.disablesReasoning(payload: payload, endpointURL: endpointURL, allowed: caps.allowsReasoningOff && caps.includeReasoningEffort) {
+                trace.finish(error: LLMClientError.httpError(status, ""))
+                caps.allowsReasoningOff = false
+                capLock.withLock {
+                    var c = capabilities[key] ?? EndpointCapabilities()
+                    c.allowsReasoningOff = false
+                    capabilities[key] = c
+                }
+                trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: false, attempt: 2)
+                (data, status) = try await sendRequest(
+                    payload: payload,
+                    endpointURL: endpointURL,
+                    forceToolChoice: caps.forceToolChoice,
+                    includeReasoningEffort: caps.includeReasoningEffort,
+                    includeThinkingToggle: caps.includeThinkingToggle,
+                    isLocal: isLocal,
+                    disableReasoning: false,
+                    trace: trace
+                )
+            }
         } catch {
             trace.finish(error: error)
             throw error
@@ -155,7 +180,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 capabilities[key] = c
             }
             trace.finish(error: LLMClientError.httpError(status, ""))
-            trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: false, attempt: 2)
+            trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: false, attempt: trace.record.attempt + 1)
             let retry: (data: Data, status: Int)
             do {
                 retry = try await sendRequest(
@@ -264,7 +289,12 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 includeReasoningEffort: c.includeReasoningEffort,
                 includeThinkingToggle: c.includeThinkingToggle,
                 isLocal: isLocal,
-                streaming: true
+                streaming: true,
+                disableReasoning: OpenRouterReasoning.disablesReasoning(
+                    payload: payload,
+                    endpointURL: endpointURL,
+                    allowed: c.allowsReasoningOff && c.includeReasoningEffort
+                )
             )
             trace.markBuilt(bodyBytes: req.httpBody?.count ?? 0, messages: payload.messages)
             return req
@@ -277,6 +307,21 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         do {
             let initialReq = try makeStreamingRequest(for: activeCaps, trace: trace)
             (status, chunkStream) = try await LLMNetworking.streamData(for: initialReq, trace: trace)
+            // A model whose reasoning cannot be switched off rejects `effort: "none"`: drop only that, once.
+            if (status == 400 || status == 422),
+               OpenRouterReasoning.disablesReasoning(payload: payload, endpointURL: endpointURL, allowed: activeCaps.allowsReasoningOff && activeCaps.includeReasoningEffort) {
+                _ = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
+                trace.finish(error: LLMClientError.httpError(status, ""))
+                activeCaps.allowsReasoningOff = false
+                capLock.withLock {
+                    var c = capabilities[key] ?? EndpointCapabilities()
+                    c.allowsReasoningOff = false
+                    capabilities[key] = c
+                }
+                trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: true, attempt: 2)
+                let retryReq = try makeStreamingRequest(for: activeCaps, trace: trace)
+                (status, chunkStream) = try await LLMNetworking.streamData(for: retryReq, trace: trace)
+            }
         } catch {
             trace.finish(error: error)
             throw error
@@ -288,13 +333,14 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 forceToolChoice: false,
                 includeReasoningEffort: false,
                 includeThinkingToggle: false,
-                supportsStreaming: true
+                supportsStreaming: true,
+                allowsReasoningOff: false
             )
             capLock.withLock {
                 capabilities[key] = relaxed
             }
             activeCaps = relaxed
-            trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: true, attempt: 2)
+            trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: true, attempt: trace.record.attempt + 1)
             do {
                 let retryReq = try makeStreamingRequest(for: activeCaps, trace: trace)
                 (status, chunkStream) = try await LLMNetworking.streamData(for: retryReq, trace: trace)
@@ -312,7 +358,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     forceToolChoice: false,
                     includeReasoningEffort: false,
                     includeThinkingToggle: false,
-                    supportsStreaming: false
+                    supportsStreaming: false,
+                    allowsReasoningOff: false
                 )
             }
             return try await executePlan(payload)
@@ -486,7 +533,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         includeReasoningEffort: Bool = true,
         includeThinkingToggle: Bool = true,
         isLocal: Bool = false,
-        streaming: Bool = false
+        streaming: Bool = false,
+        disableReasoning: Bool = false
     ) throws -> URLRequest {
         var body = buildRequestBody(
             payload,
@@ -494,7 +542,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             includeReasoningEffort: includeReasoningEffort,
             includeThinkingToggle: includeThinkingToggle,
             isLocal: isLocal,
-            endpointURL: endpointURL
+            endpointURL: endpointURL,
+            disableReasoning: disableReasoning
         )
         if streaming {
             body["stream"] = true
@@ -525,6 +574,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         includeReasoningEffort: Bool,
         includeThinkingToggle: Bool,
         isLocal: Bool,
+        disableReasoning: Bool = false,
         trace: LLMRequestTrace? = nil
     ) async throws -> (data: Data, status: Int) {
         let req = try makeURLRequest(
@@ -534,7 +584,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             includeReasoningEffort: includeReasoningEffort,
             includeThinkingToggle: includeThinkingToggle,
             isLocal: isLocal,
-            streaming: false
+            streaming: false,
+            disableReasoning: disableReasoning
         )
         trace?.markBuilt(bodyBytes: req.httpBody?.count ?? 0, messages: payload.messages)
 
@@ -552,7 +603,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         includeReasoningEffort: Bool = true,
         includeThinkingToggle: Bool = true,
         isLocal: Bool = false,
-        endpointURL: URL? = nil
+        endpointURL: URL? = nil,
+        disableReasoning: Bool = false
     ) -> [String: Any] {
         var apiMessages: [[String: Any]] = [
             [
@@ -621,6 +673,9 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         ]
         if includeReasoningEffort, let effort = payload.reasoningEffort.customOpenAIValue(isLocal: isLocal) {
             body["reasoning_effort"] = effort
+        }
+        if disableReasoning {
+            body["reasoning"] = OpenRouterReasoning.offValue
         }
         if includeThinkingToggle && payload.reasoningEffort == .lowest && ModelCoordinateSpace.supportsThinkingToggle(modelID: payload.modelID) {
             body["chat_template_kwargs"] = ["enable_thinking": false]

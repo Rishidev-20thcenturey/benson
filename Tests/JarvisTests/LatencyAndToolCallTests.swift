@@ -142,6 +142,21 @@ final class LatencyAndToolCallTests: XCTestCase {
         XCTAssertEqual(try systemAndTools(turn1), try systemAndTools(turn2))
     }
 
+    func testLowestEffortSwitchesOpenRouterReasoningOffOnlyThere() throws {
+        let router = URL(string: "https://openrouter.ai/api/v1/chat/completions")
+        let local = URL(string: "http://localhost:11434/v1/chat/completions")
+        var p = payload(model: "xiaomi/mimo-v2.6-flash", messages: [ConversationMessage(role: .user, text: "hi")])
+        XCTAssertTrue(OpenRouterReasoning.disablesReasoning(payload: p, endpointURL: router, allowed: true))
+        XCTAssertFalse(OpenRouterReasoning.disablesReasoning(payload: p, endpointURL: router, allowed: false), "dropped after a 400")
+        XCTAssertFalse(OpenRouterReasoning.disablesReasoning(payload: p, endpointURL: local, allowed: true))
+        let body = CustomOpenAIClient.shared.buildRequestBody(p, endpointURL: router, disableReasoning: true)
+        XCTAssertEqual((body["reasoning"] as? [String: Any])?["effort"] as? String, "none")
+        XCTAssertNil(body["reasoning_effort"])
+        p = LLMRequestPayload(systemPrompt: "s", messages: p.messages, tier: .vision, modelID: p.modelID, apiKey: "k", reasoningEffort: .low)
+        XCTAssertFalse(OpenRouterReasoning.disablesReasoning(payload: p, endpointURL: router, allowed: true), "a chosen effort is left to the model")
+        XCTAssertNil(CustomOpenAIClient.shared.buildRequestBody(p, endpointURL: router)["reasoning"])
+    }
+
     func testChatUsageReadsOpenRouterCacheWriteTokens() throws {
         let data = Data("""
         {"choices":[{"message":{"tool_calls":[{"function":{"name":"execute_batch","arguments":"{\\"ignore\\":false,\\"actions\\":[],\\"done\\":true,\\"need_screenshot\\":false,\\"escalate_deep\\":false}"}}]}}],
