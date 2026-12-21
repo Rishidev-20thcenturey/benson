@@ -456,7 +456,9 @@ public sealed class LinuxPromptTests
         Assert.That(p, Does.Contain("AT-SPI"));
         Assert.That(p, Does.Not.Contain("Windows"));
         Assert.That(p, Does.Not.Contain("\u2014"));
-        Assert.That(p.Length, Is.LessThanOrEqualTo(2600));
+        Assert.That(p, Does.Not.Contain("\u2013"));
+        Assert.That(p, Does.Contain("check its current state"));
+        Assert.That(p.Length, Is.LessThanOrEqualTo(2500));
         Assert.That(Benson.Core.Networking.JarvisPrompts.ExecuteBatchToolDescription, Does.Contain("Linux"));
         Assert.That(Benson.Core.Networking.JarvisPrompts.GetExecuteBatchSchemaNode().ToJsonString(), Does.Not.Contain("UIA"));
     }
