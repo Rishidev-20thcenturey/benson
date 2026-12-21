@@ -1241,11 +1241,13 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
         var completed = false
         var retryHint: LLMRetryHint?
         var trace: LLMRequestTrace?
-        var sawFirstByte = false
     }
 
     private let mapLock = NSLock()
     private var bridges: [Int: TaskBridge] = [:]
+    /// Traces by task, kept apart from `bridges` so connection metrics still find theirs whichever of
+    /// `didFinishCollecting` and `didCompleteWithError` URLSession calls first.
+    private var traces: [Int: LLMRequestTrace] = [:]
     private var session: URLSession!
 
     public init(requestTimeout: TimeInterval = 30, resourceTimeout: TimeInterval = 60) {
@@ -1290,6 +1292,7 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
 
         mapLock.withLock {
             bridges[taskID] = bridge
+            if let trace { traces[taskID] = trace }
         }
 
         let result = try await withTaskCancellationHandler {
@@ -1374,25 +1377,25 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !data.isEmpty else { return }
         let bridge = mapLock.withLock { bridges[dataTask.taskIdentifier] }
-        let (streamCont, firstByteTrace): (AsyncThrowingStream<Data, Error>.Continuation?, LLMRequestTrace?) = bridge?.lock.withLock {
-            guard let bridge else { return (nil, nil) }
-            let first = bridge.sawFirstByte ? nil : bridge.trace
-            bridge.sawFirstByte = true
-            return (bridge.streamContinuation, first)
-        } ?? (nil, nil)
-        firstByteTrace?.markFirstByte()
+        let streamCont = bridge?.lock.withLock { bridge?.streamContinuation }
         streamCont?.yield(data)
     }
 
     /// Connection reuse, protocol and setup / upload timings for the request's latency breakdown. URLSession
     /// delivers this before `didCompleteWithError`, so the trace has it by the time the stream ends.
     public func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        let bridge = mapLock.withLock { bridges[task.taskIdentifier] }
-        bridge?.lock.withLock { bridge?.trace }?.recordMetrics(metrics)
+        let trace = mapLock.withLock { traces.removeValue(forKey: task.taskIdentifier) }
+        trace?.recordMetrics(metrics)
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let bridge = mapLock.withLock { bridges.removeValue(forKey: task.taskIdentifier) }
+        let taskID = task.taskIdentifier
+        let bridge = mapLock.withLock { bridges.removeValue(forKey: taskID) }
+        // Metrics normally arrive first; drop a trace whose metrics never come so the map cannot grow.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self else { return }
+            _ = self.mapLock.withLock { self.traces.removeValue(forKey: taskID) }
+        }
         guard let bridge else { return }
         let (respCont, streamCont): (
             CheckedContinuation<(statusCode: Int, stream: AsyncThrowingStream<Data, Error>), Error>?,
@@ -1471,7 +1474,7 @@ public enum LLMNetworking {
     }
 
     /// Stream chunked HTTP response `Data` blocks (no byte-by-byte `AsyncBytes` overhead, strict no-redirect).
-    /// A `trace` gets the send time, response headers, first byte and connection metrics.
+    /// A `trace` gets the send time, response headers and connection metrics (clients mark the first event).
     public static func streamData(
         for request: URLRequest,
         trace: LLMRequestTrace? = nil
@@ -1512,7 +1515,7 @@ public enum LLMNetworking {
         if let http = result.1 as? HTTPURLResponse {
             trace.markHeaders(status: http.statusCode)
         }
-        trace.markFirstByte()
+        trace.markFirstEvent()
         return result
     }
 

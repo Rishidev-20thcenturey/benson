@@ -628,6 +628,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         for try await chunk in chunkStream {
             if Task.isCancelled { throw CancellationError() }
             for data in sseDecoder.feedDataPayloads(chunk) {
+                trace.markFirstEvent()
                 try handleSSEPayload(data)
             }
         }

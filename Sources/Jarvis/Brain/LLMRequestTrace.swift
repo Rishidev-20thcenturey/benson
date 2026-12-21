@@ -104,7 +104,8 @@ public struct LLMRequestRecord: Codable, Equatable, Sendable {
     /// Offsets after the start.
     public var sentMs: Int?
     public var headersMs: Int?
-    public var firstByteMs: Int?
+    /// First streamed SSE data event (keep-alive comments such as OpenRouter's do not count).
+    public var firstEventMs: Int?
     /// First streamed tool-input or text delta: the model's first token.
     public var firstDeltaMs: Int?
     /// First complete action released for execution.
@@ -130,7 +131,7 @@ public struct LLMRequestRecord: Codable, Equatable, Sendable {
         case at, provider, api, model, streaming, attempt, status, sinceSpeechEndMs
         case buildMs, bodyBytes, imageBytes, imageCount, messageCount
         case connection, httpProtocol, dnsMs, connectMs, tlsMs, uploadMs, serverWaitMs
-        case sentMs, headersMs, firstByteMs, firstDeltaMs, firstActionMs, totalMs
+        case sentMs, headersMs, firstEventMs, firstDeltaMs, firstActionMs, totalMs
         case inputTokens, cachedReadTokens, cacheWriteTokens, outputTokens
         case toolCall, repairs, error, perception
     }
@@ -153,7 +154,7 @@ public struct LLMRequestRecord: Codable, Equatable, Sendable {
 }
 
 /// Mutable, thread-safe timing for one request. The client creates it before building the body and marks
-/// each stage; the streaming delegate marks headers, the first byte and connection metrics from its own queue.
+/// each stage; the streaming delegate marks headers and connection metrics from its own queue.
 public final class LLMRequestTrace: @unchecked Sendable {
     private struct State {
         var record: LLMRequestRecord
@@ -250,10 +251,10 @@ public final class LLMRequestTrace: @unchecked Sendable {
         }
     }
 
-    public func markFirstByte() {
+    public func markFirstEvent() {
         let ms = offsetMs()
         state.withLock { st in
-            if st.record.firstByteMs == nil { st.record.firstByteMs = ms }
+            if st.record.firstEventMs == nil { st.record.firstEventMs = ms }
         }
     }
 
@@ -449,8 +450,9 @@ public final class LLMLatencyLog: @unchecked Sendable {
 
     /// One activity-log line per used model request, for example:
     /// "Latency turn 1, OpenRouter anthropic/claude-haiku-5.5: prep 310 ms (screenshot 180 ms, encode 22 ms),
-    ///  body 212 KB (1 image, 188 KB), reused h2, upload 120 ms, server 610 ms, first token 1.02 s,
-    ///  first action 1.25 s, total 1.60 s; tokens 1,240 new + 3,100 cached, 85 out; tool call valid (97% of 34)"
+    ///  body 212 KB (1 image, 188 KB), reused h2, upload 120 ms, server 610 ms, first event 650 ms,
+    ///  first token 1.02 s, first action 1.25 s, total 1.60 s; tokens 1,240 new + 3,100 cached, 85 out;
+    ///  tool call valid (97% usable of 34)"
     public static func breakdownLine(_ r: LLMRequestRecord, stats: ToolCallStats? = nil) -> String {
         var head = "Latency"
         if let turn = r.perception?.turn { head += " turn \(turn)" }
@@ -494,7 +496,11 @@ public final class LLMLatencyLog: @unchecked Sendable {
         if let w = r.serverWaitMs { parts.append("server \(format(w))") }
         let sent = r.sentMs ?? 0
         func since(_ v: Int?) -> Int? { v.map { max(0, $0 - sent) } }
-        if let h = since(r.headersMs), r.streaming { parts.append("headers \(format(h))") }
+        if let e = since(r.firstEventMs), r.streaming {
+            parts.append("first event \(format(e))")
+        } else if let h = since(r.headersMs), r.streaming {
+            parts.append("headers \(format(h))")
+        }
         if let t = since(r.firstDeltaMs) { parts.append("first token \(format(t))") }
         if let a = since(r.firstActionMs) { parts.append("first action \(format(a))") }
         parts.append("total \(format(since(r.totalMs)))")

@@ -382,6 +382,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             for try await chunk in chunkStream {
                 if Task.isCancelled { throw CancellationError() }
                 for data in sseDecoder.feedDataPayloads(chunk) {
+                    activeTrace.markFirstEvent()
                     try handleSSEPayload(data)
                 }
             }

@@ -183,7 +183,7 @@ final class LatencyAndToolCallTests: XCTestCase {
             ConversationMessage(role: .user, text: "x", imageBase64: String(repeating: "A", count: 192_000), imageWidth: 1024, imageHeight: 665)
         ])
         trace.markSent()
-        clock.t = 100.650; trace.markHeaders(status: 200); trace.markFirstByte()
+        clock.t = 100.650; trace.markHeaders(status: 200); trace.markFirstEvent()
         clock.t = 101.020; trace.markFirstDelta()
         clock.t = 101.250; trace.markFirstAction()
         trace.setUsage(LLMTokenUsage(inputTokens: 1240, cachedReadTokens: 3100, outputTokens: 85, estimatedUSD: 0))
@@ -209,7 +209,7 @@ final class LatencyAndToolCallTests: XCTestCase {
         XCTAssertTrue(line.hasPrefix("Latency turn 1, OpenRouter anthropic/claude-haiku-5.5: "), line)
         XCTAssertTrue(line.contains("prep 310 ms (screenshot 180 ms, encode 22 ms, AX 40 of 64)"), line)
         XCTAssertTrue(line.contains("body 212 KB (1 image, 188 KB)"), line)
-        XCTAssertTrue(line.contains("headers 646 ms"), line)
+        XCTAssertTrue(line.contains("first event 646 ms"), line)
         XCTAssertTrue(line.contains("first token 1.02 s"), line)
         XCTAssertTrue(line.contains("first action 1.25 s"), line)
         XCTAssertTrue(line.contains("tokens 1,240 new + 3,100 cached, 85 out"), line)
@@ -248,14 +248,14 @@ final class LatencyAndToolCallTests: XCTestCase {
         var rec = LLMRequestRecord(provider: "OpenRouter", api: "messages", model: "m", streaming: true)
         rec.startUptime = 50.2
         rec.sentMs = 10
-        rec.firstByteMs = 900
+        rec.firstEventMs = 900
         recorder.noteModelRequest(rec)
         recorder.mark(.dispatch)
         clock.t = 52
         let turn = recorder.finishTurn()
         XCTAssertEqual(turn?.requestSentMs, 510)
-        XCTAssertEqual(turn?.firstByteMs, 1400)
-        XCTAssertTrue(StageTimingRecorder.summaryLine(turn!).contains("request 510 ms, first byte 1.4 s"))
+        XCTAssertEqual(turn?.firstEventMs, 1400)
+        XCTAssertTrue(StageTimingRecorder.summaryLine(turn!).contains("request 510 ms, first event 1.4 s"))
     }
 
     // MARK: - Tool-call repair
