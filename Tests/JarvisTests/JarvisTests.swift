@@ -738,7 +738,7 @@ final class JarvisTests: XCTestCase {
 
         // 3. Lean system prompt is concise, includes the 1-line voice STT rule, and exposes new tools in schema
         XCTAssertLessThan(JarvisPrompts.systemPrompt.count, 2500)
-        XCTAssertTrue(JarvisPrompts.systemPrompt.contains("Commands come from live voice STT—silently infer obvious phonetic mishearings from screen context."))
+        XCTAssertTrue(JarvisPrompts.systemPrompt.contains("Commands come from live voice STT: silently infer obvious phonetic mishearings from screen context."))
         let props = try XCTUnwrap(JarvisPrompts.executeBatchJSONSchema["properties"] as? [String: Any])
         let actionsProp = try XCTUnwrap(props["actions"] as? [String: Any])
         let itemsProp = try XCTUnwrap(actionsProp["items"] as? [String: Any])
