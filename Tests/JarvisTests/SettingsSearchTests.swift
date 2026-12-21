@@ -152,11 +152,4 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertTrue(LocalClickModelSlot.searchEntries.isEmpty)
         XCTAssertNil(LocalClickModelSlot.creditLine)
     }
-
-    // MARK: - Menu bar panel
-
-    func testRecentLineDropsTheLogTimestamp() {
-        XCTAssertEqual(MenuBarPanelView.strippedTimestamp("[12:34:56] Listening resumed"), "Listening resumed")
-        XCTAssertEqual(MenuBarPanelView.strippedTimestamp("No stamp"), "No stamp")
-    }
 }

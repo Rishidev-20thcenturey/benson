@@ -2,11 +2,14 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
-/// The menu bar popover: a small control panel. It shows whether Benson is listening (with the
-/// listening switch), the session, what happened last and anything that needs attention, and
-/// opens Settings, the command bar or quits. Nothing is configured here.
+/// The menu bar popover, laid out like Apple's own menu bar extras (the Wi-Fi menu): a bold
+/// "Benson" header with the listening switch, plain sections with small grey headers and thin
+/// separators, and menu-item rows at the bottom with their shortcuts in grey. Its only controls
+/// are the listening switch, effort and the model; everything else opens Settings. Which rows
+/// appear is decided in `MenuBarPanelContent`.
 public struct MenuBarPanelView: View {
     @ObservedObject var appState: AppState
+    @StateObject private var keyboard = MenuBarPanelKeyboard()
     private let onOpenNotchBar: (() -> Void)?
     private let onOpenSettings: ((SettingsPage?) -> Void)?
     private let onRerunSetup: (() -> Void)?
@@ -26,45 +29,71 @@ public struct MenuBarPanelView: View {
         self.onQuit = onQuit
     }
 
-    static let width: CGFloat = 340
+    static let width: CGFloat = 300
+
+    /// Snapshot renders only: the row drawn highlighted, to check the hover look.
+    static var snapshotHighlight: MenuBarPanelRow?
 
     public var body: some View {
-        let setupNeeded = SettingsActions.isSetupNeeded(appState)
-        VStack(spacing: 0) {
-            header
-                .padding(.horizontal, 14)
-                .padding(.top, 14)
-                .padding(.bottom, 10)
+        let content = MenuBarPanelContent(inputs)
+        VStack(alignment: .leading, spacing: 0) {
+            header(content)
 
-            VStack(spacing: 8) {
-                banners
-                if setupNeeded {
-                    setupCard
-                }
-                if !setupNeeded || hasSessionContent {
-                    sessionCard
-                }
-                if !setupNeeded {
-                    recentCard
+            if !content.alerts.isEmpty {
+                PanelSeparator()
+                ForEach(content.alerts, id: \.self) { alert in
+                    alertRow(alert)
                 }
             }
-            .padding(.horizontal, 12)
 
-            footer
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 12)
+            if let setup = content.setup {
+                PanelSeparator()
+                setupSection(setup)
+            }
+
+            if let session = content.session {
+                PanelSeparator()
+                sessionSection(session)
+            }
+
+            if let controls = content.controls {
+                PanelSeparator()
+                effortSection(controls.effort)
+                PanelSeparator()
+                modelSection(controls.model)
+            }
+
+            PanelSeparator()
+            menuItems(content)
         }
-        .frame(width: Self.width)
+        .padding(.top, 10)
+        .padding(.bottom, 5)
+        .frame(width: Self.width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+        .background(PanelWindowReader(keyboard: keyboard))
+        .environmentObject(keyboard)
         .onAppear {
+            keyboard.rows = content.interactiveRows
+            keyboard.perform = { row in perform(row) }
+            keyboard.adjustEffort = { step in stepEffort(by: step) }
+            keyboard.close = { PopoverMetricsState.shared.onRequestCloseSettingsPopover?() }
+            keyboard.installMonitor()
+            if SettingsActions.isRenderingSnapshot {
+                keyboard.highlighted = Self.snapshotHighlight
+            }
             SettingsActions.refreshOnOpen(appState)
+        }
+        .onChange(of: content.interactiveRows) { _, rows in
+            keyboard.rows = rows
         }
         .onChange(of: appState.isWakeListeningEnabled) { _, enabled in
             SettingsActions.wakeListeningChanged(enabled, appState: appState)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             SettingsActions.refreshPermissions(appState)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .bensonSettingsPopoverClosed)) { _ in
+            keyboard.highlighted = nil
         }
         .task {
             while !Task.isCancelled {
@@ -76,485 +105,885 @@ public struct MenuBarPanelView: View {
         }
     }
 
+    // MARK: - Inputs
+
+    private var inputs: MenuBarPanelInputs {
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        var input = MenuBarPanelInputs()
+        input.isListeningEnabled = appState.isWakeListeningEnabled
+        input.hasMicPermission = appState.permissions.microphone
+        input.isMicAccessDenied = micStatus == .denied || micStatus == .restricted
+        input.micFailureNote = appState.micFailureNote
+        input.isPausedForLock = appState.isListeningPausedForLock
+        input.isOpenMicHeldForMedia = appState.isOpenMicHeldForMedia
+        input.phase = appState.phase
+        input.isSessionAwake = appState.isSessionAwake
+        input.errorLabel = appState.errorPillLabel
+        input.wakePhrase = WakePhraseChoice.displayName(forPreset: appState.wakeWord.lowercased())
+        input.isSetupNeeded = SettingsActions.isSetupNeeded(appState)
+        input.hasModel = SettingsActions.hasConfiguredModel(appState)
+        input.hasAccessibility = appState.permissions.accessibility
+        input.hasScreenRecording = appState.permissions.screenRecording
+        input.hasCompletedOnboarding = appState.hasCompletedOnboarding
+        input.canContinueSetup = onRerunSetup != nil
+        input.canTryDemo = SettingsActions.canTryDemo(appState)
+        input.sessionTurnCount = appState.sessionTurnCount
+        input.hasDrawings = !appState.drawings.isEmpty
+        input.watcherSummary = appState.activeWatcherSummary
+        input.currentTaskCommand = appState.recentHeardCommand()
+        input.lastHeardCommandAt = appState.lastHeardCommandAt
+        input.lastError = appState.lastErrorSummary
+        input.lastErrorAt = appState.lastErrorAt
+        input.updateTag = appState.availableUpdateTag
+        let monthly = appState.monthlyUsageStats
+        input.hasMonthlyUsage = monthly.totalInputTokens > 0 || monthly.totalCachedReadTokens > 0 || monthly.totalEstimatedUSD > 0
+        input.monthlySpendUSD = monthly.totalEstimatedUSD
+        input.sessionSpendUSD = appState.usageStats.totalEstimatedUSD
+        input.commandBarShortcut = appState.commandShortcut.name == nil ? nil : appState.notchBarHotkey.menuGlyphs
+        input.hasCommandBar = onOpenNotchBar != nil
+        input.effort = SimpleEffortLevel(effort: appState.reasoningEffort)
+        input.providerChoice = appState.providerChoice
+        input.hasAnthropicKey = appState.hasAnthropicKey
+        input.hasOpenAIKey = appState.hasOpenAIKey
+        input.hasOpenRouterKey = appState.hasOpenRouterKey
+        input.hasCustomKey = appState.hasCustomKey
+        input.anthropicModelID = appState.anthropicFastModel
+        input.openAIModelID = appState.openAIFastModel
+        input.openRouterModelID = appState.openRouterModelID
+        input.customBaseURL = appState.customBaseURL
+        input.customModelID = appState.customModelID
+        input.now = Date()
+        return input
+    }
+
+    // MARK: - Actions
+
+    /// What each row does. These are the same calls the earlier panel's buttons made.
+    private func perform(_ row: MenuBarPanelRow) {
+        switch row {
+        case .alert(let alert):
+            switch alert {
+            case .micBlocked:
+                SettingsActions.openSystemSettings(.microphone)
+                SettingsActions.refreshPermissions(appState)
+            case .micFailed:
+                WakeAndSTTManager.shared.retryMicrophone()
+            case .permissionsStale:
+                onOpenSettings?(.permissions)
+            case .update:
+                NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
+            case .pausedForLock, .mediaHoldsOpenMic:
+                break
+            }
+        case .setupModel:
+            onOpenSettings?(.modelAndKeys)
+        case .setupAccessibility:
+            SettingsActions.requestAccessibility(appState)
+        case .setupScreenRecording:
+            SettingsActions.requestScreenRecording(appState)
+        case .continueSetup:
+            onRerunSetup?()
+        case .tryDemo:
+            SettingsActions.tryDemo(appState)
+        case .stop:
+            JarvisOrchestrator.shared.emergencyStop()
+        case .newSession:
+            JarvisOrchestrator.shared.clearSession(showConfirmation: true)
+        case .clearDrawings:
+            appState.clearDrawings()
+        case .cancelWatcher:
+            LocalWatcherManager.shared.cancelAll()
+        case .effort:
+            break
+        case .model:
+            guard let model = MenuBarPanelContent(inputs).controls?.model else { return }
+            if model.status == .ready {
+                showModelMenu(model)
+            } else {
+                onOpenSettings?(.modelAndKeys)
+            }
+        case .commandBar:
+            onOpenNotchBar?()
+        case .activity:
+            onOpenSettings?(.activity)
+        case .settings:
+            onOpenSettings?(nil)
+        case .quit:
+            SettingsActions.quit(onQuit)
+        }
+    }
+
+    /// The same binding as the Effort control on Settings > Model & Keys.
+    private var effortBinding: Binding<SimpleEffortLevel> {
+        Binding(
+            get: { SimpleEffortLevel(effort: appState.reasoningEffort) },
+            set: { appState.reasoningEffort = $0.effort }
+        )
+    }
+
+    private func stepEffort(by step: Int) {
+        let current = SimpleEffortLevel(effort: appState.reasoningEffort)
+        let next = current.stepped(by: step)
+        if next != current {
+            appState.reasoningEffort = next.effort
+        }
+    }
+
+    /// The model menu: the current model ticked, the recommended one when it differs, and
+    /// More Models… for the full list in Settings.
+    private func showModelMenu(_ model: MenuBarPanelContent.Model) {
+        guard let anchor = keyboard.modelAnchor else {
+            onOpenSettings?(.modelAndKeys)
+            return
+        }
+        let actions = PanelMenuActions()
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(.sectionHeader(title: model.place))
+        for choice in model.choices {
+            let title = choice.note.map { "\(choice.name) (\($0))" } ?? choice.name
+            let item = actions.item(title, state: choice.isCurrent ? .on : .off) { [appState] in
+                guard !choice.isCurrent, model.provider == .openRouter else { return }
+                appState.openRouterModelID = choice.id
+            }
+            item.toolTip = choice.id
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        menu.addItem(actions.item("More Models\u{2026}") { [onOpenSettings] in
+            onOpenSettings?(.modelAndKeys)
+        })
+        keyboard.menuActions = actions
+        menu.popUp(positioning: nil, at: NSPoint(x: PanelMetrics.highlightInset, y: -4), in: anchor)
+    }
+
     // MARK: - Header
 
-    private var statusColor: Color {
-        if !appState.isWakeListeningEnabled { return .gray }
-        if !appState.permissions.microphone { return .orange }
-        switch appState.phase {
-        case .sleeping: return .green
-        case .listening: return .blue
-        case .thinking: return .purple
-        case .acting: return .blue
-        case .confirming: return .orange
-        case .error: return .red
-        }
-    }
-
-    private var wakePhraseName: String {
-        WakePhraseChoice.displayName(forPreset: appState.wakeWord.lowercased())
-    }
-
-    private var statusLine: String {
-        if !appState.isWakeListeningEnabled { return "Listening is off" }
-        if !appState.permissions.microphone { return "Needs microphone access" }
-        if appState.isListeningPausedForLock { return "Paused while the Mac is locked" }
-        switch appState.phase {
-        case .sleeping:
-            return appState.isSessionAwake
-                ? "Listening for follow-ups"
-                : "Listening for \u{201C}\(wakePhraseName)\u{201D}"
-        case .listening: return "Listening…"
-        case .thinking: return "Thinking…"
-        case .acting: return "Working…"
-        case .confirming: return "Waiting for you to confirm"
-        case .error: return appState.errorPillLabel ?? "Something went wrong"
-        }
-    }
-
-    private var hasMonthlyUsageStats: Bool {
-        appState.monthlyUsageStats.totalInputTokens > 0
-            || appState.monthlyUsageStats.totalCachedReadTokens > 0
-            || appState.monthlyUsageStats.totalEstimatedUSD > 0
-    }
-
-    private var header: some View {
-        HStack(spacing: 11) {
-            ZStack {
-                Circle()
-                    .fill(statusColor.opacity(0.16))
-                Image(systemName: appState.isWakeListeningEnabled ? "waveform" : "waveform.slash")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(statusColor)
-            }
-            .frame(width: 32, height: 32)
-            .accessibilityHidden(true)
-
+    private func header(_ content: MenuBarPanelContent) -> some View {
+        HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    Text("Benson")
-                        .font(.system(size: 14.5, weight: .semibold))
-                    if hasMonthlyUsageStats {
-                        Text("\(appState.monthlyUsageStats.formattedCost) / 30d")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.primary.opacity(0.07)))
-                            .help("Last 30 days: \(appState.monthlyUsageStats.formattedCost) · This session: \(appState.usageStats.formattedCost) · \(appState.monthlyUsageStats.cacheHitPercent)% prompt-cached")
-                    }
-                }
-                Text(statusLine)
-                    .font(.system(size: 11.5))
+                Text("Benson")
+                    .font(.system(size: 13, weight: .bold))
+                Text(content.statusLine)
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
             .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 8)
 
             Toggle("Listening", isOn: $appState.isWakeListeningEnabled)
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.small)
-                .accessibilityLabel("Wake word listening")
+                .accessibilityLabel("Listening")
+                .accessibilityHint("Turns the microphone and wake word on or off")
                 .help("Turn the microphone and wake word on or off. Benson remembers this after a restart.")
         }
+        .padding(.horizontal, PanelMetrics.contentInset)
+        .padding(.bottom, 4)
     }
 
-    // MARK: - Banners
+    // MARK: - Alerts
 
     @ViewBuilder
-    private var banners: some View {
-        if let micNote = appState.micFailureNote {
-            let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-            if micStatus == .denied || micStatus == .restricted {
-                SettingsBanner(systemImage: "mic.slash.fill", tint: .orange, text: "Benson can't hear you. \(micNote)", buttonTitle: "Open Settings") {
-                    SettingsActions.openSystemSettings(.microphone)
-                    SettingsActions.refreshPermissions(appState)
-                }
-            } else {
-                SettingsBanner(systemImage: "mic.slash.fill", tint: .orange, text: "Benson can't hear you. \(micNote)", buttonTitle: "Retry") {
-                    WakeAndSTTManager.shared.retryMicrophone()
-                }
-            }
-        } else if appState.isListeningPausedForLock {
-            SettingsBanner(systemImage: "lock.fill", tint: .secondary, text: "Listening is paused while the Mac is locked or the display is asleep.")
-        } else if appState.isOpenMicHeldForMedia {
-            SettingsBanner(systemImage: "speaker.wave.2.fill", tint: .secondary, text: "Media is playing through the speakers, so follow-ups need the wake word.")
-        }
-
-        let stale = PermissionRepair.staleKinds(
-            hasCompletedOnboarding: appState.hasCompletedOnboarding,
-            accessibility: appState.permissions.accessibility,
-            screenRecording: appState.permissions.screenRecording
-        )
-        if !stale.isEmpty {
-            SettingsBanner(
-                systemImage: "exclamationmark.triangle.fill",
-                tint: .orange,
-                title: "\(stale.map(\.title).joined(separator: " and ")) needs to be granted again",
-                text: "macOS stopped applying it after an update.",
-                buttonTitle: "Fix…"
-            ) {
-                onOpenSettings?(.permissions)
-            }
-        }
-
-        if let tag = appState.availableUpdateTag {
-            SettingsBanner(
-                systemImage: "arrow.down.circle.fill",
-                tint: .accentColor,
-                text: "Update available: \(tag)",
-                buttonTitle: "Download",
-                prominent: true
-            ) {
-                NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
-            }
-            .help("Opens the latest Benson release on GitHub (never auto-installs)")
+    private func alertRow(_ alert: MenuBarPanelAlert) -> some View {
+        let icon = PanelIcon(symbol: alert.symbol, tone: alert.tone.iconTone)
+        if alert.isActionable {
+            PanelActionRow(
+                row: .alert(alert),
+                icon: icon,
+                title: alert.title,
+                titleLines: 2,
+                subtitle: alert.subtitle,
+                subtitleLines: 2,
+                trailing: alert.actionTitle.map { .text($0) } ?? .chevron,
+                help: alert.help,
+                accessibilityHint: alert.accessibilityHint
+            ) { perform(.alert(alert)) }
+        } else {
+            PanelInfoRow(icon: icon, title: alert.title, subtitle: alert.subtitle, subtitleLines: 2)
         }
     }
 
     // MARK: - Setup
 
-    private var setupCard: some View {
-        let hasModel = SettingsActions.hasConfiguredModel(appState)
-        return VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Finish setting up Benson")
-                    .font(.system(size: 13, weight: .semibold))
-                Text("Benson needs a model and two permissions before it can act.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            VStack(spacing: 6) {
-                setupStep("Connect a model", done: hasModel, buttonTitle: "Add Key") {
-                    onOpenSettings?(.modelAndKeys)
-                }
-                setupStep("Accessibility", done: appState.permissions.accessibility, buttonTitle: "Allow") {
-                    SettingsActions.requestAccessibility(appState)
-                }
-                setupStep("Screen Recording", done: appState.permissions.screenRecording, buttonTitle: "Allow") {
-                    SettingsActions.requestScreenRecording(appState)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    onRerunSetup?()
-                } label: {
-                    Text("Continue Setup")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .disabled(onRerunSetup == nil)
-
-                Button {
-                    SettingsActions.tryDemo(appState)
-                } label: {
-                    Label("Try Demo", systemImage: "play.circle")
-                }
-                .controlSize(.regular)
-                .disabled(!SettingsActions.canTryDemo(appState))
-                .help("Preview Benson's orb, hand-drawn overlay, and reply card offline (no API key or permissions needed)")
-            }
+    private func setupSection(_ setup: MenuBarPanelContent.Setup) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PanelSectionHeader(title: "Finish Setting Up")
+            setupStep(.setupModel, symbol: "cpu", title: "Connect a model", action: "Add Key", done: setup.hasModel)
+            setupStep(.setupAccessibility, symbol: "accessibility", title: "Accessibility", action: "Allow", done: setup.hasAccessibility)
+            setupStep(.setupScreenRecording, symbol: "rectangle.dashed.badge.record", title: "Screen Recording", action: "Allow", done: setup.hasScreenRecording)
+            PanelActionRow(
+                row: .continueSetup,
+                icon: PanelIcon(symbol: "arrow.right", tone: .accent),
+                title: "Continue Setup\u{2026}",
+                isEnabled: setup.canContinue,
+                accessibilityHint: "Opens the setup window"
+            ) { perform(.continueSetup) }
+            PanelActionRow(
+                row: .tryDemo,
+                icon: PanelIcon(symbol: "play.fill", tone: .neutral),
+                title: "Try Demo",
+                isEnabled: setup.canTryDemo,
+                help: "Preview the orb, drawings and reply card offline. No key or permissions needed.",
+                accessibilityHint: "Plays a short offline preview"
+            ) { perform(.tryDemo) }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(PanelCardBackground())
     }
 
-    private func setupStep(_ title: String, done: Bool, buttonTitle: String, action: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 14))
-                .foregroundStyle(done ? Color.green : Color.secondary.opacity(0.6))
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.system(size: 12.5))
-                .foregroundStyle(done ? Color.secondary : Color.primary)
-            Spacer(minLength: 4)
-            if !done {
-                Button(buttonTitle, action: action)
-                    .controlSize(.small)
-                    .accessibilityLabel("\(buttonTitle): \(title)")
-            }
+    @ViewBuilder
+    private func setupStep(_ row: MenuBarPanelRow, symbol: String, title: String, action: String, done: Bool) -> some View {
+        if done {
+            PanelInfoRow(
+                icon: PanelIcon(symbol: symbol, tone: .accent),
+                title: title,
+                trailing: .checkmark,
+                accessibilityLabel: "\(title), done"
+            )
+        } else {
+            PanelActionRow(
+                row: row,
+                icon: PanelIcon(symbol: symbol, tone: .neutral),
+                title: title,
+                trailing: .text(action),
+                accessibilityLabel: "\(action): \(title)"
+            ) { perform(row) }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(done ? "\(title), done" : title)
     }
 
     // MARK: - Session
 
-    private var hasSessionContent: Bool {
-        appState.sessionTurnCount > 0 || !appState.drawings.isEmpty || !(appState.activeWatcherSummary ?? "").isEmpty
-    }
-
-    private var sessionCard: some View {
-        let turns = max(1, appState.sessionTurnCount / 2)
-        let hasHistory = appState.sessionTurnCount > 0
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: hasHistory ? "bubble.left.and.bubble.right.fill" : "bubble.left")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(hasHistory ? Color.accentColor : Color.secondary)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(hasHistory ? "Session active" : "Fresh session ready")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(hasHistory ? Color.primary : Color.secondary)
-                    if hasHistory {
-                        Text("\(turns) \(turns == 1 ? "turn" : "turns")")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .lineLimit(1)
-                .accessibilityElement(children: .combine)
-                Spacer(minLength: 4)
-                if !appState.drawings.isEmpty {
-                    Button {
-                        appState.clearDrawings()
-                    } label: {
-                        Label("Clear Drawings", systemImage: "eraser")
-                            .labelStyle(.iconOnly)
-                    }
-                    .controlSize(.small)
-                    .help("Clear on-screen drawings")
-                    .accessibilityLabel("Clear drawings")
-                }
-                if hasHistory {
-                    Button {
-                        JarvisOrchestrator.shared.clearSession(showConfirmation: true)
-                    } label: {
-                        Label("New Session", systemImage: "arrow.counterclockwise")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .help("Clear conversation context and start fresh (or say \"new session\")")
-                } else {
-                    Button {
-                        JarvisOrchestrator.shared.clearSession(showConfirmation: true)
-                    } label: {
-                        Label("New Session", systemImage: "arrow.counterclockwise")
-                    }
-                    .controlSize(.small)
-                    .help("Clear conversation context and start fresh (or say \"new session\")")
-                }
+    private func sessionSection(_ session: MenuBarPanelContent.Session) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PanelSectionHeader(title: "Session")
+            if session.showsStop {
+                PanelActionRow(
+                    row: .stop,
+                    icon: PanelIcon(symbol: "stop.fill", tone: .danger),
+                    title: "Stop",
+                    help: "Stop what Benson is doing",
+                    accessibilityHint: "Stops what Benson is doing"
+                ) { perform(.stop) }
             }
-
-            if let watcher = appState.activeWatcherSummary, !watcher.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "eye.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .accessibilityHidden(true)
-                    Text(watcher)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    Button {
-                        LocalWatcherManager.shared.cancelAll()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 16, height: 16)
-                            .background(Color.primary.opacity(0.08), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel active screen watcher")
-                    .accessibilityLabel("Cancel screen watcher")
-                }
+            PanelActionRow(
+                row: .newSession,
+                icon: PanelIcon(symbol: "bubble.left.and.bubble.right.fill", tone: session.hasHistory ? .accent : .neutral),
+                title: session.stateLabel,
+                trailing: .text("New Session"),
+                help: "Clear the conversation and start fresh (or say \u{201C}new session\u{201D})",
+                accessibilityLabel: "New Session",
+                accessibilityValue: session.stateLabel,
+                accessibilityHint: "Clears the conversation and starts fresh"
+            ) { perform(.newSession) }
+            if session.showsClearDrawings {
+                PanelActionRow(
+                    row: .clearDrawings,
+                    icon: PanelIcon(symbol: "scribble", tone: .neutral),
+                    title: "Clear Drawings",
+                    help: "Remove Benson\u{2019}s drawings from the screen"
+                ) { perform(.clearDrawings) }
             }
-
-            if appState.phase == .acting || appState.phase == .thinking {
-                Button(role: .destructive) {
-                    JarvisOrchestrator.shared.emergencyStop()
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
-                .help("Stop what Benson is doing")
+            if let watcher = session.watcherSummary {
+                PanelActionRow(
+                    row: .cancelWatcher,
+                    icon: PanelIcon(symbol: "eye.fill", tone: .accent),
+                    title: watcher,
+                    trailing: .text("Cancel"),
+                    help: "Stop watching the screen",
+                    accessibilityLabel: "Cancel screen watcher",
+                    accessibilityValue: watcher
+                ) { perform(.cancelWatcher) }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(PanelCardBackground())
     }
 
-    // MARK: - Recent
+    // MARK: - Effort and model
 
-    private var recentLines: [(label: String, text: String)] {
-        var lines: [(String, String)] = []
-        let heard = appState.lastHeardCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !heard.isEmpty {
-            lines.append(("You", "\u{201C}\(heard)\u{201D}"))
+    private func effortSection(_ effort: SimpleEffortLevel) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PanelSectionHeader(title: "Effort")
+            PanelEffortRow(selection: effortBinding, detail: effort.detail)
         }
-        if let reply = appState.lastReplyText?
-            .split(whereSeparator: \.isNewline).first.map(String.init)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !reply.isEmpty {
-            lines.append(("Benson", reply))
+    }
+
+    private func modelSection(_ model: MenuBarPanelContent.Model) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            PanelSectionHeader(title: "Model")
+            PanelActionRow(
+                row: .model,
+                icon: model.status == .ready
+                    ? PanelIcon(symbol: model.place == "Local" ? "desktopcomputer" : "cpu", tone: .accent)
+                    : PanelIcon(symbol: "key.fill", tone: .warning),
+                title: model.title,
+                subtitle: model.statusLabel,
+                trailing: model.actionTitle.map { .text($0) } ?? .popUp,
+                help: model.status == .ready ? "Choose a model" : "Open Model & Keys in Settings",
+                accessibilityLabel: "Model",
+                accessibilityValue: [model.title, model.statusLabel].compactMap { $0 }.joined(separator: ", "),
+                accessibilityHint: model.status == .ready ? "Shows the models you can switch to" : "Opens Model & Keys in Settings"
+            ) { perform(.model) }
+            .background(PanelAnchorReader(keyboard: keyboard))
         }
-        if lines.isEmpty, let last = appState.recentLog.last {
-            lines.append(("Log", Self.strippedTimestamp(last)))
-        }
-        return lines
     }
 
-    static func strippedTimestamp(_ line: String) -> String {
-        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return line }
-        return String(line[line.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-    }
+    // MARK: - Menu items
 
-    private var recentCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("Recent")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("Activity…") {
-                    onOpenSettings?(.activity)
-                }
-                .buttonStyle(.link)
-                .font(.system(size: 11.5))
-                .help("Open the activity log in Settings")
+    private func menuItems(_ content: MenuBarPanelContent) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if content.hasCommandBar {
+                PanelActionRow(
+                    row: .commandBar,
+                    title: "Command Bar",
+                    trailing: content.commandBarShortcut.map { .shortcut($0) } ?? .none,
+                    help: content.commandBarShortcut.map { "Open the command bar (\($0))" } ?? "Open the command bar",
+                    accessibilityLabel: "Open command bar"
+                ) { perform(.commandBar) }
             }
-
-            if appState.isWakeListeningEnabled && appState.permissions.microphone {
-                PanelLiveMicRow()
-            }
-
-            let lines = recentLines
-            if lines.isEmpty {
-                Text("Nothing yet. Try \u{201C}\(wakePhraseName), open YouTube\u{201D}.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(line.label)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .leading)
-                        Text(line.text)
-                            .font(.system(size: 12))
-                            .lineLimit(2)
-                            .truncationMode(.tail)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            }
-
-            if let problem = recentProblem {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    Text(problem)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(PanelCardBackground())
-    }
-
-    /// The last failure, for an hour (the same window as the menu bar tooltip).
-    private var recentProblem: String? {
-        guard let error = appState.lastErrorSummary, !error.isEmpty,
-              let at = appState.lastErrorAt else { return nil }
-        let age = Date().timeIntervalSince(at)
-        guard age < 3_600 else { return nil }
-        let minutes = max(0, Int(age / 60))
-        return "Last problem (\(minutes == 0 ? "just now" : "\(minutes) min ago")): \(error)"
-    }
-
-    // MARK: - Footer
-
-    private var footer: some View {
-        HStack(spacing: 8) {
-            if let onOpenNotchBar {
-                Button(action: onOpenNotchBar) {
-                    Label("Command Bar", systemImage: "rectangle.topthird.inset.filled")
-                }
-                .help(appState.commandShortcut.name.map { "Open Notch Command Bar (\($0))" } ?? "Open Notch Command Bar")
-                .accessibilityLabel("Open command bar")
-            }
-            Spacer(minLength: 4)
-            Button("Settings…") {
-                onOpenSettings?(nil)
-            }
+            PanelActionRow(
+                row: .activity,
+                title: "Activity\u{2026}",
+                trailing: content.spendLabel.map { .text($0) } ?? .none,
+                help: content.spendHelp ?? "Open the activity log in Settings",
+                accessibilityValue: content.spendLabel.map { "Spent \($0)" },
+                accessibilityHint: "Opens the activity log in Settings"
+            ) { perform(.activity) }
+            PanelActionRow(
+                row: .settings,
+                title: "Settings\u{2026}",
+                trailing: .shortcut("\u{2318},"),
+                help: "Open Benson Settings"
+            ) { perform(.settings) }
             .keyboardShortcut(",", modifiers: .command)
-            .help("Open Benson Settings")
-            Button("Quit") {
-                SettingsActions.quit(onQuit)
-            }
-            .help("Quit Benson completely")
+            PanelActionRow(
+                row: .quit,
+                title: "Quit Benson",
+                trailing: .shortcut("\u{2318}Q"),
+                help: "Quit Benson completely"
+            ) { perform(.quit) }
+            .keyboardShortcut("q", modifiers: .command)
         }
-        .controlSize(.regular)
     }
 }
 
-/// A soft card on the popover's material, matching the setup window's surfaces.
-private struct PanelCardBackground: View {
+// MARK: - Metrics
+
+private enum PanelMetrics {
+    /// Where text starts, measured from the panel edge (the highlight starts at `highlightInset`).
+    static let contentInset: CGFloat = 14
+    static let highlightInset: CGFloat = 5
+    static let plainRowHeight: CGFloat = 22
+    static let iconRowHeight: CGFloat = 26
+    static let iconSize: CGFloat = 22
+    static let cornerRadius: CGFloat = 6
+}
+
+// MARK: - Keyboard
+
+/// One highlight shared by the mouse and the keyboard, the way NSMenu works: hovering a row or
+/// pressing the arrow keys moves it, Return runs the highlighted row, Left and Right change the
+/// effort while it is highlighted, and Esc closes the panel.
+@MainActor
+final class MenuBarPanelKeyboard: ObservableObject {
+    @Published var highlighted: MenuBarPanelRow?
+    var rows: [MenuBarPanelRow] = [] {
+        didSet {
+            if let highlighted, !rows.contains(highlighted) {
+                self.highlighted = nil
+            }
+        }
+    }
+    var perform: ((MenuBarPanelRow) -> Void)?
+    var adjustEffort: ((Int) -> Void)?
+    var close: (() -> Void)?
+    weak var window: NSWindow?
+    /// The model row's view, so its menu opens under it.
+    weak var modelAnchor: NSView?
+    /// Keeps the open model menu's item targets alive.
+    var menuActions: AnyObject?
+    nonisolated(unsafe) private var monitor: Any?
+
+    func installMonitor() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let handled = MainActor.assumeIsolated { self?.handle(event) ?? false }
+            return handled ? nil : event
+        }
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    enum Key { case up, down, left, right, activate, cancel }
+
+    /// Handles a key aimed at the panel's window. Returns false for keys the panel leaves alone.
+    private func handle(_ event: NSEvent) -> Bool {
+        guard let window, event.window === window, window.isVisible else { return false }
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        let key: Key
+        switch event.keyCode {
+        case 125: key = .down
+        case 126: key = .up
+        case 123: key = .left
+        case 124: key = .right
+        case 36, 76: key = .activate
+        case 53: key = .cancel
+        default: return false
+        }
+        return handle(key)
+    }
+
+    @discardableResult
+    func handle(_ key: Key) -> Bool {
+        switch key {
+        case .up, .down:
+            highlighted = Self.moved(from: highlighted, in: rows, by: key == .down ? 1 : -1)
+            return true
+        case .left, .right:
+            guard highlighted == .effort, let adjustEffort else { return false }
+            adjustEffort(key == .right ? 1 : -1)
+            return true
+        case .activate:
+            guard let highlighted else { return false }
+            perform?(highlighted)
+            return true
+        case .cancel:
+            guard let close else { return false }
+            highlighted = nil
+            close()
+            return true
+        }
+    }
+
+    /// The next row up or down, wrapping at the ends like a menu. With nothing highlighted, Down
+    /// picks the first row and Up the last.
+    static func moved(from current: MenuBarPanelRow?, in rows: [MenuBarPanelRow], by step: Int) -> MenuBarPanelRow? {
+        guard !rows.isEmpty else { return nil }
+        guard let current, let index = rows.firstIndex(of: current) else {
+            return step > 0 ? rows.first : rows.last
+        }
+        let next = (index + step + rows.count) % rows.count
+        return rows[next]
+    }
+}
+
+/// Reports the window the panel is in, so the key monitor only reacts to the panel's own keys.
+private struct PanelWindowReader: NSViewRepresentable {
+    let keyboard: MenuBarPanelKeyboard
+
+    func makeNSView(context: Context) -> NSView {
+        let view = ReportingView()
+        view.keyboard = keyboard
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? ReportingView)?.keyboard = keyboard
+        keyboard.window = nsView.window
+    }
+
+    final class ReportingView: NSView {
+        weak var keyboard: MenuBarPanelKeyboard?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            keyboard?.window = window
+        }
+    }
+}
+
+/// Gives the model menu a view to open under.
+private struct PanelAnchorReader: NSViewRepresentable {
+    let keyboard: MenuBarPanelKeyboard
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        keyboard.modelAnchor = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        keyboard.modelAnchor = nsView
+    }
+}
+
+/// Targets for the model menu's items.
+@MainActor
+private final class PanelMenuActions: NSObject {
+    private var actions: [() -> Void] = []
+
+    func item(_ title: String, state: NSControl.StateValue = .off, action: @escaping () -> Void) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(run(_:)), keyEquivalent: "")
+        item.target = self
+        item.tag = actions.count
+        item.state = state
+        actions.append(action)
+        return item
+    }
+
+    @objc private func run(_ sender: NSMenuItem) {
+        guard actions.indices.contains(sender.tag) else { return }
+        actions[sender.tag]()
+    }
+}
+
+// MARK: - Row parts
+
+/// An SF Symbol in a small filled circle, like the network rows in the Wi-Fi menu.
+private struct PanelIcon: Equatable {
+    enum Tone: Equatable { case neutral, accent, warning, danger }
+    let symbol: String
+    let tone: Tone
+}
+
+private extension MenuBarPanelAlert.Tone {
+    var iconTone: PanelIcon.Tone {
+        switch self {
+        case .warning: return .warning
+        case .info: return .neutral
+        case .accent: return .accent
+        }
+    }
+}
+
+private struct PanelIconCircle: View {
+    let icon: PanelIcon
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        Image(systemName: icon.symbol)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(glyph)
+            .frame(width: PanelMetrics.iconSize, height: PanelMetrics.iconSize)
+            .background(Circle().fill(fill))
+            .opacity(isEnabled ? 1 : 0.5)
+            .accessibilityHidden(true)
+    }
+
+    private var fill: Color {
+        switch icon.tone {
+        case .neutral: return Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.09)
+        case .accent: return .accentColor
+        case .warning: return Color(nsColor: .systemOrange)
+        case .danger: return Color(nsColor: .systemRed)
+        }
+    }
+
+    private var glyph: Color {
+        icon.tone == .neutral ? Color.primary.opacity(0.8) : .white
+    }
+}
+
+/// What sits at the end of a row.
+private enum PanelTrailing: Equatable {
+    case none
+    /// A word or value in grey ("Allow", "New Session", "$0.57 in 30 days").
+    case text(String)
+    /// A key equivalent in grey, like NSMenu ("⌘,").
+    case shortcut(String)
+    case chevron
+    /// Opens a menu of choices, like a pop-up button.
+    case popUp
+    case checkmark
+}
+
+/// The rounded fill behind a highlighted row.
+private struct PanelHighlight: View {
+    let isHighlighted: Bool
+    var isPressed = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.75))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07), lineWidth: 0.75)
-            )
-            .shadow(color: colorScheme == .dark ? .clear : Color.black.opacity(0.03), radius: 1.5, y: 1)
+        let base = colorScheme == .dark ? 0.12 : 0.085
+        RoundedRectangle(cornerRadius: PanelMetrics.cornerRadius, style: .continuous)
+            .fill(Color.primary.opacity(isHighlighted || isPressed ? (isPressed ? base + 0.06 : base) : 0))
     }
 }
 
-/// Live mic level and the last words heard. Observes only `PopoverMetricsState`, which updates
-/// while the popover is open, so it never re-renders the rest of the panel.
-private struct PanelLiveMicRow: View {
-    @ObservedObject private var metrics = PopoverMetricsState.shared
+/// The shared row layout: an optional icon circle, a title with an optional grey line under it,
+/// and something at the end. The highlight is a rounded fill inset from the panel edges.
+private struct PanelRowLabel: View {
+    var icon: PanelIcon? = nil
+    let title: String
+    var titleLines: Int = 1
+    var subtitle: String? = nil
+    var subtitleLines: Int = 1
+    var trailing: PanelTrailing = .none
+    var isHighlighted = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.panelRowPressed) private var isPressed
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "mic.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(metrics.micLevel > 0.05 ? Color.green : Color.secondary)
-                .accessibilityHidden(true)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
-                    Capsule()
-                        .fill(Color.green)
-                        .frame(width: max(4, geo.size.width * CGFloat(metrics.micLevel)))
+        HStack(alignment: isMultiline ? .top : .center, spacing: 8) {
+            if let icon {
+                PanelIconCircle(icon: icon)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(isEnabled ? Color.primary : Color.secondary.opacity(0.7))
+                    .lineLimit(titleLines)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(subtitleLines)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .frame(width: 56, height: 5)
-            .accessibilityHidden(true)
+            // Centre a single title line on the icon; longer text starts level with it.
+            .padding(.top, isMultiline && icon != nil ? 3 : 0)
+            Spacer(minLength: 8)
+            trailingView
+                .padding(.top, isMultiline && icon != nil ? 3 : 0)
+        }
+        .padding(.horizontal, PanelMetrics.contentInset - PanelMetrics.highlightInset)
+        .padding(.vertical, icon == nil ? 3 : 2)
+        .frame(maxWidth: .infinity, minHeight: icon == nil ? PanelMetrics.plainRowHeight : PanelMetrics.iconRowHeight, alignment: .leading)
+        .background(PanelHighlight(isHighlighted: isEnabled && isHighlighted, isPressed: isEnabled && isPressed))
+        .contentShape(Rectangle())
+        .padding(.horizontal, PanelMetrics.highlightInset)
+    }
 
-            Text(metrics.lastHeardPreview.isEmpty ? "Listening for speech…" : "\u{201C}\(metrics.lastHeardPreview)\u{201D}")
-                .font(.system(size: 11.5))
+    private var isMultiline: Bool {
+        subtitle != nil || titleLines > 1
+    }
+
+    @ViewBuilder
+    private var trailingView: some View {
+        switch trailing {
+        case .none:
+            EmptyView()
+        case .text(let text), .shortcut(let text):
+            Text(text)
+                .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .truncationMode(.head)
+                .layoutPriority(1)
+        case .chevron:
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.tertiary)
+        case .popUp:
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+        case .checkmark:
+            Image(systemName: "checkmark")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
         }
-        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A clickable row: highlights on hover or arrow keys, runs its action on click or Return.
+private struct PanelActionRow: View {
+    let row: MenuBarPanelRow
+    var icon: PanelIcon? = nil
+    let title: String
+    var titleLines: Int = 1
+    var subtitle: String? = nil
+    var subtitleLines: Int = 1
+    var trailing: PanelTrailing = .none
+    var isEnabled: Bool = true
+    var help: String? = nil
+    var accessibilityLabel: String? = nil
+    var accessibilityValue: String? = nil
+    var accessibilityHint: String? = nil
+    let action: () -> Void
+    @EnvironmentObject private var keyboard: MenuBarPanelKeyboard
+
+    var body: some View {
+        Button(action: action) {
+            PanelRowLabel(
+                icon: icon,
+                title: title,
+                titleLines: titleLines,
+                subtitle: subtitle,
+                subtitleLines: subtitleLines,
+                trailing: trailing,
+                isHighlighted: keyboard.highlighted == row
+            )
+        }
+        .buttonStyle(PanelRowButtonStyle())
+        .disabled(!isEnabled)
+        .onHover { inside in
+            if inside, isEnabled {
+                keyboard.highlighted = row
+            } else if keyboard.highlighted == row {
+                keyboard.highlighted = nil
+            }
+        }
+        .help(help ?? "")
+        .accessibilityLabel(accessibilityLabel ?? title)
+        .accessibilityValue(accessibilityValue ?? subtitle ?? trailingValue ?? "")
+        .accessibilityHint(accessibilityHint ?? "")
+    }
+
+    private var trailingValue: String? {
+        switch trailing {
+        case .text(let text) where accessibilityLabel == nil: return text
+        case .shortcut(let text): return text
+        default: return nil
+        }
+    }
+}
+
+/// Tells the row label the mouse is down, so it draws a slightly darker highlight.
+private struct PanelRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .environment(\.panelRowPressed, configuration.isPressed)
+    }
+}
+
+private struct PanelRowPressedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    var panelRowPressed: Bool {
+        get { self[PanelRowPressedKey.self] }
+        set { self[PanelRowPressedKey.self] = newValue }
+    }
+}
+
+/// A row that only shows something (a done setup step, an information alert).
+private struct PanelInfoRow: View {
+    var icon: PanelIcon? = nil
+    let title: String
+    var titleLines: Int = 1
+    var subtitle: String? = nil
+    var subtitleLines: Int = 1
+    var trailing: PanelTrailing = .none
+    var accessibilityLabel: String? = nil
+
+    var body: some View {
+        PanelRowLabel(
+            icon: icon,
+            title: title,
+            titleLines: titleLines,
+            subtitle: subtitle,
+            subtitleLines: subtitleLines,
+            trailing: trailing
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel ?? [title, subtitle].compactMap { $0 }.joined(separator: ", "))
+    }
+}
+
+/// Fast / Balanced / Thorough as a compact segmented control with the choice explained under
+/// it, the way Control Center embeds a control in a module.
+private struct PanelEffortRow: View {
+    @Binding var selection: SimpleEffortLevel
+    let detail: String
+    @EnvironmentObject private var keyboard: MenuBarPanelKeyboard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            PanelSegmentedControl(selection: $selection)
+                .frame(maxWidth: .infinity)
+
+            Text(detail)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, PanelMetrics.contentInset - PanelMetrics.highlightInset)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PanelHighlight(isHighlighted: keyboard.highlighted == .effort))
+        .padding(.horizontal, PanelMetrics.highlightInset)
+        .help("How hard the model thinks before acting. You can also say it. The exact level is in Settings > Model & Keys.")
+    }
+}
+
+/// A small segmented control whose segments share the full row width, like the controls
+/// Control Center embeds in its modules. SwiftUI's segmented picker keeps its own width.
+private struct PanelSegmentedControl: NSViewRepresentable {
+    @Binding var selection: SimpleEffortLevel
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selection: $selection)
+    }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(
+            labels: SimpleEffortLevel.allCases.map(\.displayName),
+            trackingMode: .selectOne,
+            target: context.coordinator,
+            action: #selector(Coordinator.changed(_:))
+        )
+        control.segmentDistribution = .fillEqually
+        control.controlSize = .small
+        control.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        control.setAccessibilityLabel("Effort")
+        control.setAccessibilityHelp("How hard the model thinks before acting")
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        let index = SimpleEffortLevel.allCases.firstIndex(of: selection) ?? 0
+        if control.selectedSegment != index {
+            control.selectedSegment = index
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? nsView.intrinsicContentSize.width, height: nsView.intrinsicContentSize.height)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var selection: Binding<SimpleEffortLevel>
+
+        init(selection: Binding<SimpleEffortLevel>) {
+            self.selection = selection
+        }
+
+        @objc func changed(_ sender: NSSegmentedControl) {
+            let all = SimpleEffortLevel.allCases
+            guard all.indices.contains(sender.selectedSegment) else { return }
+            selection.wrappedValue = all[sender.selectedSegment]
+        }
+    }
+}
+
+/// A small grey section title, like "Known Network" in the Wi-Fi menu.
+private struct PanelSectionHeader: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, PanelMetrics.contentInset)
+            .padding(.top, 2)
+            .padding(.bottom, 3)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// The thin line between sections.
+private struct PanelSeparator: View {
+    var body: some View {
+        Divider()
+            .padding(.horizontal, PanelMetrics.contentInset)
+            .padding(.vertical, 5)
+            .accessibilityHidden(true)
     }
 }
