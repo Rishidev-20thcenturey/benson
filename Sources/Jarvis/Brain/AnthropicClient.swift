@@ -249,14 +249,29 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         var options = RequestOptions()
         var tried: Set<String> = []
         var finalData = Data()
+        let endpointURL = Self.resolvedEndpointURL(from: payload.customBaseURL)
+        var attempt = 0
+        var trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "messages", streaming: false)
         while true {
-            let (data, status) = try await sendMessagesRequest(payload: payload, options: options)
+            attempt += 1
+            if attempt > 1 {
+                trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "messages", streaming: false, attempt: attempt)
+            }
+            let data: Data
+            let status: Int
+            do {
+                (data, status) = try await sendMessagesRequest(payload: payload, options: options, trace: trace)
+            } catch {
+                trace.finish(error: error)
+                throw error
+            }
             if (200..<300).contains(status) {
                 finalData = data
                 noteSuccess(options: options, tried: tried)
                 break
             }
             let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
+            trace.finish(error: LLMClientError.httpError(status, ""))
             if status == 400, case .retry(let next) = nextFallback(after: errText, payload: payload, options: options, tried: &tried) {
                 options = next
                 continue
@@ -265,22 +280,31 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         }
 
         let parsed: (plan: ModelPlanResponse, usage: LLMTokenUsage?, repliedWithoutTool: Bool, serverWebSearches: Int)
-        let endpointURL = Self.resolvedEndpointURL(from: payload.customBaseURL)
         do {
             parsed = try parseMessagesAPIResponseDetailed(finalData, modelID: payload.modelID, endpointURL: endpointURL)
         } catch let pausedError as ServerSearchPausedError {
+            trace.finish(error: LLMClientError.invalidResponse("paused"))
             guard Self.usesServerWebSearch(payload, options: options) else {
                 throw LLMClientError.invalidResponse(pausedError.message)
             }
             var withoutSearch = options
             withoutSearch.includeServerWebSearch = false
-            let (data, status) = try await sendMessagesRequest(payload: payload, options: withoutSearch)
+            trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "messages", streaming: false, attempt: attempt + 1)
+            let (data, status) = try await sendMessagesRequest(payload: payload, options: withoutSearch, trace: trace)
             guard (200..<300).contains(status) else {
                 let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
+                trace.finish(error: LLMClientError.httpError(status, ""))
                 throw LLMClientError.httpError(status, errText)
             }
             parsed = try parseMessagesAPIResponseDetailed(data, modelID: payload.modelID, endpointURL: endpointURL)
+        } catch {
+            trace.setToolCall(.invalid)
+            trace.finish(error: error)
+            throw error
         }
+        trace.setUsage(parsed.usage)
+        trace.setToolCall(parsed.repliedWithoutTool ? .textOnly : .valid)
+        if !parsed.plan.actions.isEmpty { trace.markFirstAction() }
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
@@ -292,6 +316,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         )
         result.repliedWithoutTool = parsed.repliedWithoutTool
         result.serverWebSearches = parsed.serverWebSearches
+        result.trace = trace.finish()
         if parsed.serverWebSearches > 0 {
             payload.onServerSearchStarted?()
         }
@@ -326,11 +351,14 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
 
         var options = RequestOptions()
         var tried: Set<String> = []
+        var attempt = 0
         while true {
+            attempt += 1
             do {
                 let result = try await streamMessagesRequest(
                     payload: payload,
                     options: options,
+                    attempt: attempt,
                     start: start,
                     clock: clock,
                     onActionReady: onActionReady,
@@ -377,6 +405,11 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             req.setValue(OpenRouterCatalog.appTitle, forHTTPHeaderField: "X-Title")
             req.setValue(OpenRouterCatalog.appReferer, forHTTPHeaderField: "HTTP-Referer")
+            // Sticky routing: keep this run's requests on the provider (Anthropic, Bedrock or Vertex) that holds
+            // the prompt cache, from the first request on rather than only after a cache hit.
+            if ProviderCachePolicy.isOpenRouter(url) {
+                req.setValue(ProviderCachePolicy.openRouterSessionID, forHTTPHeaderField: ProviderCachePolicy.sessionHeaderName)
+            }
         } else {
             req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         }
@@ -402,6 +435,43 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
     private func streamMessagesRequest(
         payload: LLMRequestPayload,
         options: RequestOptions,
+        attempt: Int = 1,
+        start: ContinuousClock.Instant,
+        clock: ContinuousClock,
+        onActionReady: @escaping @Sendable (ActionStep) -> Void,
+        onSayDelta: @escaping @Sendable (String) -> Void,
+        onIgnoreKnown: @escaping @Sendable (Bool) -> Void
+    ) async throws -> LLMResponseResult {
+        let trace = LLMRequestTrace(
+            payload: payload,
+            endpointURL: Self.resolvedEndpointURL(from: payload.customBaseURL),
+            api: "messages",
+            streaming: true,
+            attempt: attempt
+        )
+        do {
+            var result = try await streamMessagesRequest(
+                payload: payload,
+                options: options,
+                trace: trace,
+                start: start,
+                clock: clock,
+                onActionReady: onActionReady,
+                onSayDelta: onSayDelta,
+                onIgnoreKnown: onIgnoreKnown
+            )
+            result.trace = trace.finish()
+            return result
+        } catch {
+            trace.finish(error: error)
+            throw error
+        }
+    }
+
+    private func streamMessagesRequest(
+        payload: LLMRequestPayload,
+        options: RequestOptions,
+        trace: LLMRequestTrace,
         start: ContinuousClock.Instant,
         clock: ContinuousClock,
         onActionReady: @escaping @Sendable (ActionStep) -> Void,
@@ -411,8 +481,9 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         var body = buildRequestBody(payload, options: options)
         body["stream"] = true
         let req = try makeRequest(body: body, apiKey: payload.apiKey, customBaseURL: payload.customBaseURL, streaming: true)
+        trace.markBuilt(bodyBytes: req.httpBody?.count ?? 0, messages: payload.messages)
 
-        let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
+        let (status, chunkStream) = try await LLMNetworking.streamData(for: req, trace: trace)
         guard (200..<300).contains(status) else {
             let errBytes = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
             let errText = LLMNetworking.scrubErrorBody(String(decoding: errBytes, as: UTF8.self), secretKey: payload.apiKey)
@@ -445,6 +516,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 return
             }
 
+            if eventType == "message_start" { trace.noteUpstream(in: event) }
             switch eventType {
             case "message_start":
                 if let message = event["message"] as? [String: Any],
@@ -484,11 +556,13 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                         let isPlanBlock = blockIdx.flatMap { blockTypes[$0] }.map { $0 == "tool_use" } ?? true
                         if isPlanBlock && (activeToolBlockIndex == nil || blockIdx == nil || blockIdx == activeToolBlockIndex) {
                             toolJSONBuffer += partial
+                            if !partial.isEmpty { trace.markFirstDelta() }
                             // Report `ignore` before any action in the same fragment is released.
                             if let ignoreFlag = ignoreScanner.feed(partial) {
                                 onIgnoreKnown(ignoreFlag)
                             }
                             for step in scanner.feed(partial) {
+                                trace.markFirstAction()
                                 onActionReady(step)
                             }
                             let sayDelta = sayScanner.feed(partial)
@@ -497,6 +571,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                             }
                         }
                     } else if deltaType == "text_delta", let txt = delta["text"] as? String {
+                        if !txt.isEmpty { trace.markFirstDelta() }
                         textBuffer += txt
                     }
                 }
@@ -554,6 +629,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         for try await chunk in chunkStream {
             if Task.isCancelled { throw CancellationError() }
             for data in sseDecoder.feedDataPayloads(chunk) {
+                trace.markFirstEvent()
                 try handleSSEPayload(data)
             }
         }
@@ -571,13 +647,22 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
         let plan: ModelPlanResponse
         var repliedWithoutTool = false
         if !toolJSONBuffer.isEmpty {
-            plan = try JarvisPrompts.decodePlan(from: toolJSONBuffer)
+            do {
+                let decoded = try JarvisPrompts.decodePlanDetailed(from: toolJSONBuffer)
+                plan = decoded.plan
+                trace.setToolCall(decoded.repairs.isEmpty ? .valid : .repaired, repairs: decoded.repairs)
+            } catch {
+                trace.setToolCall(.invalid)
+                throw error
+            }
         } else if !textBuffer.isEmpty {
-            if let decoded = try? JarvisPrompts.decodePlan(from: textBuffer) {
-                plan = decoded
+            if let decoded = try? JarvisPrompts.decodePlanDetailed(from: textBuffer) {
+                plan = decoded.plan
+                trace.setToolCall(.repaired, repairs: ["plan sent as text"] + decoded.repairs)
             } else {
                 plan = ModelPlanResponse(say: textBuffer, actions: [], done: true)
                 repliedWithoutTool = true
+                trace.setToolCall(.textOnly)
             }
         } else {
             throw LLMClientError.invalidResponse("Empty Anthropic streaming response")
@@ -597,6 +682,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             ) + Double(totalSearches) * Self.serverWebSearchUSDPerSearch
         ) : nil
 
+        trace.setUsage(usage)
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
@@ -623,22 +709,24 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
 
     private func sendMessagesRequest(
         payload: LLMRequestPayload,
-        options: RequestOptions
+        options: RequestOptions,
+        trace: LLMRequestTrace? = nil
     ) async throws -> (data: Data, status: Int) {
         let body = buildRequestBody(payload, options: options)
         let req = try makeRequest(body: body, apiKey: payload.apiKey, customBaseURL: payload.customBaseURL, streaming: false)
-        let (data, response) = try await session.data(for: req)
+        trace?.markBuilt(bodyBytes: req.httpBody?.count ?? 0, messages: payload.messages)
+        let (data, response) = try await LLMNetworking.tracedData(session: session, for: req, trace: trace)
         LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
     }
 
     /// `execute_batch` always comes first so its cached definition is unaffected by the optional search tool.
-    static func toolsArray(offerServerSearch: Bool) -> [[String: Any]] {
+    static func toolsArray(offerServerSearch: Bool, modelID: String = "") -> [[String: Any]] {
         var tools: [[String: Any]] = [
             [
                 "name": "execute_batch",
-                "description": "Execute batched macOS/web actions, draw on screen, and reply concisely when done.",
+                "description": ModelPromptProfiles.toolDescription(for: modelID),
                 "input_schema": JarvisPrompts.executeBatchJSONSchema
             ]
         ]
@@ -753,11 +841,11 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
             "system": [
                 [
                     "type": "text",
-                    "text": payload.systemPrompt,
+                    "text": ModelPromptProfiles.systemPrompt(payload.systemPrompt, for: payload.modelID),
                     "cache_control": ["type": "ephemeral", "ttl": "1h"]
                 ]
             ],
-            "tools": Self.toolsArray(offerServerSearch: offerServerSearch),
+            "tools": Self.toolsArray(offerServerSearch: offerServerSearch, modelID: payload.modelID),
             "tool_choice": toolChoice,
             "messages": apiMessages
         ]

@@ -581,6 +581,7 @@ public final class JarvisOrchestrator {
         let cdpInfo: String?
         let turnText: String
         let triageConfirmed: Bool
+        var timing: LLMPerceptionTiming? = nil
     }
 
     /// Skydive-style Draft-and-Cancel speculative Turn-1 LLM request fired at ~240 ms acoustic pause.
@@ -605,6 +606,8 @@ public final class JarvisOrchestrator {
     }
 
     private var speculativeDraft: ActiveSpeculativeDraft?
+    /// Task that already used its one corrective turn after an `open_url` scheme block.
+    private var urlSchemeRecoveryTaskID: UUID?
 
     /// Zero-cost Turn-1 perception bundle (AX + CDP + ScreenVision) pre-captured during brief speech pauses
     /// or IN PARALLEL with Parakeet/OpenAI STT refinement so Turn 1 starts streaming the LLM in ~0 ms!
@@ -711,6 +714,17 @@ public final class JarvisOrchestrator {
                     )
                 }
             }
+        } else {
+            CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
+        }
+    }
+
+    /// TCP + TLS warm-up for the model endpoint only (no speech-to-text or triage warm-ups).
+    private static func prewarmModelConnection(_ route: ProviderRoute) {
+        if route.usesAnthropicClient {
+            AnthropicClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
+        } else if route.label == "OpenAI" {
+            OpenAIClient.shared.prewarmConnection()
         } else {
             CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
         }
@@ -1074,15 +1088,25 @@ public final class JarvisOrchestrator {
         let frontPID = frontApp?.processIdentifier ?? 0
         let appIsVisual = Self.visualFirstApps.contains(frontName.lowercased())
         let pureNonVisual = Self.isPureNonVisualCommand(trimmed)
-        let useVision = ScreenshotPolicy.turnWantsScreenshot(
+        let draftForcedVision = shouldStartWithVision(command: trimmed) || Self.looksLikeCursorThisCommand(trimmed)
+        // "open youtube and ..." leaves this screen first: no screenshot unless the target is already on screen.
+        let draftNavTarget: SpeculativeTarget? = (LatencySettings.skipNavigationScreenshot && !draftForcedVision)
+            ? ScreenshotPolicy.navigationTarget(forFirstTurnCommand: trimmed)
+            : nil
+        let useVision = draftNavTarget == nil && ScreenshotPolicy.turnWantsScreenshot(
             pureNonVisual: pureNonVisual,
             everyTurn: AppState.shared.screenshotEveryTurn,
             appIsVisual: appIsVisual,
-            forced: shouldStartWithVision(command: trimmed) || Self.looksLikeCursorThisCommand(trimmed)
+            forced: draftForcedVision
         )
         let forceDeep = shouldStartWithDeep(command: trimmed)
         let rawMessagesSnapshot = sessionMessages
+        // Same history the command pipeline will send: expired or earlier-command screenshots dropped.
+        let draftDroppedImages = Self.earlierCommandImageCount(in: rawMessagesSnapshot)
         let messagesSnapshot: [ConversationMessage] = {
+            if draftDroppedImages > 0 {
+                return Self.pruneExpiredTaskImages(in: rawMessagesSnapshot)
+            }
             if let lastCall = lastLLMCallAt,
                Date().timeIntervalSince(lastCall) > route.cacheTTLSeconds,
                rawMessagesSnapshot.contains(where: \.hasImage) {
@@ -1130,6 +1154,7 @@ public final class JarvisOrchestrator {
 
         // Stage 1: Overlap Jev Decision Triage with off-MainActor AX + CDP + ScreenVision + Selection capture in parallel!
         let perceptionTask = Task<SpeculativePerceptionBundle?, Never> { [weak self] in
+            let perceptionStartUptime = ProcessInfo.processInfo.systemUptime
             let axCap = useVision ? 64 : 90
             let needsWinHint = preferWindowCrop || retinaCenter != nil || isMultiMonitor || (enableCDP && isBrowserFront)
             let winHint = needsWinHint ? await Self.focusedWindowHintOffMain(for: frontPID) : nil
@@ -1192,7 +1217,10 @@ public final class JarvisOrchestrator {
             if Task.isCancelled { return nil }
 
             let somBadges = Self.buildSoMBadges(from: desktop, enabled: enableSoM)
-            if frame == nil && !pureNonVisual && desktop.isVisuallyOpaque {
+            let navTargetOnScreen = draftNavTarget.map {
+                ScreenshotPolicy.navigationTargetAlreadyOnScreen($0, frontAppName: desktop.appName, windowTitle: desktop.windowTitle)
+            } ?? false
+            if frame == nil && !pureNonVisual && (desktop.isVisuallyOpaque || navTargetOnScreen) {
                 frame = await Self.captureFrameIfNeeded(
                     true,
                     preferActiveWindow: preferWindowCrop,
@@ -1240,7 +1268,9 @@ public final class JarvisOrchestrator {
             }
             if Task.isCancelled { return nil }
 
+            let base64Start = ProcessInfo.processInfo.systemUptime
             let imageBase64 = await Self.encodeBase64OffMain(frame?.jpegData)
+            let base64Ms = Int(((ProcessInfo.processInfo.systemUptime - base64Start) * 1000).rounded())
             if Task.isCancelled { return nil }
 
             var extraUntrusted: [String] = []
@@ -1273,13 +1303,28 @@ public final class JarvisOrchestrator {
                 coordinateSpace: route.coordinateSpace
             )
 
+            let timing = LLMPerceptionTiming(
+                turn: 1,
+                perceptionMs: Int(((ProcessInfo.processInfo.systemUptime - perceptionStartUptime) * 1000).rounded()),
+                captureMs: frame?.captureMs,
+                base64Ms: frame == nil ? nil : base64Ms,
+                screenshotSkipped: (frame == nil && draftNavTarget != nil) ? ScreenshotPolicy.navigationSkipReason : nil,
+                droppedHistoryImages: draftDroppedImages > 0 ? draftDroppedImages : nil,
+                speculative: true,
+                axShown: LatencySettings.trimAccessibilityList
+                    ? AXPromptTrim.shownCount(total: desktop.elements.count, hasScreenshot: frame != nil)
+                    : desktop.elements.count,
+                axTotal: desktop.elements.count
+            )
+
             return SpeculativePerceptionBundle(
                 desktop: desktop,
                 frame: frame,
                 imageBase64: imageBase64,
                 cdpInfo: cdpInfo,
                 turnText: turnText,
-                triageConfirmed: triageConfirmed
+                triageConfirmed: triageConfirmed,
+                timing: timing
             )
         }
 
@@ -1328,6 +1373,7 @@ public final class JarvisOrchestrator {
                 p.toolChoiceAuto = draftAutoToolChoice
                 p.topLevelEffortToken = baseEffortToken
                 p.serverWebSearch = useServerWebSearch
+                p.perception = perception.timing
                 if useServerWebSearch {
                     p.onServerSearchStarted = {
                         bridge.onServerSearchStarted()
@@ -1402,11 +1448,15 @@ public final class JarvisOrchestrator {
         let appIsVisual = Self.visualFirstApps.contains(frontName.lowercased())
         let trimmedPartial = partialCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         let pureNonVisual = !trimmedPartial.isEmpty && Self.isPureNonVisualCommand(trimmedPartial)
-        let wantsVision = ScreenshotPolicy.turnWantsScreenshot(
+        let warmForcedVision = !trimmedPartial.isEmpty
+            && (shouldStartWithVision(command: trimmedPartial) || Self.looksLikeCursorThisCommand(trimmedPartial))
+        let warmNavigationOnly = LatencySettings.skipNavigationScreenshot && !warmForcedVision && !trimmedPartial.isEmpty
+            && ScreenshotPolicy.navigationTarget(forFirstTurnCommand: trimmedPartial) != nil
+        let wantsVision = !warmNavigationOnly && ScreenshotPolicy.turnWantsScreenshot(
             pureNonVisual: pureNonVisual,
             everyTurn: state.screenshotEveryTurn,
             appIsVisual: appIsVisual,
-            forced: !trimmedPartial.isEmpty && (shouldStartWithVision(command: trimmedPartial) || Self.looksLikeCursorThisCommand(trimmedPartial))
+            forced: warmForcedVision
         )
         let retinaCenter: CGPoint? = (!preferWindowCrop && !trimmedPartial.isEmpty && Self.looksLikeCursorThisCommand(trimmedPartial))
             ? cursorPt
@@ -2170,6 +2220,10 @@ public final class JarvisOrchestrator {
             return
         }
 
+        // Typed and model-written commands had no speech onset to warm the connection: open it now, while
+        // perception runs (throttled per host, so a voice turn that already warmed it sends nothing).
+        Self.prewarmModelConnection(route)
+
         // TTL-aware pruning of expired cached screenshots before Turn 1 (keeps prompt text intact).
         if let lastCall = lastLLMCallAt,
            Date().timeIntervalSince(lastCall) > route.cacheTTLSeconds,
@@ -2178,6 +2232,13 @@ public final class JarvisOrchestrator {
             sessionMessages = Self.pruneExpiredTaskImages(in: sessionMessages)
             OpenAIClient.shared.resetWebSocketSession()
             state.appendLog("Pruned expired cached screenshots after \(idleSec)s idle")
+        }
+        // Screenshots of earlier commands show a screen that is gone; this command gets its own. Dropping them
+        // (their text stays) keeps every request of this command from uploading them again.
+        let droppedHistoryImages = Self.earlierCommandImageCount(in: sessionMessages)
+        if droppedHistoryImages > 0 {
+            sessionMessages = Self.pruneExpiredTaskImages(in: sessionMessages)
+            OpenAIClient.shared.resetWebSocketSession()
         }
 
         // Show the Thinking orb immediately whenever we're NOT waiting on optional fast side-chatter triage
@@ -2681,6 +2742,7 @@ public final class JarvisOrchestrator {
                     p.toolChoiceAuto = useAutoToolChoice
                     p.topLevelEffortToken = baseEffortToken
                     p.serverWebSearch = useServerWebSearch
+                    p.perception = LLMPerceptionTiming(turn: turn)
                     if useServerWebSearch {
                         p.onServerSearchStarted = { [weak self] in
                             streamRunner.markServerSearchTainted()
@@ -2762,6 +2824,7 @@ public final class JarvisOrchestrator {
                 streamLastClickChangedNothing = streamRunner.lastClickChangedNothing
             } else {
                 // Parallel Perception + Optional Jev/Gemini Triage (all off-MainActor simultaneously via `async let`!)
+                let perceptionStartUptime = ProcessInfo.processInfo.systemUptime
                 let frontApp = NSWorkspace.shared.frontmostApplication
                 let frontName = frontApp?.localizedName ?? "Desktop"
                 let frontPID = frontApp?.processIdentifier ?? 0
@@ -2787,7 +2850,13 @@ public final class JarvisOrchestrator {
                 }()
                 let effectivePreferWindowCrop = (explicitZoom != nil) ? false : preferWindowCrop
                 let pureNonVisual = (turn == 1) && !forceScreenshot && explicitZoom == nil && requestedFilmstripSeconds == nil && preOpenedNote == nil && Self.isPureNonVisualCommand(command)
-                let preVision = ScreenshotPolicy.turnWantsScreenshot(
+                // "open youtube and ..." leaves this screen first: no screenshot of it unless the target is already
+                // on screen (checked against the accessibility snapshot below). Turn 2 sees the opened page.
+                let navigationTarget: SpeculativeTarget? = (turn == 1 && LatencySettings.skipNavigationScreenshot
+                    && !forceScreenshot && explicitZoom == nil && requestedFilmstripSeconds == nil && preOpenedNote == nil)
+                    ? ScreenshotPolicy.navigationTarget(forFirstTurnCommand: command)
+                    : nil
+                let preVision = navigationTarget == nil && ScreenshotPolicy.turnWantsScreenshot(
                     pureNonVisual: pureNonVisual,
                     everyTurn: state.screenshotEveryTurn,
                     appIsVisual: appIsVisual,
@@ -2911,7 +2980,8 @@ public final class JarvisOrchestrator {
                             }
                         }()
                         let visionOK = !preVision || warm.frame != nil
-                        if warm.preferWindowCrop == effectivePreferWindowCrop,
+                        if navigationTarget == nil,
+                           warm.preferWindowCrop == effectivePreferWindowCrop,
                            warm.maxWidth >= shotMaxWidth,
                            retinaMatches,
                            visionOK,
@@ -3057,7 +3127,10 @@ public final class JarvisOrchestrator {
                         enabled: (route.label == "Custom" || (route.label == "OpenRouter" && !route.usesAnthropicClient))
                             && state.numberedMarksForCustomModels
                     )
-                    if captured == nil && !pureNonVisual && (desktop.isVisuallyOpaque || forceScreenshot || explicitZoom != nil) {
+                    let navTargetOnScreen = navigationTarget.map {
+                        ScreenshotPolicy.navigationTargetAlreadyOnScreen($0, frontAppName: desktop.appName, windowTitle: desktop.windowTitle)
+                    } ?? false
+                    if captured == nil && !pureNonVisual && (desktop.isVisuallyOpaque || forceScreenshot || explicitZoom != nil || navTargetOnScreen) {
                         captured = await Self.captureFrameIfNeeded(
                             true,
                             preferActiveWindow: effectivePreferWindowCrop,
@@ -3134,18 +3207,21 @@ public final class JarvisOrchestrator {
                     state.appendLog("Page still loading (\(shot.jpegData.count / 1024) KB screenshot): waited \(waited.ms) ms and looked again")
                 }
                 frame = filmstrip == nil ? captured : nil
+                var shotEncodeMs: Int? = nil
                 state.lastRedactionCount = filmstrip?.redactedCount ?? frame?.redactedCount ?? 0
                 // One line per attached screenshot: size, timings and token estimate, for comparing settings.
                 if let filmstrip {
                     let kb = max(1, (filmstrip.jpegData.count + 512) / 1024)
                     state.appendLog("Filmstrip attached: \(filmstrip.frameCount) frames / \(max(1, Int(filmstrip.spanSeconds.rounded())))s, \(Int(filmstrip.encodedSize.width))x\(Int(filmstrip.encodedSize.height)), \(kb) KB (\(filmstrip.stitchMs)ms)")
                 } else if let shot = frame {
+                    let encodeMs = ScreenVisionEngine.consumeLastEncodeMs()
+                    shotEncodeMs = encodeMs.map { Int($0.rounded()) }
                     state.appendLog(ScreenshotPolicy.metricsLine(
                         width: Int(shot.encodedSize.width),
                         height: Int(shot.encodedSize.height),
                         bytes: shot.jpegData.count,
                         captureMs: shot.captureMs,
-                        encodeMs: ScreenVisionEngine.consumeLastEncodeMs(),
+                        encodeMs: encodeMs,
                         highRes: useHighRes,
                         reused: skipDuplicateImage
                     ))
@@ -3255,7 +3331,9 @@ public final class JarvisOrchestrator {
 
                 // B13: Base64-encode JPEG off @MainActor and drop raw `imageJPEG` once encoded (halves image RAM!)
                 let attachedJPEGData: Data? = filmstrip?.jpegData ?? (skipDuplicateImage ? nil : frame?.jpegData)
+                let base64StartUptime = ProcessInfo.processInfo.systemUptime
                 let encodedB64: String? = await Self.encodeBase64OffMain(attachedJPEGData)
+                let base64Ms = Int(((ProcessInfo.processInfo.systemUptime - base64StartUptime) * 1000).rounded())
                 guard isTaskStillCurrent(taskID) else { return }
 
                 let turnText = Self.composeTurnText(
@@ -3347,6 +3425,20 @@ public final class JarvisOrchestrator {
                     p.toolChoiceAuto = useAutoToolChoice
                     p.topLevelEffortToken = baseEffortToken
                     p.serverWebSearch = useServerWebSearch
+                    p.perception = LLMPerceptionTiming(
+                        turn: turn,
+                        perceptionMs: Int(((ProcessInfo.processInfo.systemUptime - perceptionStartUptime) * 1000).rounded()),
+                        captureMs: (encodedB64 != nil && !capturedHasWarmFrame && !skipDuplicateImage) ? frame?.captureMs : nil,
+                        jpegEncodeMs: encodedB64 != nil ? shotEncodeMs : nil,
+                        base64Ms: encodedB64 != nil ? base64Ms : nil,
+                        screenshotSkipped: (navigationTarget != nil && frame == nil) ? ScreenshotPolicy.navigationSkipReason : nil,
+                        droppedHistoryImages: (turn == 1 && droppedHistoryImages > 0) ? droppedHistoryImages : nil,
+                        warm: capturedHasWarmAXAndCDP ? true : nil,
+                        axShown: LatencySettings.trimAccessibilityList
+                            ? AXPromptTrim.shownCount(total: desktop.elements.count, hasScreenshot: frame != nil && encodedB64 != nil)
+                            : desktop.elements.count,
+                        axTotal: desktop.elements.count
+                    )
                     if useServerWebSearch {
                         p.onServerSearchStarted = { [weak self] in
                             streamRunner.markServerSearchTainted()
@@ -3614,6 +3706,10 @@ public final class JarvisOrchestrator {
             guard isTaskStillCurrent(taskID) else { return }
             state.lastLatencyMs = llmResult.latencyMs
             lastLLMCallAt = Date()
+            if let trace = llmResult.trace {
+                state.appendLog(LLMLatencyLog.breakdownLine(trace, stats: LLMLatencyLog.shared.toolCallStats(model: trace.model)))
+                StageTimingRecorder.shared.noteModelRequest(trace)
+            }
             if let usage = llmResult.usage {
                 state.recordUsage(
                     inputTokens: usage.inputTokens,
@@ -4293,6 +4389,15 @@ public final class JarvisOrchestrator {
             copy.clearImage()
             return copy
         }
+    }
+
+    /// Screenshots a new command would drop from the history (all of them when the setting is on).
+    public nonisolated static func earlierCommandImageCount(
+        in messages: [ConversationMessage],
+        enabled: Bool = LatencySettings.dropEarlierCommandScreenshots
+    ) -> Int {
+        guard enabled else { return 0 }
+        return messages.reduce(0) { $0 + ($1.hasImage ? 1 : 0) }
     }
 
     public nonisolated static func pruneAndCompact(
@@ -5408,24 +5513,9 @@ public final class JarvisOrchestrator {
         // ("open / open up / go to / go onto / pull up / bring up / switch to / launch / start / visit / head to / take me to ...") -> ~25 ms!
         let politeTrimmed = cleanedRaw
         let politeLow = low
-        let openPrefixes = [
-            "open up ", "open ", "go onto ", "go on ", "go to ", "head to ",
-            "navigate to ", "take me to ", "switch to ", "pull up ", "bring up ",
-            "launch ", "start ", "visit ", "show me ", "get on "
-        ]
 
-        if let prefix = openPrefixes.first(where: { politeLow.hasPrefix($0) }) {
-            var targetRaw = String(politeTrimmed.dropFirst(prefix.count)).trimmingCharacters(in: edgeTrim)
-            for article in ["the ", "my "] {
-                if targetRaw.lowercased().hasPrefix(article) {
-                    targetRaw = String(targetRaw.dropFirst(article.count)).trimmingCharacters(in: edgeTrim)
-                }
-            }
-            for suffix in [" app", " tab", " website", " site"] {
-                if targetRaw.lowercased().hasSuffix(suffix) {
-                    targetRaw = String(targetRaw.dropLast(suffix.count)).trimmingCharacters(in: edgeTrim)
-                }
-            }
+        // "open X", "open Twitter please", "go to the YouTube website": see `Tier0Phrases.openTarget`.
+        if let targetRaw = Tier0Phrases.openTarget(fromCommand: politeTrimmed) {
             if !targetRaw.isEmpty, !Self.looksLikeMultiStepGoal(targetRaw), targetRaw.split(separator: " ").count <= 3 {
                 // 1. Website / domain match ("open YouTube", "go to github.com", "open X")
                 if case .url(let urlStr, _) = WakeAndSTTManager.resolveSiteOrAppTarget(for: targetRaw) {
@@ -6832,6 +6922,18 @@ public final class JarvisOrchestrator {
             }
         }
 
+        /// A scheme-only `open_url` block gets one corrective turn instead of ending the task. True when the
+        /// batch should stop as a failed step and the task continue.
+        func recoverFromSchemeBlock(_ risk: SafetyRisk, op: String, at idx: Int) -> Bool {
+            let used = urlSchemeRecoveryTaskID == taskID ? UnsafeURLRecoveryPolicy.maxRetriesPerTask : 0
+            guard UnsafeURLRecoveryPolicy.allowsRetry(risk, op: op, retriesUsed: used) else { return false }
+            urlSchemeRecoveryTaskID = taskID
+            state.appendLog("Security blocked: \(risk.summary); asking the model to use https or open_app")
+            log.append(UnsafeURLRecoveryPolicy.correctiveNote)
+            stopBatch(afterIndex: idx)
+            return true
+        }
+
         func abortForHardBlock(_ risk: SafetyRisk) {
             log.append("BLOCKED by security policy: \(risk.reason)")
             state.appendLog("Security blocked: \(risk.summary)")
@@ -7134,6 +7236,9 @@ public final class JarvisOrchestrator {
                     outbound: outbound
                 ) {
                     if risk.hardBlocked {
+                        if recoverFromSchemeBlock(risk, op: action.op, at: idx) {
+                            return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
+                        }
                         abortForHardBlock(risk)
                         return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
                     }
@@ -7184,6 +7289,9 @@ public final class JarvisOrchestrator {
                 if let actingToken { InputInjector.shared.endAgentActing(token: actingToken) }
 
                 if rawExec.hardBlocked, let risk = rawExec.deferredRisk {
+                    if recoverFromSchemeBlock(risk, op: action.op, at: idx) {
+                        return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
+                    }
                     abortForHardBlock(risk)
                     return (log, didNavOrSearch, didHover, true, false, roiUnchanged, lastClickPoint)
                 }
@@ -10151,7 +10259,8 @@ public final class JarvisOrchestrator {
         untrusted.append(desktop.compactPromptSummary(
             redactSecrets: privacyEnabled,
             imageLogicalBounds: frame?.logicalBounds,
-            imageEncodedSize: frame?.promptCoordinateSize(space: coordinateSpace)
+            imageEncodedSize: frame?.promptCoordinateSize(space: coordinateSpace),
+            relevantTo: LatencySettings.trimAccessibilityList ? (command ?? goal ?? "") : nil
         ))
         if let cdpSummary {
             untrusted.append(privacyEnabled ? PrivacyRedactor.redactText(cdpSummary) : cdpSummary)

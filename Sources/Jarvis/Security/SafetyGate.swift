@@ -101,6 +101,10 @@ public struct SafetyOutboundContext: Sendable, Equatable {
 public final class SafetyGate {
     public static let shared = SafetyGate()
 
+    /// Reason of the hard block on an `open_url` whose URL is not http or https (an app scheme such as
+    /// `twitter://`, `javascript:`, `file:`). `UnsafeURLRecoveryPolicy` recognizes it by this exact text.
+    public nonisolated static let nonHTTPSchemeBlockReason = "Blocked non-HTTP(S) URL scheme"
+
     public nonisolated static let confirmationTimeoutSeconds: TimeInterval = 15.0
     /// Countdown before a send or an unrequested link proceeds by itself.
     public nonisolated static let autoProceedCountdownSeconds: TimeInterval = 3.0
@@ -639,7 +643,7 @@ public final class SafetyGate {
             }
             guard let url = tryNormalizeHTTPURL(raw) else {
                 return SafetyRisk(
-                    reason: "Blocked non-HTTP(S) URL scheme",
+                    reason: SafetyGate.nonHTTPSchemeBlockReason,
                     summary: "Blocked unsafe URL",
                     preview: String(raw.prefix(120)),
                     hardBlocked: true
@@ -1520,5 +1524,23 @@ public final class SafetyGate {
         confirmationContinuation = nil
         AppState.shared.pendingConfirmation = nil
         cont.resume(returning: approved)
+    }
+}
+
+/// One corrective retry after `open_url` was refused only because its URL was not http or https. The block
+/// itself is unchanged (the URL never opens and is never rewritten); instead of ending the task, the model gets
+/// a short tool result saying what to do and one more turn to do it. A second scheme block in the same task
+/// ends it as before.
+public enum UnsafeURLRecoveryPolicy {
+    public static let correctiveNote = "BLOCKED open_url: only https URLs can be opened. Use open_app with the app's name to open an app, or the site's https:// address to open a website. The blocked URL was not opened."
+
+    public static let maxRetriesPerTask = 1
+
+    public static func isSchemeOnlyBlock(_ risk: SafetyRisk, op: String) -> Bool {
+        risk.hardBlocked && op == "open_url" && risk.reason == SafetyGate.nonHTTPSchemeBlockReason
+    }
+
+    public static func allowsRetry(_ risk: SafetyRisk, op: String, retriesUsed: Int) -> Bool {
+        isSchemeOnlyBlock(risk, op: op) && retriesUsed < maxRetriesPerTask
     }
 }

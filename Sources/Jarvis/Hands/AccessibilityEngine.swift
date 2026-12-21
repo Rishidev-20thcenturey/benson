@@ -277,10 +277,12 @@ public struct DesktopContextSnapshot: Sendable {
         elements.count < 4
     }
 
+    /// `relevantTo` (the command or goal) turns on `AXPromptTrim` for long lists; nil lists every element.
     public func compactPromptSummary(
         redactSecrets: Bool = true,
         imageLogicalBounds: CGRect? = nil,
-        imageEncodedSize: CGSize? = nil
+        imageEncodedSize: CGSize? = nil,
+        relevantTo: String? = nil
     ) -> String {
         let hasImageProjection = (imageLogicalBounds != nil && imageEncodedSize != nil)
         let safeWindowTitle = redactSecrets ? PrivacyRedactor.redactText(windowTitle) : windowTitle
@@ -298,8 +300,20 @@ public struct DesktopContextSnapshot: Sendable {
             lines.append("AX Elements: NONE (opaque/canvas UI — request screenshot if clicking needed)")
         } else {
             let coordNote = hasImageProjection ? "coords in attached screenshot px" : "logical pts"
-            lines.append("AX Elements (\(elements.count), \(coordNote)):")
-            for el in elements {
+            let shown: [AXNodeSnapshot] = relevantTo == nil
+                ? elements
+                : AXPromptTrim.select(
+                    elements,
+                    command: relevantTo,
+                    hasScreenshot: hasImageProjection,
+                    visibleBounds: imageLogicalBounds ?? (windowFrame.width > 0 && windowFrame.height > 0 ? windowFrame : nil)
+                )
+            if shown.count < elements.count {
+                lines.append("AX Elements (\(shown.count) of \(elements.count), most relevant to the command; \(coordNote); press {label} reaches unlisted ones):")
+            } else {
+                lines.append("AX Elements (\(elements.count), \(coordNote)):")
+            }
+            for el in shown {
                 lines.append("  \(el.compactLine(redactSecrets: redactSecrets, imageLogicalBounds: imageLogicalBounds, imageEncodedSize: imageEncodedSize))")
             }
         }

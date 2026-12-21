@@ -564,6 +564,8 @@ public struct LLMRequestPayload: Sendable {
     /// Invoked as soon as a provider server-side web search starts streaming (or completes in non-streaming mode),
     /// allowing the orchestrator to taint the session only when a search actually ran.
     public var onServerSearchStarted: (@Sendable () -> Void)? = nil
+    /// Local timing of the perception work behind this request, copied into the request's latency trace.
+    public var perception: LLMPerceptionTiming? = nil
 
     public init(
         systemPrompt: String,
@@ -593,6 +595,8 @@ public struct LLMResponseResult: Sendable {
     public var repliedWithoutTool: Bool = false
     /// Server-side web searches the provider ran while producing this response.
     public var serverWebSearches: Int = 0
+    /// Timing, sizes, usage and tool-call outcome of the request that produced this response (local only).
+    public var trace: LLMRequestRecord? = nil
 
     public init(
         plan: ModelPlanResponse,
@@ -1236,10 +1240,14 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
         var cancelled = false
         var completed = false
         var retryHint: LLMRetryHint?
+        var trace: LLMRequestTrace?
     }
 
     private let mapLock = NSLock()
     private var bridges: [Int: TaskBridge] = [:]
+    /// Traces by task, kept apart from `bridges` so connection metrics still find theirs whichever of
+    /// `didFinishCollecting` and `didCompleteWithError` URLSession calls first.
+    private var traces: [Int: LLMRequestTrace] = [:]
     private var session: URLSession!
 
     public init(requestTimeout: TimeInterval = 30, resourceTimeout: TimeInterval = 60) {
@@ -1266,8 +1274,12 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
         task.resume()
     }
 
-    public func stream(for request: URLRequest) async throws -> (statusCode: Int, stream: AsyncThrowingStream<Data, Error>) {
+    public func stream(
+        for request: URLRequest,
+        trace: LLMRequestTrace? = nil
+    ) async throws -> (statusCode: Int, stream: AsyncThrowingStream<Data, Error>) {
         let bridge = TaskBridge()
+        bridge.trace = trace
         let taskBox = SendableDataTask(task: session.dataTask(with: request))
         let taskID = taskBox.task.taskIdentifier
 
@@ -1280,6 +1292,7 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
 
         mapLock.withLock {
             bridges[taskID] = bridge
+            if let trace { traces[taskID] = trace }
         }
 
         let result = try await withTaskCancellationHandler {
@@ -1298,6 +1311,7 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
                     respCont.resume(throwing: CancellationError())
                     return
                 }
+                trace?.markSent()
                 taskBox.task.resume()
             }
         } onCancel: {
@@ -1336,6 +1350,9 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
         let bridge = mapLock.withLock { bridges[dataTask.taskIdentifier] }
         completionHandler(.allow)
         guard let bridge else { return }
+        if let httpResp = response as? HTTPURLResponse {
+            bridge.lock.withLock { bridge.trace }?.markHeaders(status: httpResp.statusCode)
+        }
         let (respCont, stream): (
             CheckedContinuation<(statusCode: Int, stream: AsyncThrowingStream<Data, Error>), Error>?,
             AsyncThrowingStream<Data, Error>?
@@ -1364,8 +1381,23 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
         streamCont?.yield(data)
     }
 
+    /// Connection reuse, protocol and setup / upload timings for the request's latency breakdown. URLSession
+    /// delivers this before `didCompleteWithError`, so the trace has it by the time the stream ends.
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let trace = mapLock.withLock { traces.removeValue(forKey: task.taskIdentifier) }
+        trace?.recordMetrics(metrics)
+    }
+
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let bridge = mapLock.withLock { bridges.removeValue(forKey: task.taskIdentifier) }
+        let taskID = task.taskIdentifier
+        let (bridge, traceWaiting) = mapLock.withLock { (bridges.removeValue(forKey: taskID), traces[taskID] != nil) }
+        // Metrics normally arrive first; drop a trace whose metrics never come so the map cannot grow.
+        if traceWaiting {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
+                _ = self.mapLock.withLock { self.traces.removeValue(forKey: taskID) }
+            }
+        }
         guard let bridge else { return }
         let (respCont, streamCont): (
             CheckedContinuation<(statusCode: Int, stream: AsyncThrowingStream<Data, Error>), Error>?,
@@ -1444,8 +1476,49 @@ public enum LLMNetworking {
     }
 
     /// Stream chunked HTTP response `Data` blocks (no byte-by-byte `AsyncBytes` overhead, strict no-redirect).
-    public static func streamData(for request: URLRequest) async throws -> (statusCode: Int, stream: AsyncThrowingStream<Data, Error>) {
-        try await sharedChunkedStream.stream(for: request)
+    /// A `trace` gets the send time, response headers and connection metrics (clients mark the first event).
+    public static func streamData(
+        for request: URLRequest,
+        trace: LLMRequestTrace? = nil
+    ) async throws -> (statusCode: Int, stream: AsyncThrowingStream<Data, Error>) {
+        try await sharedChunkedStream.stream(for: request, trace: trace)
+    }
+
+    /// Per-task delegate for non-streaming requests: collects connection metrics into the trace and keeps
+    /// refusing redirects, like the session delegate.
+    private final class TracingTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let trace: LLMRequestTrace
+        init(trace: LLMRequestTrace) { self.trace = trace }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            trace.recordMetrics(metrics)
+        }
+    }
+
+    /// `session.data(for:)` with the trace marking send, headers and connection metrics.
+    public static func tracedData(
+        session: URLSession,
+        for request: URLRequest,
+        trace: LLMRequestTrace?
+    ) async throws -> (Data, URLResponse) {
+        guard let trace else { return try await session.data(for: request) }
+        trace.markSent()
+        let result = try await session.data(for: request, delegate: TracingTaskDelegate(trace: trace))
+        if let http = result.1 as? HTTPURLResponse {
+            trace.markHeaders(status: http.statusCode)
+        }
+        trace.markFirstEvent()
+        return result
     }
 
     /// Zero-cost HTTP/3 + TLS 1.3 pre-warming on the shared chunked streaming session pool (throttled to 25s/host).
@@ -1512,11 +1585,15 @@ public enum LLMNetworking {
     /// Serializes a request body with sorted keys (byte-identical across requests, so provider caches hold),
     /// except that the `execute_batch` schema keeps its explicit property order with `ignore` first. Models
     /// tend to emit fields in schema order, which lets open-mic turns learn `ignore` before any action streams.
+    /// The schema text comes from the model's prompt profile (`ModelPromptProfiles`), which is the shared
+    /// constant for every model without its own profile.
     public static func serializeRequestBody(_ body: [String: Any]) throws -> Data {
         let withPlaceholder = replacingPlanSchema(in: body)
         var data = try JSONSerialization.data(withJSONObject: withPlaceholder, options: [.withoutEscapingSlashes, .sortedKeys])
         let token = Data("\"\(schemaPlaceholder)\"".utf8)
-        let schema = Data(JarvisPrompts.executeBatchSchemaOrderedJSON.utf8)
+        let schemaText = (body["model"] as? String).map { ModelPromptProfiles.planSchemaJSON(for: $0) }
+            ?? JarvisPrompts.executeBatchSchemaOrderedJSON
+        let schema = Data(schemaText.utf8)
         var searchStart = data.startIndex
         while let range = data.range(of: token, in: searchStart..<data.endIndex) {
             data.replaceSubrange(range, with: schema)
@@ -1721,6 +1798,11 @@ public enum JarvisPrompts {
         isPlanSchemaRoot: true
     )
 
+    /// `executeBatchSchemaOrderedJSON` rendering for a variant of the plan schema (per-model profiles).
+    static func orderedPlanSchemaJSON(_ schema: [String: Any]) -> String {
+        orderedJSON(schema, isPlanSchemaRoot: true)
+    }
+
     private static func orderedJSON(_ value: Any, isPlanSchemaRoot: Bool = false, isPlanProperties: Bool = false) -> String {
         if let dict = value as? [String: Any] {
             var keys = dict.keys.sorted()
@@ -1745,20 +1827,72 @@ public enum JarvisPrompts {
         return "null"
     }
 
+    /// One streamed action. A step that fails the strict decode gets `ToolCallRepair`'s local fixes, and a
+    /// misspelled op is corrected either way, exactly as `decodePlan` does for the same object, so streamed and
+    /// post-stream steps stay index-aligned.
     public static func decodeActionStep(from data: Data) throws -> ActionStep {
-        try JSONDecoder().decode(ActionStep.self, from: data)
+        let step: ActionStep
+        do {
+            step = try JSONDecoder().decode(ActionStep.self, from: data)
+        } catch {
+            guard let repaired = ToolCallRepair.repairedActionData(data),
+                  let fixed = try? JSONDecoder().decode(ActionStep.self, from: repaired.data) else {
+                throw error
+            }
+            step = fixed
+        }
+        return ToolCallRepair.correctedStep(step) ?? step
     }
 
     public static func decodePlan(from data: Data) throws -> ModelPlanResponse {
-        try JSONDecoder().decode(ModelPlanResponse.self, from: data)
+        try decodePlanDetailed(from: data).plan
     }
 
     public static func decodePlan(from jsonString: String) throws -> ModelPlanResponse {
+        try decodePlanDetailed(from: jsonString).plan
+    }
+
+    /// Decodes a plan and reports the local repairs it needed (empty when the model's call was valid as sent).
+    public static func decodePlanDetailed(from data: Data) throws -> (plan: ModelPlanResponse, repairs: [String]) {
+        var repairs: [String] = []
+        var plan: ModelPlanResponse
+        do {
+            plan = try JSONDecoder().decode(ModelPlanResponse.self, from: data)
+            // Every plan field is optional, so a wrapped plan ({"execute_batch": {...}}) decodes as an empty one.
+            if ToolCallRepair.lacksTopLevelPlanFields(data),
+               let repaired = ToolCallRepair.repairedPlanData(data),
+               let fixed = try? JSONDecoder().decode(ModelPlanResponse.self, from: repaired.data) {
+                plan = fixed
+                repairs = repaired.repairs
+            }
+        } catch {
+            guard let repaired = ToolCallRepair.repairedPlanData(data),
+                  let fixed = try? JSONDecoder().decode(ModelPlanResponse.self, from: repaired.data) else {
+                throw error
+            }
+            plan = fixed
+            repairs = repaired.repairs
+        }
+        let ops = ToolCallRepair.correctingOps(in: plan)
+        return (ops.plan, ToolCallRepair.dedupe(repairs + ops.repairs))
+    }
+
+    public static func decodePlanDetailed(from jsonString: String) throws -> (plan: ModelPlanResponse, repairs: [String]) {
         let cleaned = extractJSONObject(from: jsonString)
         guard let data = cleaned.data(using: .utf8) else {
             throw LLMClientError.invalidResponse("Non-UTF8 plan JSON")
         }
-        return try JSONDecoder().decode(ModelPlanResponse.self, from: data)
+        do {
+            return try decodePlanDetailed(from: data)
+        } catch {
+            // A plan encoded twice arrives as one JSON string; `extractJSONObject` cut its quotes off.
+            let trimmed = jsonString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("\""), let raw = trimmed.data(using: .utf8),
+               let repaired = try? decodePlanDetailed(from: raw) {
+                return repaired
+            }
+            throw error
+        }
     }
 
     private static func extractJSONObject(from raw: String) -> String {

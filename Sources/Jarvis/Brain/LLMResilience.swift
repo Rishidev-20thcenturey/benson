@@ -614,6 +614,7 @@ public struct LLMFallbackTarget: Sendable {
             reasoningEffort: payload.reasoningEffort
         )
         copy.toolChoiceAuto = payload.toolChoiceAuto
+        copy.perception = payload.perception
         return copy
     }
 }
