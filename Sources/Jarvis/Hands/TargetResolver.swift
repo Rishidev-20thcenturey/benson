@@ -105,6 +105,31 @@ public enum TargetResolver {
         near: String? = nil,
         in elements: [AXNodeSnapshot]
     ) -> Match? {
+        let scored = rankedMatches(label: label, role: role, near: near, in: elements)
+        guard let best = scored.first else { return nil }
+        let ties = scored.dropFirst().filter { $0.score == best.score }.count
+        return Match(node: best.node, score: best.score, ties: ties)
+    }
+
+    /// Ids of every element that shares the best score for `label` (the best match and its ties).
+    public static func tiedCandidateIDs(
+        label: String,
+        role: String? = nil,
+        near: String? = nil,
+        in elements: [AXNodeSnapshot]
+    ) -> Set<Int> {
+        let scored = rankedMatches(label: label, role: role, near: near, in: elements)
+        guard let best = scored.first else { return [] }
+        return Set(scored.filter { $0.score == best.score }.map { $0.node.id })
+    }
+
+    /// Every element scoring at least `minimumScore` for `label`, best first (ties in reading order).
+    public static func rankedMatches(
+        label: String,
+        role: String? = nil,
+        near: String? = nil,
+        in elements: [AXNodeSnapshot]
+    ) -> [(node: AXNodeSnapshot, score: Int)] {
         let wantedRole = (role ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let nearText = (near ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -144,16 +169,13 @@ public enum TargetResolver {
                 scored.append((el, score))
             }
         }
-        guard !scored.isEmpty else { return nil }
         // Highest score first, then reading order (top to bottom, left to right) so the choice is stable.
         scored.sort { a, b in
             if a.score != b.score { return a.score > b.score }
             if a.node.y != b.node.y { return a.node.y < b.node.y }
             return a.node.x < b.node.x
         }
-        let best = scored[0]
-        let ties = scored.dropFirst().filter { $0.score == best.score }.count
-        return Match(node: best.node, score: best.score, ties: ties)
+        return scored
     }
 
     /// A click that lands just outside an interactive element (within `tolerance` points) is moved onto it.

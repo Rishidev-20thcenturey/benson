@@ -20,8 +20,15 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private var wasListeningBeforeLock = false
     private var unlockResumeRetryTask: Task<Void, Never>?
 
+    public func applicationWillTerminate(_ notification: Notification) {
+        LocalClickServer.terminateForAppExit()
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let state = AppState.shared
+        DispatchQueue.global(qos: .utility).async {
+            LocalClickServer.cleanUpStaleServer()
+        }
 
         setupMenuBarAndPopover()
         HUDOverlayController.shared.start(appState: state)

@@ -2113,6 +2113,8 @@ public struct SettingsView: View {
 
         AgentCoreSettingsRows(appState: appState)
 
+        LocalClickSettingsRow(appState: appState)
+
         // C17a: Stealth on Screen Share
         Toggle(isOn: $appState.stealthOnScreenShare) {
             VStack(alignment: .leading, spacing: 1) {

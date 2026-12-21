@@ -76,6 +76,31 @@ for tier in pico nano clear; do
   fi
 done
 
+# Optional local click model runtime: llama-server built from a pinned llama.cpp release
+# (scripts/build_llama_server.sh, cached in Vendor/llama.cpp). Without it the app works as before and
+# Settings says the runtime is not included. CI builds (CI=true) and BENSON_REQUIRE_LLAMA_SERVER=1 fail
+# instead, so a release never ships without it by accident. BENSON_SKIP_LLAMA_SERVER=1 leaves it out.
+REQUIRE_LLAMA_SERVER="${BENSON_REQUIRE_LLAMA_SERVER:-${CI:+1}}"
+if [[ "${BENSON_SKIP_LLAMA_SERVER:-0}" != "1" ]]; then
+  LLAMA_SERVER_BIN=""
+  if zsh "${ROOT_DIR}/scripts/build_llama_server.sh"; then
+    LLAMA_SERVER_BIN="$(zsh "${ROOT_DIR}/scripts/build_llama_server.sh" --print)"
+  fi
+  if [[ -n "${LLAMA_SERVER_BIN}" && -x "${LLAMA_SERVER_BIN}" ]]; then
+    cp "${LLAMA_SERVER_BIN}" "${HELPERS_DIR}/llama-server"
+    chmod 755 "${HELPERS_DIR}/llama-server"
+    if [[ -d "$(dirname "${LLAMA_SERVER_BIN}")/licenses" ]]; then
+      mkdir -p "${CONTENTS_DIR}/Resources/LICENSES/llama.cpp"
+      cp "$(dirname "${LLAMA_SERVER_BIN}")/licenses/"* "${CONTENTS_DIR}/Resources/LICENSES/llama.cpp/"
+    fi
+  elif [[ "${REQUIRE_LLAMA_SERVER}" == "1" ]]; then
+    echo "error: llama-server could not be built, and this build requires it." >&2
+    exit 1
+  else
+    echo "warning: llama-server could not be built; the local click model is unavailable in this build." >&2
+  fi
+fi
+
 cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -148,8 +173,9 @@ if [[ -f "${ENTITLEMENTS_PATH}" ]]; then
   SIGN_ARGS+=(--entitlements "${ENTITLEMENTS_PATH}")
 fi
 
-# Sign nested helper binaries FIRST (required for Hardened Runtime & Gatekeeper verification)
-for helper in "${HELPERS_DIR}"/darian-*(N); do
+# Sign nested helper binaries FIRST (required for Hardened Runtime & Gatekeeper verification), with the
+# same identity as the app. llama-server needs no entitlements.
+for helper in "${HELPERS_DIR}"/darian-*(N) "${HELPERS_DIR}"/llama-server(N); do
   codesign "${HELPER_SIGN_ARGS[@]}" "${helper}"
 done
 
