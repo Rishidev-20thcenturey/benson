@@ -128,14 +128,22 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let key = capKey(url: endpointURL, modelID: payload.modelID)
         let caps = capLock.withLock { capabilities[key] ?? EndpointCapabilities() }
 
-        let (data, status) = try await sendRequest(
-            payload: payload,
-            endpointURL: endpointURL,
-            forceToolChoice: caps.forceToolChoice,
-            includeReasoningEffort: caps.includeReasoningEffort,
-            includeThinkingToggle: caps.includeThinkingToggle,
-            isLocal: isLocal
-        )
+        var trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: false)
+        let (data, status): (Data, Int)
+        do {
+            (data, status) = try await sendRequest(
+                payload: payload,
+                endpointURL: endpointURL,
+                forceToolChoice: caps.forceToolChoice,
+                includeReasoningEffort: caps.includeReasoningEffort,
+                includeThinkingToggle: caps.includeThinkingToggle,
+                isLocal: isLocal,
+                trace: trace
+            )
+        } catch {
+            trace.finish(error: error)
+            throw error
+        }
 
         let finalData: Data
         if (status == 400 || status == 422) && (caps.forceToolChoice || caps.includeReasoningEffort || caps.includeThinkingToggle) {
@@ -146,41 +154,67 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 c.includeThinkingToggle = false
                 capabilities[key] = c
             }
-            let retry = try await sendRequest(
-                payload: payload,
-                endpointURL: endpointURL,
-                forceToolChoice: false,
-                includeReasoningEffort: false,
-                includeThinkingToggle: false,
-                isLocal: isLocal
-            )
+            trace.finish(error: LLMClientError.httpError(status, ""))
+            trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: false, attempt: 2)
+            let retry: (data: Data, status: Int)
+            do {
+                retry = try await sendRequest(
+                    payload: payload,
+                    endpointURL: endpointURL,
+                    forceToolChoice: false,
+                    includeReasoningEffort: false,
+                    includeThinkingToggle: false,
+                    isLocal: isLocal,
+                    trace: trace
+                )
+            } catch {
+                trace.finish(error: error)
+                throw error
+            }
             guard (200..<300).contains(retry.status) else {
                 let errText = LLMNetworking.scrubErrorBody(String(decoding: retry.data, as: UTF8.self), secretKey: payload.apiKey)
-                throw LLMClientError.httpError(retry.status, Self.describeHTTPFailure(status: retry.status, body: errText, isLocal: isLocal))
+                let err = LLMClientError.httpError(retry.status, Self.describeHTTPFailure(status: retry.status, body: errText, isLocal: isLocal))
+                trace.finish(error: err)
+                throw err
             }
             finalData = retry.data
         } else if (200..<300).contains(status) {
             finalData = data
         } else {
             let errText = LLMNetworking.scrubErrorBody(String(decoding: data, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
+            let err = LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
+            trace.finish(error: err)
+            throw err
         }
 
-        let parsed = try parseChatCompletionsResponse(
-            finalData,
-            modelID: payload.modelID,
-            isLocalEndpoint: isLocal,
-            endpointURL: endpointURL
-        )
+        let parsed: (plan: ModelPlanResponse, usage: LLMTokenUsage?, outcome: LLMToolCallOutcome, repairs: [String])
+        do {
+            parsed = try parseChatCompletionsResponseDetailed(
+                finalData,
+                modelID: payload.modelID,
+                isLocalEndpoint: isLocal,
+                endpointURL: endpointURL
+            )
+        } catch {
+            trace.setToolCall(.invalid)
+            trace.finish(error: error)
+            throw error
+        }
+        trace.setUsage(parsed.usage)
+        trace.setToolCall(parsed.outcome, repairs: parsed.repairs)
+        if !parsed.plan.actions.isEmpty { trace.markFirstAction() }
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
-        return LLMResponseResult(
+        var result = LLMResponseResult(
             plan: parsed.plan,
             latencyMs: ms,
             modelUsed: payload.modelID,
             usage: parsed.usage
         )
+        result.repliedWithoutTool = parsed.outcome == .textOnly
+        result.trace = trace.finish()
+        return result
     }
 
     public func executePlanStreaming(
@@ -222,8 +256,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let clock = ContinuousClock()
         let start = clock.now
 
-        func makeStreamingRequest(for c: EndpointCapabilities) throws -> URLRequest {
-            try makeURLRequest(
+        func makeStreamingRequest(for c: EndpointCapabilities, trace: LLMRequestTrace) throws -> URLRequest {
+            let req = try makeURLRequest(
                 payload: payload,
                 endpointURL: endpointURL,
                 forceToolChoice: c.forceToolChoice,
@@ -232,13 +266,24 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 isLocal: isLocal,
                 streaming: true
             )
+            trace.markBuilt(bodyBytes: req.httpBody?.count ?? 0, messages: payload.messages)
+            return req
         }
 
         var activeCaps = caps
-        let initialReq = try makeStreamingRequest(for: activeCaps)
-        var (status, chunkStream) = try await LLMNetworking.streamData(for: initialReq)
+        var trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: true)
+        var status: Int
+        var chunkStream: AsyncThrowingStream<Data, Error>
+        do {
+            let initialReq = try makeStreamingRequest(for: activeCaps, trace: trace)
+            (status, chunkStream) = try await LLMNetworking.streamData(for: initialReq, trace: trace)
+        } catch {
+            trace.finish(error: error)
+            throw error
+        }
         if (status == 400 || status == 422) && (activeCaps.forceToolChoice || activeCaps.includeReasoningEffort || activeCaps.includeThinkingToggle) {
             _ = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
+            trace.finish(error: LLMClientError.httpError(status, ""))
             let relaxed = EndpointCapabilities(
                 forceToolChoice: false,
                 includeReasoningEffort: false,
@@ -249,11 +294,18 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                 capabilities[key] = relaxed
             }
             activeCaps = relaxed
-            let retryReq = try makeStreamingRequest(for: activeCaps)
-            (status, chunkStream) = try await LLMNetworking.streamData(for: retryReq)
+            trace = LLMRequestTrace(payload: payload, endpointURL: endpointURL, api: "chat", streaming: true, attempt: 2)
+            do {
+                let retryReq = try makeStreamingRequest(for: activeCaps, trace: trace)
+                (status, chunkStream) = try await LLMNetworking.streamData(for: retryReq, trace: trace)
+            } catch {
+                trace.finish(error: error)
+                throw error
+            }
         }
         if status == 400 || status == 422 {
             _ = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
+            trace.finish(error: LLMClientError.httpError(status, ""))
             // Stripped streaming request still rejected -> remember endpoint prefers non-streaming and retry once
             capLock.withLock {
                 capabilities[key] = EndpointCapabilities(
@@ -268,8 +320,11 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         guard (200..<300).contains(status) else {
             let errBytes = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
             let errText = LLMNetworking.scrubErrorBody(String(decoding: errBytes, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
+            let err = LLMClientError.httpError(status, Self.describeHTTPFailure(status: status, body: errText, isLocal: isLocal))
+            trace.finish(error: err)
+            throw err
         }
+        let activeTrace = trace
 
         var sseDecoder = SSELineDecoder()
         var scanner = StreamingActionScanner()
@@ -301,10 +356,12 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                         if let fn = tc["function"] as? [String: Any],
                            let argChunk = fn["arguments"] as? String {
                             argBuffer += argChunk
+                            if !argChunk.isEmpty { activeTrace.markFirstDelta() }
                             if let ignoreFlag = ignoreScanner.feed(argChunk) {
                                 onIgnoreKnown(ignoreFlag)
                             }
                             for step in scanner.feed(argChunk) {
+                                activeTrace.markFirstAction()
                                 onActionReady(step)
                             }
                             let sayDelta = sayScanner.feed(argChunk)
@@ -315,27 +372,52 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     }
                 }
                 if let contentChunk = delta["content"] as? String {
+                    if !contentChunk.isEmpty { activeTrace.markFirstDelta() }
                     textBuffer += contentChunk
                 }
             }
         }
 
-        for try await chunk in chunkStream {
-            if Task.isCancelled { throw CancellationError() }
-            for data in sseDecoder.feedDataPayloads(chunk) {
+        do {
+            for try await chunk in chunkStream {
+                if Task.isCancelled { throw CancellationError() }
+                for data in sseDecoder.feedDataPayloads(chunk) {
+                    try handleSSEPayload(data)
+                }
+            }
+            for data in sseDecoder.finishDataPayloads() {
                 try handleSSEPayload(data)
             }
+        } catch {
+            activeTrace.setUsage(usage)
+            activeTrace.finish(error: error)
+            throw error
         }
-        for data in sseDecoder.finishDataPayloads() {
-            try handleSSEPayload(data)
-        }
+        activeTrace.setUsage(usage)
 
         let plan: ModelPlanResponse
+        var repliedWithoutTool = false
         if !argBuffer.isEmpty {
-            plan = try JarvisPrompts.decodePlan(from: argBuffer)
+            do {
+                let decoded = try JarvisPrompts.decodePlanDetailed(from: argBuffer)
+                plan = decoded.plan
+                activeTrace.setToolCall(decoded.repairs.isEmpty ? .valid : .repaired, repairs: decoded.repairs)
+            } catch {
+                activeTrace.setToolCall(.invalid)
+                activeTrace.finish(error: error)
+                throw error
+            }
         } else if !textBuffer.isEmpty {
-            plan = (try? JarvisPrompts.decodePlan(from: textBuffer)) ?? ModelPlanResponse(say: textBuffer, actions: [], done: true)
+            if let decoded = try? JarvisPrompts.decodePlanDetailed(from: textBuffer) {
+                plan = decoded.plan
+                activeTrace.setToolCall(.repaired, repairs: ["plan sent as text"] + decoded.repairs)
+            } else {
+                plan = ModelPlanResponse(say: textBuffer, actions: [], done: true)
+                repliedWithoutTool = true
+                activeTrace.setToolCall(.textOnly)
+            }
         } else {
+            activeTrace.finish(error: LLMClientError.invalidResponse("empty stream"))
             capLock.withLock {
                 var c = capabilities[key] ?? EndpointCapabilities()
                 c.supportsStreaming = false
@@ -347,12 +429,15 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let elapsed = start.duration(to: clock.now)
         let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
 
-        return LLMResponseResult(
+        var result = LLMResponseResult(
             plan: plan,
             latencyMs: ms,
             modelUsed: payload.modelID,
             usage: usage
         )
+        result.repliedWithoutTool = repliedWithoutTool
+        result.trace = activeTrace.finish()
+        return result
     }
 
     static func parseStreamError(from root: [String: Any], secretKey: String) -> LLMClientError? {
@@ -406,7 +491,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             forceToolChoice: forceToolChoice,
             includeReasoningEffort: includeReasoningEffort,
             includeThinkingToggle: includeThinkingToggle,
-            isLocal: isLocal
+            isLocal: isLocal,
+            endpointURL: endpointURL
         )
         if streaming {
             body["stream"] = true
@@ -423,6 +509,9 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         }
         req.setValue(OpenRouterCatalog.appTitle, forHTTPHeaderField: "X-Title")
         req.setValue(OpenRouterCatalog.appReferer, forHTTPHeaderField: "HTTP-Referer")
+        if ProviderCachePolicy.isOpenRouter(endpointURL) {
+            req.setValue(ProviderCachePolicy.openRouterSessionID, forHTTPHeaderField: ProviderCachePolicy.sessionHeaderName)
+        }
         req.httpBody = try LLMNetworking.serializeRequestBody(body)
         return req
     }
@@ -433,7 +522,8 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         forceToolChoice: Bool,
         includeReasoningEffort: Bool,
         includeThinkingToggle: Bool,
-        isLocal: Bool
+        isLocal: Bool,
+        trace: LLMRequestTrace? = nil
     ) async throws -> (data: Data, status: Int) {
         let req = try makeURLRequest(
             payload: payload,
@@ -444,24 +534,28 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             isLocal: isLocal,
             streaming: false
         )
+        trace?.markBuilt(bodyBytes: req.httpBody?.count ?? 0, messages: payload.messages)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await LLMNetworking.tracedData(session: session, for: req, trace: trace)
         LLMRetryContext.record(response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         return (data, status)
     }
 
+    /// `endpointURL` decides provider-specific additions (OpenRouter prompt-cache breakpoints); without it the
+    /// body is the plain OpenAI-compatible shape that local servers expect.
     public func buildRequestBody(
         _ payload: LLMRequestPayload,
         forceToolChoice: Bool = true,
         includeReasoningEffort: Bool = true,
         includeThinkingToggle: Bool = true,
-        isLocal: Bool = false
+        isLocal: Bool = false,
+        endpointURL: URL? = nil
     ) -> [String: Any] {
         var apiMessages: [[String: Any]] = [
             [
                 "role": "system",
-                "content": payload.systemPrompt
+                "content": ModelPromptProfiles.systemPrompt(payload.systemPrompt, for: payload.modelID)
             ]
         ]
 
@@ -493,6 +587,12 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             }
         }
 
+        apiMessages = ProviderCachePolicy.applyChatBreakpoints(
+            ProviderCachePolicy.chatBreakpoints(endpointURL: endpointURL, modelID: payload.modelID),
+            to: apiMessages,
+            modelID: payload.modelID
+        )
+
         let toolChoice: Any
         if forceToolChoice {
             let fnChoice: [String: Any] = ["type": "function", "function": ["name": "execute_batch"]]
@@ -510,7 +610,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
                     "type": "function",
                     "function": [
                         "name": "execute_batch",
-                        "description": "Execute batched macOS/web actions, draw on screen, and reply concisely when done.",
+                        "description": ModelPromptProfiles.toolDescription(for: payload.modelID),
                         "parameters": JarvisPrompts.executeBatchJSONSchema
                     ]
                 ]
@@ -532,6 +632,22 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         isLocalEndpoint: Bool = false,
         endpointURL: URL? = nil
     ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?) {
+        let detailed = try parseChatCompletionsResponseDetailed(
+            data,
+            modelID: modelID,
+            isLocalEndpoint: isLocalEndpoint,
+            endpointURL: endpointURL
+        )
+        return (detailed.plan, detailed.usage)
+    }
+
+    /// Like `parseChatCompletionsResponse`, plus how the tool call arrived (for the per-model validity rate).
+    func parseChatCompletionsResponseDetailed(
+        _ data: Data,
+        modelID: String,
+        isLocalEndpoint: Bool = false,
+        endpointURL: URL? = nil
+    ) throws -> (plan: ModelPlanResponse, usage: LLMTokenUsage?, outcome: LLMToolCallOutcome, repairs: [String]) {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = root["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any] else {
@@ -544,22 +660,23 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             for tc in toolCalls {
                 if let fn = tc["function"] as? [String: Any] {
                     if let argStr = fn["arguments"] as? String {
-                        return (try JarvisPrompts.decodePlan(from: argStr), usage)
+                        let decoded = try JarvisPrompts.decodePlanDetailed(from: argStr)
+                        return (decoded.plan, usage, decoded.repairs.isEmpty ? .valid : .repaired, decoded.repairs)
                     }
                     if let argDict = fn["arguments"] as? [String: Any] {
                         let d = try JSONSerialization.data(withJSONObject: argDict)
-                        let plan = try JarvisPrompts.decodePlan(from: d)
-                        return (plan, usage)
+                        let decoded = try JarvisPrompts.decodePlanDetailed(from: d)
+                        return (decoded.plan, usage, decoded.repairs.isEmpty ? .valid : .repaired, decoded.repairs)
                     }
                 }
             }
         }
 
         if let content = message["content"] as? String, !content.isEmpty {
-            if let decoded = try? JarvisPrompts.decodePlan(from: content) {
-                return (decoded, usage)
+            if let decoded = try? JarvisPrompts.decodePlanDetailed(from: content) {
+                return (decoded.plan, usage, .repaired, ["plan sent as text"] + decoded.repairs)
             }
-            return (ModelPlanResponse(say: content, actions: [], done: true), usage)
+            return (ModelPlanResponse(say: content, actions: [], done: true), usage, .textOnly, [])
         }
 
         throw LLMClientError.invalidResponse("No tool_calls or content found in Chat Completions response")
@@ -575,6 +692,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         let totalIn = (u["prompt_tokens"] as? NSNumber)?.intValue ?? 0
         let details = u["prompt_tokens_details"] as? [String: Any]
         let cachedRead = (details?["cached_tokens"] as? NSNumber)?.intValue ?? 0
+        let cacheWrite = (details?["cache_write_tokens"] as? NSNumber)?.intValue ?? 0
         let uncachedIn = max(0, totalIn - cachedRead)
         let output = (u["completion_tokens"] as? NSNumber)?.intValue ?? 0
         let usd = LLMTokenUsage.openRouterCost(in: u, endpointURL: endpointURL) ?? JarvisPrompts.estimateCostUSD(
@@ -587,6 +705,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
         return LLMTokenUsage(
             inputTokens: uncachedIn,
             cachedReadTokens: cachedRead,
+            cacheWriteTokens: cacheWrite,
             outputTokens: output,
             estimatedUSD: usd
         )
