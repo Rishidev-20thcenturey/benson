@@ -52,6 +52,16 @@ public struct ClickPathRecord: Codable, Equatable, Sendable {
     /// Same element, or within a few points of each other. nil when one side found nothing.
     public var agree: Bool?
 
+    // Check of a planner's pixel click against its label.
+    /// Where the planner wanted to click (global points).
+    public var originalPoint: String?
+    /// "matches", "nothing to compare", "mismatch, kept" or "mismatch, corrected".
+    public var verdict: String?
+    /// Where the click went instead, when it was corrected.
+    public var correctedPoint: String?
+    /// Time for the accessibility check under the point.
+    public var checkMs: Int?
+
     public init(at: Date = Date(), op: String, path: ClickPath, ms: Int, localConfidence: Double? = nil, localNote: String? = nil, target: String? = nil, failed: Bool = false) {
         self.at = at
         self.op = op
@@ -120,6 +130,13 @@ public final class ClickPathLog: @unchecked Sendable {
         if let c = r.localConfidence { parts.append(String(format: "conf %.2f", c)) }
         if let n = r.localNote, !n.isEmpty { parts.append(n) }
         if let p = r.phases, !p.isEmpty { parts.append(p) }
+        if let v = r.verdict {
+            var check = "check: \(v)"
+            if let o = r.originalPoint { check += " at \(o)" }
+            if let c = r.correctedPoint { check += " -> \(c)" }
+            if let m = r.checkMs { check += " (\(m) ms)" }
+            parts.append(check)
+        }
         if r.experiment == true {
             let agree = r.agree.map { $0 ? "agree" : "differ" } ?? "one side found nothing"
             parts.append("normal \(r.normalPath?.rawValue ?? "none") \(r.normalMs ?? 0) ms vs local \(r.localPath?.rawValue ?? "none") \(r.localMs ?? 0) ms, \(agree)")

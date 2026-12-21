@@ -528,10 +528,17 @@ public enum LocalClickPolicy {
 
     /// Lowercase words of a label, without filler ("the", "button", "click", ...).
     public static func contentWords(_ text: String) -> Set<String> {
-        Set(text.lowercased()
+        let low = text.lowercased()
+        var out = Set(low
             .split(whereSeparator: { !($0.isLetter || $0.isNumber) })
             .map(String.init)
             .filter { !$0.isEmpty && !fillerWords.contains($0) })
+        // "lo-fi" also counts as "lofi", "Wi-Fi" as "wifi".
+        for chunk in low.split(whereSeparator: { $0.isWhitespace }) where chunk.contains("-") {
+            let joined = chunk.filter { $0.isLetter || $0.isNumber }
+            if joined.count >= 3 && !fillerWords.contains(joined) { out.insert(joined) }
+        }
+        return out
     }
 
     public enum LabelAgreement: Sendable, Equatable {

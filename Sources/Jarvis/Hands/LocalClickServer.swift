@@ -41,8 +41,8 @@ public enum LocalClickMemory {
 public actor LocalClickServer {
     public static let shared = LocalClickServer()
 
-    /// Idle time after which the server is stopped.
-    public static let idleStopSeconds: TimeInterval = 300
+    /// Idle time after which the server is stopped: 10 minutes without a command or a click.
+    public static let idleStopSeconds: TimeInterval = 600
 
     public enum Availability: Sendable, Equatable {
         case ready
@@ -133,8 +133,9 @@ public actor LocalClickServer {
             "--no-webui",
             "--no-slots",
             "--offline",
-            // A safety net if Benson ever dies without stopping it: the model is unloaded after 10 idle minutes.
-            "--sleep-idle-seconds", "600"
+            // A safety net if Benson ever dies without stopping it: the model is unloaded after 20 idle minutes.
+            // (Benson itself stops the server after 10 minutes without a command.)
+            "--sleep-idle-seconds", "1200"
         ]
     }
 
@@ -155,8 +156,21 @@ public actor LocalClickServer {
 
     /// Starts the server in the background when the layer is on and it is not running yet.
     public func prewarm() {
-        guard readyEndpoint() == nil, startTask == nil else { return }
+        if readyEndpoint() != nil {
+            // The user is active: keep it loaded for another idle period.
+            noteUse()
+            return
+        }
+        guard startTask == nil else { return }
         _ = beginStart()
+    }
+
+    /// Starts (or keeps) the server when the user starts talking, presses push-to-talk or opens the command
+    /// bar, so it is loaded before the first click needs it. Does nothing when the layer is off or the
+    /// model is not installed; `beginStart` also refuses under memory pressure.
+    public nonisolated static func prewarmIfEnabled() {
+        guard LocalClickLayer.isSwitchedOn else { return }
+        Task { await LocalClickServer.shared.prewarm() }
     }
 
     /// Waits for the server (starting it if needed) for at most `timeout` seconds. Nil when it is off,
@@ -222,6 +236,7 @@ public actor LocalClickServer {
     private func clearProcess() {
         process = nil
         endpoint = nil
+        if self === LocalClickServer.shared { LocalGroundingReadiness.setServerLoaded(false) }
         pressureSource?.cancel()
         pressureSource = nil
         Self.runningPID.withLock { $0 = 0 }
@@ -380,6 +395,7 @@ public actor LocalClickServer {
             let marker = await LlamaServerClient.fetchMediaMarker(port: port, apiKey: key) ?? "<__media__>"
             let ep = LlamaServerClient.Endpoint(port: port, apiKey: key, mediaMarker: marker)
             endpoint = ep
+            if self === LocalClickServer.shared { LocalGroundingReadiness.setServerLoaded(true) }
             watchMemoryPressure()
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             note("Local click model: ready in \(ms) ms")

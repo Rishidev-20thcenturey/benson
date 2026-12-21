@@ -551,6 +551,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
         }
         InputInjector.shared.onPushToTalkDown = {
+            LocalClickServer.prewarmIfEnabled()
             Task { @MainActor in
                 WakeAndSTTManager.shared.beginPushToTalkCapture()
             }

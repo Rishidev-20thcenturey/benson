@@ -437,6 +437,8 @@ public final class JarvisOrchestrator {
     private var activeUserCommand: String = ""
     /// When Benson last opened a page or app, so a blank first screenshot is recognised as a page still loading.
     private var lastNavigationAt: Date?
+    /// The local check of the current step's pixel click, logged with the click's result.
+    fileprivate var pendingPointerCheck: ClickPathRecord?
     /// Text typed by the agent that has not been sent yet, with when and where, so Return in a chat or mail
     /// app can be recognized as a send and shown with a countdown.
     private var pendingTypedText: (text: String, at: Date, bundleID: String)?
@@ -679,6 +681,8 @@ public final class JarvisOrchestrator {
     /// Zero-cost background TCP + TLS 1.3 pre-warming (or ANE Parakeet warm-load) on speech onset.
     public func prewarmActiveProvider() {
         let state = AppState.shared
+        // The local click model loads while the user is still talking (only when it is switched on).
+        LocalClickServer.prewarmIfEnabled()
         let mode = state.sttMode
         if mode == .parakeet || (mode == .earlybird && ParakeetLocalSTT.isModelDownloaded()) {
             ParakeetLocalSTT.shared.warmLoadIfInstalled()
@@ -4458,16 +4462,27 @@ public final class JarvisOrchestrator {
         _ lookup: LocalLookup,
         target: String,
         nodes: [AXNodeSnapshot],
+        requireNameFit: Bool = false,
         notes: inout [String]
     ) async -> LocalChoice {
         notes.append(contentsOf: lookup.notes)
         if let node = lookup.node {
-            notes.append("picked from the list")
-            return .node(node)
+            if requireNameFit, LocalClickPolicy.labelAgreement(target: target, hitTitle: node.title, hitRole: node.role) == .contradicts {
+                notes.append("list pick \"\(LocalClickPrompt.clean(node.title, maxLength: 30))\" does not match the name")
+            } else {
+                notes.append("picked from the list")
+                LocalGroundingReadiness.record(.usable)
+                return .node(node)
+            }
         }
-        guard let shot = lookup.shot else { return .none }
+        guard let shot = lookup.shot else {
+            if lookup.unavailable { LocalGroundingReadiness.record(.failed) }
+            return .none
+        }
         guard let pt = shot.point else {
             notes.append("screenshot: \(shot.note)")
+            let hard = shot.note.hasPrefix("request failed") || shot.note.hasPrefix("malformed") || shot.note.hasPrefix("screen capture")
+            LocalGroundingReadiness.record(hard ? .failed : .notUsable)
             return .none
         }
         let live = await withOverlayDodge(for: pt) {
@@ -4482,31 +4497,67 @@ public final class JarvisOrchestrator {
         )
         guard gate.accept else {
             notes.append("screenshot: \(gate.reason) (\(shot.note))")
+            LocalGroundingReadiness.record(.notUsable)
             return .none
         }
         let snapped = LocalClickSnap.snap(point: pt, liveRole: live?.role, liveFrame: live?.frame, elements: nodes)
         notes.append("screenshot (\(shot.note), \(gate.reason)), \(snapped.note)")
+        LocalGroundingReadiness.record(.usable)
         return .point(snapped.point, rect: snapped.rect)
     }
 
-    /// "Local model handles all clicks" experiment, for the planner's pixel clicks that carry a label: the
-    /// local model grounds the label and the click goes to its point instead (then through the usual
-    /// safety checks). The log records both points and whether they agree. Anything else is unchanged.
-    fileprivate func groundPointerClickIfExperiment(
+    /// Reviews a planner's pixel click that carries a label, while the local click model is on.
+    ///
+    /// Check (default): the element under the point is compared with the label through accessibility
+    /// (cheap). When it clearly does not match (a different name), the local model looks for the label;
+    /// if it finds it elsewhere and passes the usual gates, the click goes there instead. Otherwise the
+    /// planner's click is kept as it was.
+    ///
+    /// "Local model handles all clicks" experiment: the local model is asked every time and its point is
+    /// used whenever it passes the gates.
+    ///
+    /// Clicks without a label are never touched, and the reviewed click still goes through SafetyGate.
+    fileprivate func reviewPointerClick(
         _ action: ActionStep,
         frame: CapturedFrame?,
         coordinateSpace: ModelCoordinateSpace
     ) async -> ActionStep {
-        guard LocalClickLayer.isEnabled, LocalClickLayer.allClicksExperiment,
+        pendingPointerCheck = nil
+        guard LocalClickLayer.isEnabled,
               ["click", "double_click", "right_click"].contains(action.op),
               let label = action.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty,
               let x = action.x, let y = action.y, x.isFinite, y.isFinite else {
             return action
         }
+        let experiment = LocalClickLayer.allClicksExperiment
         let state = AppState.shared
         let privacyOn = state.enablePrivacyShield
         let excludedApps = privacyOn ? state.excludedAppNameSet() : Set<String>()
         let planned = frame?.toLogicalPoint(modelX: x, modelY: y, space: coordinateSpace) ?? CGPoint(x: x, y: y)
+        func pt(_ p: CGPoint) -> String { "(\(Int(p.x)),\(Int(p.y)))" }
+
+        var record = ClickPathRecord(op: action.op, path: .cloudCoordinates, ms: 0, target: label)
+        record.originalPoint = pt(planned)
+        let checkStart = Date()
+        let plannedHit = await withOverlayDodge(for: planned) { await Self.hitTestElementDetailedOffMain(at: planned) }
+        record.checkMs = LocalClickLayer.elapsedMs(since: checkStart)
+        let agreement = LocalClickPolicy.labelAgreement(target: label, hitTitle: plannedHit?.title, hitRole: plannedHit?.role)
+
+        if !experiment {
+            switch agreement {
+            case .agrees:
+                record.verdict = "matches"
+                pendingPointerCheck = record
+                return action
+            case .unknown:
+                record.verdict = "nothing to compare"
+                pendingPointerCheck = record
+                return action
+            case .contradicts:
+                break
+            }
+        }
+
         let nodes = axIDsRenumberedMidBatch ? [] : AccessibilityEngine.shared.cachedNodes()
         let lookup = await localLookup(
             command: LocalClickPrompt.spokenCommand(label: label, role: nil, near: nil),
@@ -4518,14 +4569,19 @@ public final class JarvisOrchestrator {
             excludedApps: excludedApps
         )
         var notes: [String] = []
-        let choice = await localChoice(lookup, target: label, nodes: nodes, notes: &notes)
-        var record = ClickPathRecord(op: action.op, path: .cloudCoordinates, ms: lookup.ms, localConfidence: lookup.listConfidence ?? lookup.shot?.confidence, target: label)
-        record.experiment = true
-        record.normalPath = .cloudCoordinates
-        record.normalMs = 0
-        record.normalTarget = "(\(Int(planned.x)),\(Int(planned.y)))"
+        if !experiment, let title = plannedHit?.title {
+            notes.append("under the point: \"\(LocalClickPrompt.clean(title, maxLength: 30))\"")
+        }
+        let choice = await localChoice(lookup, target: label, nodes: nodes, requireNameFit: !experiment, notes: &notes)
+        record.localConfidence = lookup.listConfidence ?? lookup.shot?.confidence
         record.localMs = lookup.ms
         record.phases = lookup.phases.joined(separator: ", ")
+        if experiment {
+            record.experiment = true
+            record.normalPath = .cloudCoordinates
+            record.normalMs = 0
+            record.normalTarget = pt(planned)
+        }
         let localPoint: CGPoint?
         var localRect: CGRect? = nil
         switch choice {
@@ -4541,42 +4597,52 @@ public final class JarvisOrchestrator {
             localPoint = nil
             record.localPath = ClickPath.none
         }
-        let plannedHit = await withOverlayDodge(for: planned) { await Self.hitTestElementDetailedOffMain(at: planned) }
         record.agree = LocalClickPolicy.agree(normalRect: plannedHit?.frame, normalPoint: planned, localRect: localRect, localPoint: localPoint)
-        guard let localPoint else {
-            record.localNote = (notes + ["used the planner's point"]).joined(separator: "; ")
-            ClickPathLog.shared.recordIfLocalLayerOn(record)
+        func keep(_ why: String) -> ActionStep {
+            record.verdict = experiment ? "experiment, kept" : "mismatch, kept"
+            record.localNote = (notes + [why]).joined(separator: "; ")
+            pendingPointerCheck = record
             return action
         }
-        record.localTarget = "(\(Int(localPoint.x)),\(Int(localPoint.y)))"
+        guard let localPoint else { return keep("local model not sure, kept the planner's point") }
+        record.localTarget = pt(localPoint)
+        if !experiment, record.agree == true {
+            return keep("local model found the same element")
+        }
         let modelPoint: CGPoint
         if let frame {
             guard frame.logicalBounds.contains(localPoint), let img = frame.toImagePoint(logicalPoint: localPoint) else {
-                record.localNote = (notes + ["outside the planner's screenshot, used the planner's point"]).joined(separator: "; ")
-                ClickPathLog.shared.recordIfLocalLayerOn(record)
-                return action
+                return keep("outside the planner's screenshot, kept the planner's point")
             }
             modelPoint = frame.toModelPoint(imagePoint: img, space: coordinateSpace)
         } else {
             modelPoint = localPoint
         }
         record.path = record.localPath ?? .localScreenshot
+        record.verdict = experiment ? "experiment, local point used" : "mismatch, corrected"
+        record.correctedPoint = pt(localPoint)
         record.localNote = (notes + ["clicked the local model's point"]).joined(separator: "; ")
-        ClickPathLog.shared.recordIfLocalLayerOn(record)
+        pendingPointerCheck = record
+        if !experiment {
+            AppState.shared.appendLog("Local click model: moved a click from \(pt(planned)) to \(pt(localPoint)) to match its label")
+        }
         return action.retargeted(op: action.op, x: Double(modelPoint.x), y: Double(modelPoint.y))
     }
 
-    /// The planner's own clicks (pixels or an element id), for the click log.
+    /// The planner's own clicks (pixels or an element id), for the click log, with the pointer check if
+    /// one ran for this step.
     fileprivate func recordCloudClickPath(action: ActionStep, rawAction: ActionStep, snappedNote: String?, failed: Bool, stepStart: Date) {
+        defer { pendingPointerCheck = nil }
         guard ["click", "double_click", "right_click", "ax_press"].contains(action.op) else { return }
-        ClickPathLog.shared.recordIfLocalLayerOn(ClickPathRecord(
-            op: action.op,
-            path: (action.op == "ax_press" || rawAction.id != nil) ? .accessibilityID : .cloudCoordinates,
-            ms: LocalClickLayer.elapsedMs(since: stepStart),
-            localNote: snappedNote,
-            target: action.label ?? action.target,
-            failed: failed
-        ))
+        var record = (pendingPointerCheck?.op == action.op ? pendingPointerCheck : nil)
+            ?? ClickPathRecord(op: action.op, path: (action.op == "ax_press" || rawAction.id != nil) ? .accessibilityID : .cloudCoordinates, ms: 0)
+        record.ms = LocalClickLayer.elapsedMs(since: stepStart)
+        record.failed = failed
+        record.target = record.target ?? action.label ?? action.target
+        if let snappedNote {
+            record.localNote = [record.localNote, snappedNote].compactMap { $0 }.joined(separator: "; ")
+        }
+        ClickPathLog.shared.recordIfLocalLayerOn(record)
     }
 
     // MARK: - Toggles that already show the requested state
@@ -5294,6 +5360,22 @@ public final class JarvisOrchestrator {
             }
         }
 
+        // Optional local click model: "type <words> in the <field> field" goes into that field, or to the
+        // planner when no field clearly matches (never typed literally into whatever has focus).
+        if !untrustedOrigin, !fromOpenSession, expansionDepth == 0, LocalClickLayer.isEnabled,
+           LocalFastCommands.typeIntoField(strippedRaw.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
+            let typed = await localTypeIntoField(
+                strippedRaw.trimmingCharacters(in: .whitespacesAndNewlines),
+                frontName: frontName,
+                frontBundle: frontBundle,
+                excludedApps: excludedApps,
+                privacyOn: privacyOn,
+                warmSnap: nil
+            )
+            if typed.handled == true { return ("", nil) }
+            if typed.handled == false { return (nil, typed.snap) }
+        }
+
         let typeSource = strippedRaw.lowercased().hasPrefix("type ")
             ? strippedRaw
             : raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5728,8 +5810,10 @@ public final class JarvisOrchestrator {
         // Wi-Fi"): one plain click from the accessibility list when the model is sure, before the planner.
         // Verbs other than click and tap need the wake word or a typed command, never open-mic speech.
         let isClickVerb = low.hasPrefix("click ") || low.hasPrefix("tap ")
+        let fastClick = LocalClickPolicy.isSimpleSingleAction(cleanedRaw)
+        let fastKey = !fromOpenSession && LocalFastCommands.mightBeKeyboardCommand(cleanedRaw)
         if !untrustedOrigin, expansionDepth == 0, !fromOpenSession || isClickVerb,
-           LocalClickLayer.isEnabled, LocalClickPolicy.isSimpleSingleAction(cleanedRaw),
+           LocalClickLayer.isEnabled, fastClick || fastKey,
            await LocalClickServer.shared.readyEndpoint() != nil {
             var warmSnap: DesktopContextSnapshot? = nil
             if let meta = warmPerceptionMeta,
@@ -5755,7 +5839,9 @@ public final class JarvisOrchestrator {
                 frontName: frontName,
                 frontBundle: frontBundle,
                 excludedApps: excludedApps,
-                privacyOn: privacyOn
+                privacyOn: privacyOn,
+                allowClick: fastClick,
+                allowKey: fastKey
             ) {
                 return ("", nil)
             }
@@ -5763,6 +5849,102 @@ public final class JarvisOrchestrator {
         }
 
         return (nil, nil)
+    }
+
+    /// Tier 0 with the optional local click model: "type <words> in the <field> field". The field must clearly
+    /// match (an exact or prefix accessibility match, or a sure list answer), the words are typed exactly as
+    /// said (the model never writes text), and SafetyGate must need no confirmation. Returns nil when the
+    /// command is not of that form, true when typed, false to send it to the planner.
+    private func localTypeIntoField(
+        _ command: String,
+        frontName: String,
+        frontBundle: String,
+        excludedApps: Set<String>,
+        privacyOn: Bool,
+        warmSnap: DesktopContextSnapshot?
+    ) async -> (handled: Bool?, snap: DesktopContextSnapshot?) {
+        guard let request = LocalFastCommands.typeIntoField(command) else { return (nil, nil) }
+        let started = Date()
+        guard await LocalClickServer.shared.readyEndpoint() != nil else {
+            await LocalClickServer.shared.prewarm()
+            return (false, nil)
+        }
+        let snap: DesktopContextSnapshot
+        if let warmSnap {
+            snap = warmSnap
+        } else {
+            snap = await Self.captureAXOffMain(maxElements: 80, excludedAppNames: excludedApps, privacyShieldEnabled: privacyOn)
+        }
+        func log(_ path: ClickPath, _ note: String, field: AXNodeSnapshot? = nil, confidence: Double? = nil) {
+            ClickPathLog.shared.recordIfLocalLayerOn(ClickPathRecord(
+                op: "tier0-type", path: path, ms: LocalClickLayer.elapsedMs(since: started),
+                localConfidence: confidence, localNote: note, target: field?.title ?? request.field
+            ))
+        }
+        let inputRoles: Set<String> = ["textfield", "textarea", "searchfield", "combobox"]
+        let fields = snap.elements.filter { inputRoles.contains(TargetResolver.normalizedRole($0.role)) && $0.isEnabled != false }
+        guard !fields.isEmpty else {
+            log(.none, "no text field on screen; sent to the planner")
+            return (false, snap)
+        }
+        var chosen: AXNodeSnapshot? = nil
+        var confidence: Double? = nil
+        if let match = TargetResolver.bestMatch(label: request.field, in: fields), match.ties == 0, match.score >= 70 {
+            chosen = match.node
+        } else if let pick = await LocalClickLayer.pickFromList(
+            command: "click the \(request.field) field",
+            elements: snap.elements,
+            allowedNodeIDs: Set(fields.map(\.id)),
+            minConfidence: LocalClickPolicy.fastPathMinConfidence,
+            serverWait: 1
+        ) {
+            confidence = pick.confidence
+            // The field's own name (or placeholder) must not say something else. It is compared like a
+            // named control, since here it is the field's label and not text the user typed.
+            if case .accept(let id) = pick.decision,
+               let node = fields.first(where: { $0.id == id }),
+               LocalClickPolicy.labelAgreement(target: request.field, hitTitle: node.title.isEmpty ? node.value : node.title, hitRole: "AXButton") != .contradicts {
+                chosen = node
+            }
+        }
+        guard let field = chosen else {
+            log(.none, "no field clearly matches \"\(request.field)\"; sent to the planner", confidence: confidence)
+            return (false, snap)
+        }
+        if InputInjector.shared.isSecureInputActive() {
+            return (false, snap)
+        }
+        let step = ActionStep(op: "ax_set_value", id: field.id, text: request.text)
+        guard SafetyGate.evaluateRisk(
+            for: step,
+            frontmostApp: frontName,
+            frontmostBundleID: frontBundle,
+            targetElementTitle: field.title,
+            excludedAppNames: excludedApps,
+            webTainted: sessionWebTainted,
+            allowedWebHosts: allowedWebHosts,
+            privacyShieldEnabled: privacyOn
+        ) == nil else {
+            log(.none, "needs a safety check; sent to the planner", field: field, confidence: confidence)
+            return (false, snap)
+        }
+        ScreenVisionEngine.shared.invalidateBufferedFrame()
+        let bgOnly = AppState.shared.backgroundModeEnabled
+        let fieldID = field.id
+        let text = request.text
+        let r = await Task.detached(priority: .high) {
+            AccessibilityEngine.shared.setValue(id: fieldID, value: text, backgroundOnly: bgOnly, privacyShieldEnabled: privacyOn, excludedAppNames: excludedApps)
+        }.value
+        guard r.ok else {
+            log(.none, "typing failed; sent to the planner", field: field, confidence: confidence)
+            return (false, snap)
+        }
+        if let pt = r.point { AppState.shared.moveAgentCursor(to: pt, clicked: true) }
+        noteTypedText(text)
+        let described = TargetResolver.describe(role: field.role, title: field.title, redactSecrets: privacyOn)
+        recordTier0SessionExchange(command: command, summary: "typed \(text.count) chars into \(described) (local click model)")
+        log(.localList, "typed into the field before the planner", field: field, confidence: confidence)
+        return (true, nil)
     }
 
     /// Tier 0 with the optional local click model: one plain click on an element of the accessibility list,
@@ -5775,7 +5957,9 @@ public final class JarvisOrchestrator {
         frontName: String,
         frontBundle: String,
         excludedApps: Set<String>,
-        privacyOn: Bool
+        privacyOn: Bool,
+        allowClick: Bool = true,
+        allowKey: Bool = false
     ) async -> Bool {
         let started = Date()
         guard await LocalClickServer.shared.readyEndpoint() != nil else {
@@ -5798,11 +5982,45 @@ public final class JarvisOrchestrator {
                 target: command
             ))
         }
-        guard case .accept(let nodeID) = pick.decision else {
+        if case .reject(let why) = pick.decision, why.hasPrefix("request failed") || why == "malformed answer" {
+            LocalGroundingReadiness.record(.failed)
+        }
+        // A keyboard command ("save the file"): one named shortcut, mapped for the frontmost app.
+        if allowKey, let parsed = LocalClickParser.parse(pick.answer), case .other(let text) = parsed.answer {
+            guard !parsed.hasMoreSteps, pick.confidence >= LocalClickPolicy.fastPathMinConfidence,
+                  let keys = LocalFastCommands.shortcut(forKeyAnswer: text, frontmostApp: frontName) else {
+                note("no safe shortcut for \(text.prefix(24))")
+                return false
+            }
+            let step = ActionStep(op: "hotkey", keys: keys)
+            guard SafetyGate.evaluateRisk(
+                for: step,
+                frontmostApp: frontName,
+                frontmostBundleID: frontBundle,
+                excludedAppNames: excludedApps,
+                webTainted: sessionWebTainted,
+                allowedWebHosts: allowedWebHosts,
+                privacyShieldEnabled: privacyOn
+            ) == nil else {
+                note("needs a safety check")
+                return false
+            }
+            await runTier0KeyAction { InputInjector.shared.pressHotkey(keys) }
+            LocalGroundingReadiness.record(.usable)
+            let combo = keys.joined(separator: "+")
+            recordTier0SessionExchange(command: command, summary: "pressed \(combo) (local click model)")
+            AppState.shared.appendLog("Local click model: pressed \(combo) for \"\(text)\" before the planner (confidence \(String(format: "%.2f", pick.confidence)))")
+            ClickPathLog.shared.recordIfLocalLayerOn(ClickPathRecord(
+                op: "tier0-key", path: .localList, ms: LocalClickLayer.elapsedMs(since: started),
+                localConfidence: pick.confidence, localNote: "\(text) -> \(combo), before the planner", target: command
+            ))
+            return true
+        }
+        guard allowClick, case .accept(let nodeID) = pick.decision else {
             switch pick.decision {
             case .look: note("not in the list")
             case .reject(let why): note(why)
-            case .accept: break
+            case .accept: note("a click, but the command is not a click")
             }
             return false
         }
@@ -5862,6 +6080,7 @@ public final class JarvisOrchestrator {
         if let p = res.point {
             AppState.shared.moveAgentCursor(to: p, clicked: true)
         }
+        LocalGroundingReadiness.record(.usable)
         let described = TargetResolver.describe(role: node.role, title: node.title, redactSecrets: privacyOn)
         recordTier0SessionExchange(command: command, summary: "pressed \(described) (local click model)")
         AppState.shared.appendLog("Local click model: pressed \(described) before the planner (confidence \(String(format: "%.2f", pick.confidence)), \(LocalClickLayer.elapsedMs(since: started)) ms)")
@@ -6175,7 +6394,7 @@ public final class JarvisOrchestrator {
                 )
                 let snapped = await orchestrator.snapNearMissClick(idResolved, frame: frame, coordinateSpace: coordinateSpace)
                 let stepStart = Date()
-                let action = await orchestrator.groundPointerClickIfExperiment(snapped.action, frame: frame, coordinateSpace: coordinateSpace)
+                let action = await orchestrator.reviewPointerClick(snapped.action, frame: frame, coordinateSpace: coordinateSpace)
                 guard !haltedForPostStream, !Task.isCancelled, orchestrator.isTaskStillCurrent(taskID) else {
                     break
                 }
@@ -6654,7 +6873,7 @@ public final class JarvisOrchestrator {
                 coordinateSpace: coordinateSpace
             )
             let snapped = await snapNearMissClick(idResolved, frame: frame, coordinateSpace: coordinateSpace)
-            let action = await groundPointerClickIfExperiment(snapped.action, frame: frame, coordinateSpace: coordinateSpace)
+            let action = await reviewPointerClick(snapped.action, frame: frame, coordinateSpace: coordinateSpace)
             if !isTaskStillCurrent(taskID) { break }
 
             if (action.op == "type_text" || action.op == "ax_set_value" || action.op == "replace_selection") && InputInjector.shared.isSecureInputActive() {

@@ -510,6 +510,7 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
 
     public func showCommandBar(preferredPreviousApp: NSRunningApplication? = nil) {
         let appState = AppState.shared
+        LocalClickServer.prewarmIfEnabled()
         // Remember whatever app the user was working in BEFORE taking keyboard focus to type.
         if let preferredPreviousApp {
             previousApp = preferredPreviousApp
