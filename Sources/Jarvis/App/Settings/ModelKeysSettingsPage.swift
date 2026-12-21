@@ -381,6 +381,12 @@ struct ModelKeysSettingsPage: View {
                 isOn: $appState.useSpeculativeTriageOverlap,
                 entry: SettingsIndex.speculativeOverlap
             )
+            SettingsToggle(
+                title: "Trim long accessibility lists",
+                detail: "Sends the controls that matter to the command, not every one on screen. The focused one and any you name always go.",
+                isOn: $appState.trimAccessibilityList,
+                entry: SettingsIndex.trimAccessibilityList
+            )
             if appState.providerChoice == .openAI {
                 SettingsToggle(
                     title: "OpenAI fast mode",
@@ -432,6 +438,18 @@ struct ModelKeysSettingsPage: View {
                 detail: "Sends a screenshot with each step, not only in browsers and chat apps. Off uses fewer image tokens.",
                 isOn: $appState.screenshotEveryTurn,
                 entry: SettingsIndex.screenshotEveryTurn
+            )
+            SettingsToggle(
+                title: "Skip the screenshot when opening a site or app",
+                detail: "\"Open YouTube and ...\" starts without a picture of the screen it is about to leave. The next step sees the opened page.",
+                isOn: $appState.skipNavigationScreenshot,
+                entry: SettingsIndex.skipNavigationScreenshot
+            )
+            SettingsToggle(
+                title: "Drop earlier commands' screenshots",
+                detail: "A new command sends only its own screenshots. What earlier commands said and did stays in the conversation.",
+                isOn: $appState.dropEarlierCommandScreenshots,
+                entry: SettingsIndex.dropEarlierCommandScreenshots
             )
             SettingsToggle(
                 title: "High-resolution screenshots",

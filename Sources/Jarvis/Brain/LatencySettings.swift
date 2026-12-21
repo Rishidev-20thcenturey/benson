@@ -22,7 +22,7 @@ public enum LatencySettings {
     public static var trimAccessibilityList: Bool { bool(trimAccessibilityListKey, default: true) }
 }
 
-/// Toggles for the rules above. The Settings window does not show them yet; see the report for where the rows go.
+/// Toggles for the rules above, shown in Settings > Model & Keys > Show advanced (Speed and Screenshots).
 public extension AppState {
     private func latencyBool(_ key: String, default fallback: Bool) -> Bool {
         LatencySettings.bool(key, default: fallback)

@@ -92,6 +92,22 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertFalse(SettingsIndex.apiKey.isAdvanced)
     }
 
+    func testLatencySettingsAreSearchableNextToScreenshotOnEveryTurn() {
+        let latency = [
+            SettingsIndex.skipNavigationScreenshot,
+            SettingsIndex.dropEarlierCommandScreenshots,
+            SettingsIndex.trimAccessibilityList,
+        ]
+        for entry in latency {
+            XCTAssertEqual(entry.page, SettingsIndex.screenshotEveryTurn.page, entry.title)
+            XCTAssertTrue(entry.isAdvanced, entry.title)
+            XCTAssertTrue(SettingsIndex.all.contains(entry), entry.title)
+        }
+        XCTAssertEqual(SettingsSearch.results(for: "skip the screenshot").first, SettingsIndex.skipNavigationScreenshot)
+        XCTAssertTrue(SettingsSearch.results(for: "earlier screenshots").contains(SettingsIndex.dropEarlierCommandScreenshots))
+        XCTAssertTrue(SettingsSearch.results(for: "accessibility").contains(SettingsIndex.trimAccessibilityList))
+    }
+
     // MARK: - Navigator
 
     @MainActor

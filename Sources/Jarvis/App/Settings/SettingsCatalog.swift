@@ -134,9 +134,12 @@ public enum SettingsIndex {
     public static let speculativeOverlap = entry("model.speculativeOverlap", "Speculative open-mic overlap", .modelAndKeys, ["latency", "faster", "stream"], advanced: true)
     public static let openAIFastMode = entry("model.openAIFastMode", "OpenAI fast mode", .modelAndKeys, ["service tier", "openai"], advanced: true)
     public static let openAIWebSocket = entry("model.openAIWebSocket", "OpenAI WebSocket mode", .modelAndKeys, ["persistent connection", "openai"], advanced: true)
+    public static let trimAccessibilityList = entry("model.trimAccessibilityList", "Trim long accessibility lists", .modelAndKeys, ["accessibility", "elements", "controls", "faster", "tokens", "latency"], advanced: true)
     public static let cropToActiveWindow = entry("model.cropToActiveWindow", "Crop screenshots to the active window", .modelAndKeys, ["vision", "tokens", "cheaper", "screenshot"], advanced: true)
     public static let screenshotHistory = entry("model.screenshotHistory", "Screenshots kept in context", .modelAndKeys, ["history", "context", "turns", "screenshot"], advanced: true)
     public static let screenshotEveryTurn = entry("model.screenshotEveryTurn", "Screenshot on every turn", .modelAndKeys, ["screenshot", "image tokens"], advanced: true)
+    public static let skipNavigationScreenshot = entry("model.skipNavigationScreenshot", "Skip the screenshot when opening a site or app", .modelAndKeys, ["screenshot", "open", "navigation", "first turn", "faster", "latency"], advanced: true)
+    public static let dropEarlierCommandScreenshots = entry("model.dropEarlierScreenshots", "Drop earlier commands' screenshots", .modelAndKeys, ["screenshot", "history", "context", "image tokens", "cache", "faster"], advanced: true)
     public static let highResScreenshots = entry("model.highResScreenshots", "High-resolution screenshots", .modelAndKeys, ["screenshot", "native resolution", "sharper"], advanced: true)
     public static let openAITerra = entry("model.openAITerra", "OpenAI: GPT-6.1 Terra for screenshots", .modelAndKeys, ["openai", "vision", "terra"], advanced: true)
     public static let numberedMarks = entry("model.numberedMarks", "Numbered marks for custom models", .modelAndKeys, ["set of marks", "labels", "custom model", "click by number"], advanced: true)
@@ -198,8 +201,9 @@ public enum SettingsIndex {
         rememberMacAudio,
 
         provider, apiKey, openRouterModel, effort, customEndpoint, exactEffort, autoBoostEffort,
-        deepEscalation, speculativeOverlap, openAIFastMode, openAIWebSocket, cropToActiveWindow,
-        screenshotHistory, screenshotEveryTurn, highResScreenshots, openAITerra, numberedMarks,
+        deepEscalation, speculativeOverlap, trimAccessibilityList, openAIFastMode, openAIWebSocket,
+        cropToActiveWindow, screenshotHistory, screenshotEveryTurn, skipNavigationScreenshot,
+        dropEarlierCommandScreenshots, highResScreenshots, openAITerra, numberedMarks,
         checkFinishedTasks, doubleCheck, snapNearMissClicks, serverWebSearch, helperKeys,
 
         micPermission, accessibilityPermission, screenRecordingPermission, speechPermission,

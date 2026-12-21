@@ -1093,13 +1093,25 @@ public final class JarvisOrchestrator {
         let draftNavTarget: SpeculativeTarget? = (LatencySettings.skipNavigationScreenshot && !draftForcedVision)
             ? ScreenshotPolicy.navigationTarget(forFirstTurnCommand: trimmed)
             : nil
-        let useVision = draftNavTarget == nil && ScreenshotPolicy.turnWantsScreenshot(
+        let draftWantsVision = draftNavTarget == nil && ScreenshotPolicy.turnWantsScreenshot(
             pureNonVisual: pureNonVisual,
             everyTurn: AppState.shared.screenshotEveryTurn,
             appIsVisual: appIsVisual,
             forced: draftForcedVision
         )
         let forceDeep = shouldStartWithDeep(command: trimmed)
+        // Same rule as the command pipeline: with the local click model ready, a first step that presses a
+        // control the accessibility list names goes without a screenshot (checked once the list is captured).
+        let draftLocalTarget: String? = draftWantsVision
+            ? ScreenshotPolicy.localGroundingTarget(
+                command: trimmed,
+                turn: 1,
+                localGroundingReady: LocalGroundingReadiness.isReady,
+                forced: draftForcedVision || forceDeep,
+                recovering: false
+            )
+            : nil
+        let useVision = draftWantsVision && draftLocalTarget == nil
         let rawMessagesSnapshot = sessionMessages
         // Same history the command pipeline will send: expired or earlier-command screenshots dropped.
         let draftDroppedImages = Self.earlierCommandImageCount(in: rawMessagesSnapshot)
@@ -1220,7 +1232,14 @@ public final class JarvisOrchestrator {
             let navTargetOnScreen = draftNavTarget.map {
                 ScreenshotPolicy.navigationTargetAlreadyOnScreen($0, frontAppName: desktop.appName, windowTitle: desktop.windowTitle)
             } ?? false
-            if frame == nil && !pureNonVisual && (desktop.isVisuallyOpaque || navTargetOnScreen) {
+            let localTargetUnlisted = draftLocalTarget.map {
+                !ScreenshotPolicy.keepsLocalGroundingSkip(
+                    target: $0,
+                    labels: desktop.elements.map { $0.title.isEmpty ? ($0.value ?? "") : $0.title },
+                    isVisuallyOpaque: desktop.isVisuallyOpaque
+                )
+            } ?? false
+            if frame == nil && !pureNonVisual && (desktop.isVisuallyOpaque || navTargetOnScreen || localTargetUnlisted) {
                 frame = await Self.captureFrameIfNeeded(
                     true,
                     preferActiveWindow: preferWindowCrop,
@@ -1308,7 +1327,9 @@ public final class JarvisOrchestrator {
                 perceptionMs: Int(((ProcessInfo.processInfo.systemUptime - perceptionStartUptime) * 1000).rounded()),
                 captureMs: frame?.captureMs,
                 base64Ms: frame == nil ? nil : base64Ms,
-                screenshotSkipped: (frame == nil && draftNavTarget != nil) ? ScreenshotPolicy.navigationSkipReason : nil,
+                screenshotSkipped: frame != nil ? nil
+                    : draftNavTarget != nil ? ScreenshotPolicy.navigationSkipReason
+                    : draftLocalTarget.map { ScreenshotPolicy.localGroundingSkipReason(target: $0) },
                 droppedHistoryImages: draftDroppedImages > 0 ? draftDroppedImages : nil,
                 speculative: true,
                 axShown: LatencySettings.trimAccessibilityList
@@ -2313,6 +2334,7 @@ public final class JarvisOrchestrator {
 
         // "Open YouTube and search for X and ...": go straight to the site's search results instead of
         // typing into the page; the planner continues from the results.
+        var draftSupersededByNavigation = false
         if !untrustedOrigin, let search = PageLoadPolicy.siteSearch(in: command) {
             let step = ActionStep(op: "open_url", url: search.url.absoluteString)
             let front = NSWorkspace.shared.frontmostApplication
@@ -2336,6 +2358,9 @@ public final class JarvisOrchestrator {
                     return
                 }
                 if res.ok {
+                    // A speculative draft was planned against the page that was just left: drop it.
+                    cancelDraftIfUnused()
+                    draftSupersededByNavigation = true
                     if let host = search.url.host?.lowercased() { allowedWebHosts.insert(host) }
                     sessionWebTainted = true
                     lastNavigationAt = Date()
@@ -2446,7 +2471,7 @@ public final class JarvisOrchestrator {
             var preActionHash = ScreenVisionEngine.shared.currentRingHash()
 
             var promotedDraftOutcome: SpeculativeDraftOutcome? = nil
-            if turn == 1, let draft = matchingDraft {
+            if turn == 1, !draftSupersededByNavigation, let draft = matchingDraft {
                 if draft.coordinateSpace != route.coordinateSpace
                     || ScreenHistoryPolicy.shouldAutoAttachFilmstripOnTurn1(command: command) {
                     draft.bridge.cancel()
@@ -2856,12 +2881,31 @@ public final class JarvisOrchestrator {
                     && !forceScreenshot && explicitZoom == nil && requestedFilmstripSeconds == nil && preOpenedNote == nil)
                     ? ScreenshotPolicy.navigationTarget(forFirstTurnCommand: command)
                     : nil
-                let preVision = navigationTarget == nil && ScreenshotPolicy.turnWantsScreenshot(
+                let baseWantsVision = navigationTarget == nil && ScreenshotPolicy.turnWantsScreenshot(
                     pureNonVisual: pureNonVisual,
                     everyTurn: state.screenshotEveryTurn,
                     appIsVisual: appIsVisual,
                     forced: explicitZoom != nil || requestedFilmstripSeconds != nil || forceScreenshot
                 )
+                // With the local click model ready, "click Subscribe and then ..." can start without a screenshot
+                // when the accessibility list names Subscribe (checked once it is captured, below).
+                let localGroundingTarget: String? = (baseWantsVision && explicitZoom == nil
+                    && requestedFilmstripSeconds == nil && preOpenedNote == nil)
+                    ? ScreenshotPolicy.localGroundingTarget(
+                        command: command,
+                        turn: turn,
+                        localGroundingReady: LocalGroundingReadiness.isReady,
+                        forced: forceScreenshot || forceDeep,
+                        recovering: deepWasRecoveryEscalation || lastClickROIUnchanged || boostTurnsRemaining > 0
+                            || IdleTurnPolicy.countsAsStuck(
+                                repetitionRecovery: needsRepetitionRecovery,
+                                observeStall: isObserveStallRecovery,
+                                unchangedStreak: unchangedScreenStreak,
+                                consecutiveFailedTurns: consecutiveFailedTurns
+                            )
+                    )
+                    : nil
+                let preVision = baseWantsVision && localGroundingTarget == nil
                 let axCap = (preVision || turn >= 2) ? 64 : 90
                 let retryMarkerPt: CGPoint? = (unchangedScreenStreak >= 1 || lastClickROIUnchanged) ? lastClickGlobalPoint : nil
                 // Use crisp 1:1 Retina crop ONLY on explicit `zoom` or Turn-1 cursor `"this"` queries
@@ -2905,7 +2949,7 @@ public final class JarvisOrchestrator {
 
                 // Wait briefly for macOS smooth-scroll momentum to settle right after live scrolling
                 // (only on visual Turn 1, never delaying Tier-0 local commands like repeated "scroll down"!).
-                if turn == 1 && shouldSettleScroll && preVision {
+                if turn == 1 && shouldSettleScroll && (preVision || localGroundingTarget != nil) {
                     let settleWin = await Self.focusedWindowHintOffMain(for: frontPID)?.frame
                     ScreenVisionEngine.shared.invalidateBufferedFrame()
                     await ScreenVisionEngine.shared.waitForScrollSettle(
@@ -2981,6 +3025,7 @@ public final class JarvisOrchestrator {
                         }()
                         let visionOK = !preVision || warm.frame != nil
                         if navigationTarget == nil,
+                           localGroundingTarget == nil,
                            warm.preferWindowCrop == effectivePreferWindowCrop,
                            warm.maxWidth >= shotMaxWidth,
                            retinaMatches,
@@ -3130,7 +3175,19 @@ public final class JarvisOrchestrator {
                     let navTargetOnScreen = navigationTarget.map {
                         ScreenshotPolicy.navigationTargetAlreadyOnScreen($0, frontAppName: desktop.appName, windowTitle: desktop.windowTitle)
                     } ?? false
-                    if captured == nil && !pureNonVisual && (desktop.isVisuallyOpaque || forceScreenshot || explicitZoom != nil || navTargetOnScreen) {
+                    let localTargetUnlisted = localGroundingTarget.map {
+                        !ScreenshotPolicy.keepsLocalGroundingSkip(
+                            target: $0,
+                            labels: desktop.elements.map { $0.title.isEmpty ? ($0.value ?? "") : $0.title },
+                            isVisuallyOpaque: desktop.isVisuallyOpaque
+                        )
+                    } ?? false
+                    if let target = localGroundingTarget {
+                        state.appendLog(localTargetUnlisted
+                            ? "Local click model ready, but the accessibility list does not name \"\(target)\" once: screenshot kept"
+                            : "No screenshot on turn 1: \(ScreenshotPolicy.localGroundingSkipReason(target: target))")
+                    }
+                    if captured == nil && !pureNonVisual && (desktop.isVisuallyOpaque || forceScreenshot || explicitZoom != nil || navTargetOnScreen || localTargetUnlisted) {
                         captured = await Self.captureFrameIfNeeded(
                             true,
                             preferActiveWindow: effectivePreferWindowCrop,
@@ -3431,7 +3488,9 @@ public final class JarvisOrchestrator {
                         captureMs: (encodedB64 != nil && !capturedHasWarmFrame && !skipDuplicateImage) ? frame?.captureMs : nil,
                         jpegEncodeMs: encodedB64 != nil ? shotEncodeMs : nil,
                         base64Ms: encodedB64 != nil ? base64Ms : nil,
-                        screenshotSkipped: (navigationTarget != nil && frame == nil) ? ScreenshotPolicy.navigationSkipReason : nil,
+                        screenshotSkipped: frame != nil ? nil
+                            : navigationTarget != nil ? ScreenshotPolicy.navigationSkipReason
+                            : localGroundingTarget.map { ScreenshotPolicy.localGroundingSkipReason(target: $0) },
                         droppedHistoryImages: (turn == 1 && droppedHistoryImages > 0) ? droppedHistoryImages : nil,
                         warm: capturedHasWarmAXAndCDP ? true : nil,
                         axShown: LatencySettings.trimAccessibilityList
