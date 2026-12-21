@@ -337,7 +337,7 @@ public enum DiagnosticsReport {
             ("push to talk", state.pushToTalkTrigger.rawValue),
             ("abort hotkey", state.abortHotkey.rawValue),
             ("command bar hotkey", state.notchBarHotkey.rawValue),
-            ("pill placement", state.statusPillPlacement.rawValue),
+            ("top bar", state.topBarPositions.diagnosticsSummary),
             ("privacy shield", onOff(state.enablePrivacyShield)),
             ("confirm risky actions", onOff(state.requireVoiceConfirmation)),
             ("background mode", onOff(state.backgroundModeEnabled)),

@@ -427,7 +427,11 @@ final class RestingTypeBarController {
         let pillNotchTop = pillScreen.flatMap { frame in NSScreen.screens.first(where: { $0.frame == frame }) }?
             .safeAreaInsets.top ?? 0
         let slot = pillScreen.map {
-            RestingTypeBarLayout.pillSlotFrame(placement: appState.statusPillPlacement, screenFrame: $0, notchTop: pillNotchTop)
+            RestingTypeBarLayout.pillSlotFrame(
+                placement: appState.topBarPositions.fallback.legacyPlacement ?? .topCenter,
+                screenFrame: $0,
+                notchTop: pillNotchTop
+            )
         }
         return RestingTypeBarPolicy.Inputs(
             isEnabled: RestingTypeBarSettings.isEnabled(),

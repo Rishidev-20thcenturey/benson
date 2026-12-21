@@ -80,16 +80,18 @@ struct GeneralSettingsPage: View {
             }
 
             Section("Top bar") {
-                Picker(selection: $appState.statusPillPlacement) {
-                    ForEach(StatusPillPlacement.allCases) { placement in
-                        Text(placement.displayName).tag(placement)
+                SettingsRow(
+                    title: "Position",
+                    detail: "Drag the bar to put it anywhere. Right-click it to move it back.",
+                    entry: SettingsIndex.topBarPosition
+                ) {
+                    SettingsStatusBadge(text: topBarPositionSummary, tint: .secondary)
+                        .accessibilityLabel("Top bar position: \(topBarPositionSummary)")
+                    Button("Move to Top Center") {
+                        StatusPillController.shared.moveToTopCenter()
                     }
-                } label: {
-                    SettingLabel(title: "Position", detail: "You can also drag the bar along the top edge.")
+                    .disabled(appState.topBarPositions.isTopCenterEverywhere)
                 }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("Top bar position")
-                .settingAnchor(SettingsIndex.topBarPosition)
             }
 
             Section("Updates") {
@@ -215,6 +217,10 @@ struct GeneralSettingsPage: View {
 
     @EnvironmentObject private var navigator: SettingsNavigator
     private var navigatorExpanded: Bool { navigator.isAdvancedExpanded(.general) }
+
+    private var topBarPositionSummary: String {
+        appState.topBarPositions.summary(forDisplay: StatusPillController.shared.currentDisplayKey)
+    }
 
     private var versionString: String {
         let info = Bundle.main.infoDictionary
