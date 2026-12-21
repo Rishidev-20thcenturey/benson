@@ -516,6 +516,7 @@ public final class AnthropicClient: JarvisLLMClient, @unchecked Sendable {
                 return
             }
 
+            if eventType == "message_start" { trace.noteUpstream(in: event) }
             switch eventType {
             case "message_start":
                 if let message = event["message"] as? [String: Any],

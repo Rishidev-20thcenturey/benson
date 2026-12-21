@@ -342,6 +342,7 @@ public final class CustomOpenAIClient: JarvisLLMClient, @unchecked Sendable {
             if let streamErr = Self.parseStreamError(from: root, secretKey: payload.apiKey) {
                 throw streamErr
             }
+            activeTrace.noteUpstream(in: root)
 
             if let u = Self.parseUsage(from: root, modelID: payload.modelID, isLocalEndpoint: isLocal, endpointURL: endpointURL) {
                 usage = u

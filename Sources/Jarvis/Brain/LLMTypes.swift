@@ -1390,11 +1390,13 @@ public final class ChunkedHTTPStream: NSObject, URLSessionDataDelegate, @uncheck
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let taskID = task.taskIdentifier
-        let bridge = mapLock.withLock { bridges.removeValue(forKey: taskID) }
+        let (bridge, traceWaiting) = mapLock.withLock { (bridges.removeValue(forKey: taskID), traces[taskID] != nil) }
         // Metrics normally arrive first; drop a trace whose metrics never come so the map cannot grow.
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self else { return }
-            _ = self.mapLock.withLock { self.traces.removeValue(forKey: taskID) }
+        if traceWaiting {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
+                _ = self.mapLock.withLock { self.traces.removeValue(forKey: taskID) }
+            }
         }
         guard let bridge else { return }
         let (respCont, streamCont): (

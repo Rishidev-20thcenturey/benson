@@ -89,7 +89,8 @@ def request_report(reqs):
     print(f"Model requests (llm-requests.jsonl): {len(reqs)}, {len(reqs) - len(used)} failed or cancelled")
     groups = defaultdict(list)
     for r in reqs:
-        groups[(r.get("provider", "?"), r.get("model", "?"))].append(r)
+        via = f" via {r['upstream']}" if r.get("upstream") else ""
+        groups[(r.get("provider", "?") + via, r.get("model", "?"))].append(r)
     for (provider, model), rs in sorted(groups.items(), key=lambda kv: -len(kv[1])):
         ok = [r for r in rs if not r.get("error")]
         print(f"\n{provider} {model}: {len(rs)} request{'' if len(rs) == 1 else 's'}")

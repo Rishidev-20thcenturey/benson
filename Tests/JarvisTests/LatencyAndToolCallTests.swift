@@ -188,6 +188,8 @@ final class LatencyAndToolCallTests: XCTestCase {
         clock.t = 101.250; trace.markFirstAction()
         trace.setUsage(LLMTokenUsage(inputTokens: 1240, cachedReadTokens: 3100, outputTokens: 85, estimatedUSD: 0))
         trace.setToolCall(.valid)
+        trace.noteUpstream(in: ["provider": "Amazon Bedrock"])
+        trace.noteUpstream(in: ["provider": "Google"])
         clock.t = 101.600
         let log = LLMLatencyLog()
         let rec = trace.finish(log: log)
@@ -206,7 +208,8 @@ final class LatencyAndToolCallTests: XCTestCase {
         XCTAssertEqual(log.recent().count, 1)
 
         let line = LLMLatencyLog.breakdownLine(rec)
-        XCTAssertTrue(line.hasPrefix("Latency turn 1, OpenRouter anthropic/claude-haiku-5.5: "), line)
+        XCTAssertEqual(rec.upstream, "Amazon Bedrock")
+        XCTAssertTrue(line.hasPrefix("Latency turn 1, OpenRouter anthropic/claude-haiku-5.5 via Amazon Bedrock: "), line)
         XCTAssertTrue(line.contains("prep 310 ms (screenshot 180 ms, encode 22 ms, AX 40 of 64)"), line)
         XCTAssertTrue(line.contains("body 212 KB (1 image, 188 KB)"), line)
         XCTAssertTrue(line.contains("first event 646 ms"), line)

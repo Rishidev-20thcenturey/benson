@@ -695,6 +695,17 @@ public final class JarvisOrchestrator {
         }
     }
 
+    /// TCP + TLS warm-up for the model endpoint only (no speech-to-text or triage warm-ups).
+    private static func prewarmModelConnection(_ route: ProviderRoute) {
+        if route.usesAnthropicClient {
+            AnthropicClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
+        } else if route.label == "OpenAI" {
+            OpenAIClient.shared.prewarmConnection()
+        } else {
+            CustomOpenAIClient.shared.prewarmConnection(rawBaseURL: route.customBaseURL)
+        }
+    }
+
     // MARK: - Option 1: Live Streaming Dictation Fast-Path ($0, types words live AS you speak!)
 
     /// Validate safety and (if a target input box like "chat" or "search" was named) focus it immediately
@@ -2176,6 +2187,10 @@ public final class JarvisOrchestrator {
             }
             return
         }
+
+        // Typed and model-written commands had no speech onset to warm the connection: open it now, while
+        // perception runs (throttled per host, so a voice turn that already warmed it sends nothing).
+        Self.prewarmModelConnection(route)
 
         // TTL-aware pruning of expired cached screenshots before Turn 1 (keeps prompt text intact).
         if let lastCall = lastLLMCallAt,

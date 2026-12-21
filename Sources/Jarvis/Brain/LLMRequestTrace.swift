@@ -71,6 +71,9 @@ public struct LLMRequestRecord: Codable, Equatable, Sendable {
     public var at: Date
     /// "Anthropic", "OpenRouter", "Local" or the endpoint host.
     public var provider: String
+    /// The upstream provider a router reported serving the request (OpenRouter: "Anthropic",
+    /// "Amazon Bedrock", "Google"), when the response names one.
+    public var upstream: String?
     /// "messages" (Anthropic Messages API) or "chat" (OpenAI-compatible Chat Completions).
     public var api: String
     public var model: String
@@ -128,7 +131,7 @@ public struct LLMRequestRecord: Codable, Equatable, Sendable {
     public var startUptime: Double = 0
 
     enum CodingKeys: String, CodingKey {
-        case at, provider, api, model, streaming, attempt, status, sinceSpeechEndMs
+        case at, provider, upstream, api, model, streaming, attempt, status, sinceSpeechEndMs
         case buildMs, bodyBytes, imageBytes, imageCount, messageCount
         case connection, httpProtocol, dnsMs, connectMs, tlsMs, uploadMs, serverWaitMs
         case sentMs, headersMs, firstEventMs, firstDeltaMs, firstActionMs, totalMs
@@ -280,6 +283,16 @@ public final class LLMRequestTrace: @unchecked Sendable {
             st.record.cachedReadTokens = usage.cachedReadTokens
             st.record.cacheWriteTokens = usage.cacheWriteTokens
             st.record.outputTokens = usage.outputTokens
+        }
+    }
+
+    /// Records the upstream provider named in a streamed event or response body (first one wins).
+    public func noteUpstream(in root: [String: Any]) {
+        let name = (root["provider"] as? String) ?? ((root["message"] as? [String: Any])?["provider"] as? String)
+        guard let name, !name.isEmpty else { return }
+        let trimmed = String(name.prefix(40))
+        state.withLock { st in
+            if st.record.upstream == nil { st.record.upstream = trimmed }
         }
     }
 
@@ -458,6 +471,7 @@ public final class LLMLatencyLog: @unchecked Sendable {
         if let turn = r.perception?.turn { head += " turn \(turn)" }
         if r.perception?.speculative == true { head += " (early draft)" }
         head += ", \(r.provider) \(r.model)"
+        if let upstream = r.upstream, upstream.lowercased() != r.provider.lowercased() { head += " via \(upstream)" }
         if r.attempt > 1 { head += " try \(r.attempt)" }
 
         var parts: [String] = []
