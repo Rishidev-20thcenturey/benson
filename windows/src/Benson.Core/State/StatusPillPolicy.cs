@@ -311,22 +311,28 @@ public static class StatusPillPolicy
 
             var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (words.Length is >= 1 and <= 2 && KnownPillTargetLabels.TryGetValue(rest, out var known))
-                return SanitizedPillTarget(known);
+                return SanitizedPillTarget(HostLabel(known));
 
             // Multi-step command starting with "<prefix> <known target> and/then/to ..."
             if (words.Length >= 3)
             {
                 var twoWord = $"{words[0]} {words[1]}";
                 if (KnownPillTargetLabels.TryGetValue(twoWord, out var known2))
-                    return SanitizedPillTarget(known2);
+                    return SanitizedPillTarget(HostLabel(known2));
                 if (KnownPillTargetLabels.TryGetValue(words[0], out var known1) &&
                     words[1] is "and" or "then" or "to" or "for")
-                    return SanitizedPillTarget(known1);
+                    return SanitizedPillTarget(HostLabel(known1));
             }
         }
 
         return null;
     }
+
+    // The shared label table names the Windows terminal; on Linux the same words open the desktop's terminal.
+    private static string HostLabel(string label) =>
+        HostPlatform.IsLinux && string.Equals(label, "Windows Terminal", StringComparison.Ordinal)
+            ? HostPlatform.TerminalAppName
+            : label;
 
     /// <summary>
     /// True when the compact Undo chip should own the pill instead of the full orb/status bar.

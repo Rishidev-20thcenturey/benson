@@ -45,6 +45,7 @@
   - OS-layer **SafetyGate** hard-blocks credential/DPAPI/SAM/SSH/AWS/self-tampering commands and UAC dialogs, confirms destructive actions (voice or button, 15s timeout, session allowlist), and includes instant controls (move mouse to pause, `"STOP"`, `Alt + Esc`, or `Esc × 2` when active).
 - **OS-layer controls & roadmap:** Move your mouse to pause with a **Resume** button, say **"sleep"** to end the open-mic window early, or stop immediately via **"stop"**, `Alt + Esc`, or `Esc × 2`. Dedicated local GUI models and real-time modes are on the roadmap.
 - **Built-in MCP server (`Benson.exe --mcp`):** Drive Windows safely over JSON-RPC 2.0 stdio (`2024-11-05`, `benson-windows`) from Claude Code, Cursor, or Codex using `benson_*` tools (legacy `jarvis_*` aliases remain accepted).
+- **One-shot runs (`Benson.exe --run "<task>" [--max-turns N] [--json]`):** Carry out one instruction with the normal agent loop and no UI, with the key and model from `BENSON_API_KEY`, `BENSON_PROVIDER` and `BENSON_MODEL`. Confirmations are declined, and a JSON summary (status, turns, actions, time, cost) is printed. Shared with the Linux app; see the [Linux README](../linux/README.md#one-shot-runs---run) for the details.
 
 ## Keyboard Shortcuts (Windows)
 
@@ -79,7 +80,7 @@ dotnet run --project src/Benson.Windows/Benson.Windows.csproj -- --voice-regress
 
 ## Architecture
 
-- `src/Benson.Core` (`net9.0`): Cross-platform core: Earlybird-29M SIMD streaming decoder, Wake/STT controller, shared voice lexicon & regression harness, Privacy Shield, SafetyGate, Anthropic/OpenAI/OpenRouter/Custom/Jev/Gemini Decision clients, API key validator, SSE streaming action scanner, SSRF-hardened web search, 30-turn orchestrator, Tier-0 local commands, local scheduler, ActionJournal, memory store, watcher, Guide Mode, and MCP server.
+- `src/Benson.Core` (`net9.0`): Cross-platform core shared with the Linux app in [`../linux`](../linux/): Earlybird-29M SIMD streaming decoder, Wake/STT controller, shared voice lexicon & regression harness, Privacy Shield, SafetyGate, Anthropic/OpenAI/OpenRouter/Custom/Jev/Gemini Decision clients, API key validator, SSE streaming action scanner, SSRF-hardened web search, 30-turn orchestrator, Tier-0 local commands, local scheduler, ActionJournal, memory store, watcher, Guide Mode, and MCP server.
 - `src/Benson.Windows` (`net9.0-windows10.0.19041.0`): Native Windows backend & programmatic WPF UI: Win32 P/Invoke, Credential Manager, UI Automation, UIA + CDP window text reader, `SendInput` + `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks, dynamic-FPS screen capture + `Windows.Media.Ocr` + WASAPI loopback audio ear, screen recorder, PowerShell/CDP/UIA browser tools, WASAPI capture & input device management, `sherpa-onnx` Parakeet + Silero VAD, Darian/OneCore/SAPI TTS, and all floating overlays.
 - `src/Benson.Tests` (`net9.0`): NUnit test suite covering security, privacy redaction, LLM clients, OpenRouter catalog, API key validation, streaming scanners, Earlybird-29M real-weight smoke test, STT accuracy helpers, voice regression & golden vectors, wake word & voice parsers, vision math, browser helpers, orchestrator logic, and MCP protocol.
 

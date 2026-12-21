@@ -858,7 +858,7 @@ public static class OrchestratorHelpers
 
         if (turn == 1)
         {
-            var meta = $"OS: Windows | DATE: {DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} | SCREEN: {(int)screenSize.Width}x{(int)screenSize.Height} | DEFAULT BROWSER: {defaultBrowser} | SHELL/SCRIPTS: {shellAllowed.ToString().ToLowerInvariant()} | BACKGROUND MODE: {(backgroundMode ? "ON" : "OFF")} | PRIVACY SHIELD: {(privacyEnabled ? "ON" : "OFF")}";
+            var meta = $"OS: {HostPlatform.OsName} | DATE: {DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} | SCREEN: {(int)screenSize.Width}x{(int)screenSize.Height} | DEFAULT BROWSER: {defaultBrowser} | SHELL/SCRIPTS: {shellAllowed.ToString().ToLowerInvariant()} | BACKGROUND MODE: {(backgroundMode ? "ON" : "OFF")} | PRIVACY SHIELD: {(privacyEnabled ? "ON" : "OFF")}";
             if (!string.IsNullOrEmpty(cursorPart)) meta += $" | {cursorPart}";
             parts.Add(meta);
             if (!string.IsNullOrWhiteSpace(memorySnippet))

@@ -1,4 +1,5 @@
 using Benson.Core.Audio;
+using Benson.Core.Headless;
 using Benson.Core.MCP;
 using Benson.Core.State;
 using Benson.Windows.Hands;
@@ -27,6 +28,11 @@ public static class Program
         if (args.Contains("--mcp", StringComparer.Ordinal))
         {
             return RunMcpServer();
+        }
+
+        if (HeadlessRunArgs.IsRunInvocation(args))
+        {
+            return RunHeadless(args);
         }
 
         if (!TryAcquireSingleInstanceMutex(out var mutex))
@@ -96,6 +102,62 @@ public static class Program
         {
             Console.CancelKeyPress -= cancelHandler;
             AppDomain.CurrentDomain.ProcessExit -= exitHandler;
+        }
+    }
+
+    /// <summary>
+    /// <c>Benson.exe --run "&lt;instruction&gt;"</c>: one task with the normal agent loop and no UI, then exit.
+    /// Settings and key come from the environment (BENSON_API_KEY, BENSON_PROVIDER, BENSON_MODEL).
+    /// </summary>
+    private static int RunHeadless(string[] args)
+    {
+        if (!Console.IsOutputRedirected)
+        {
+            _ = WpfHelpers.AttachConsole(AttachParentProcess);
+        }
+
+        if (!HeadlessRunArgs.TryParse(args, out var options, out var error) || options is null)
+        {
+            Console.Error.WriteLine(error);
+            Console.Error.WriteLine(HeadlessRunArgs.Usage);
+            return 2;
+        }
+        if (!HeadlessEnvironment.TryRead(Environment.GetEnvironmentVariable, out var provider, out var envError) || provider is null)
+        {
+            Console.Error.WriteLine(envError);
+            return 2;
+        }
+
+        using var cts = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+        Console.CancelKeyPress += cancelHandler;
+        try
+        {
+            var metrics = new PopoverMetricsState();
+            var ax = new WindowsAccessibilityEngine(metrics);
+            using var input = new WindowsInputInjector();
+            input.SetSecureInputProvider(() => ax.IsSecureInputEnabled());
+            using var vision = new WindowsScreenVisionEngine();
+            using var tools = new WindowsSystemToolsEngine(ax, input);
+            using var recorder = new WindowsScreenRecorderEngine();
+            var reader = new WindowsWindowTextReader(ax, tools, () => false, () => 9222);
+            var report = HeadlessTaskRunner.RunAsync(
+                options,
+                provider,
+                new HeadlessPlatform(ax, input, vision, tools, recorder, reader),
+                line => Console.Error.WriteLine($"[benson] {line}"),
+                cts.Token).GetAwaiter().GetResult();
+            Console.Out.WriteLine(options.Json ? report.ToJson() : report.ToText());
+            Console.Out.Flush();
+            return report.ExitCode;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
         }
     }
 

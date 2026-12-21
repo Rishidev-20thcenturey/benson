@@ -84,6 +84,19 @@ public static class TurnBudgetPolicy
     public static int NextLimit(int currentLimit) =>
         Math.Min(HardCapTurns, Math.Max(BaseTurns, currentLimit) + ExtensionTurns);
 
+    /// <summary>Upper bound for an explicit turn budget (headless runs such as benchmarks).</summary>
+    public const int MaxOverrideTurns = 500;
+
+    /// <summary>
+    /// Starting limit for a task. Without an override this is <see cref="BaseTurns"/>; an explicit budget
+    /// replaces it (clamped to 1..<see cref="MaxOverrideTurns"/>) and may go above the usual 60-turn cap.
+    /// </summary>
+    public static int InitialLimit(int? overrideTurns) =>
+        overrideTurns is { } n ? Math.Clamp(n, 1, MaxOverrideTurns) : BaseTurns;
+
+    /// <summary>An explicit budget is fixed: the adaptive extension only applies to the default budget.</summary>
+    public static bool AllowsAdaptiveExtension(int? overrideTurns) => overrideTurns is null;
+
     public static string LimitReply(int turns, string? lastProgress, string? pendingSay)
     {
         var progress = (lastProgress ?? string.Empty).Trim();

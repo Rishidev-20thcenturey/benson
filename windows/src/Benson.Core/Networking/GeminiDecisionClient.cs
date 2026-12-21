@@ -170,7 +170,7 @@ public sealed class GeminiDecisionClient
         if (string.IsNullOrEmpty(apiKey))
             return null;
 
-        string contextText = $"Assistant name: {wakeWord}\nActive Windows app: {frontmostApp}\nTranscript: {utterance}";
+        string contextText = $"Assistant name: {wakeWord}\nActive {HostPlatform.OsName} app: {frontmostApp}\nTranscript: {utterance}";
         var questions = new JsonObject
         {
             ["addressed_to_assistant"] = new JsonObject
@@ -267,7 +267,7 @@ public sealed class GeminiDecisionClient
             ["element_id"] = new JsonObject
             {
                 ["type"] = "choice",
-                ["instructions"] = "Select the single Windows accessibility element that best matches the requested UI target, or `none` if no listed element matches.",
+                ["instructions"] = $"Select the single {HostPlatform.OsName} accessibility element that best matches the requested UI target, or `none` if no listed element matches.",
                 ["criteria"] = criteria
             }
         };

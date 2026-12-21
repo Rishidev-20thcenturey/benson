@@ -412,52 +412,12 @@ public sealed class WindowsInputInjector : IInputInjector
         }
     }
 
-    private static readonly HashSet<string> NativeChatApps = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "slack", "discord", "whatsapp", "whatsapp.root", "telegram", "telegram desktop",
-        "microsoft teams", "teams", "ms-teams", "msteams",
-        "chatgpt", "messages", "signal", "messenger", "wechat", "line", "beeper", "element", "google chat"
-    };
-
-    private static readonly string[] BrowserChatTitleCues =
-    [
-        "chatgpt", "claude"
-    ];
-
     public static bool ShouldRemapNewlineToShiftEnter(
         string? appName,
         string? processName,
         string? windowTitle,
-        string? browserUrl = "")
-    {
-        string normApp = (appName ?? string.Empty).Trim();
-        string normProc = PrivacyAppPolicy.NormalizeProcessName(processName);
-
-        if (NativeChatApps.Contains(normApp) || NativeChatApps.Contains(normProc))
-        {
-            return true;
-        }
-
-        if (SafetyGate.IsBrowserApp(normApp) || SafetyGate.IsBrowserApp(normProc))
-        {
-            if (SafetyGate.IsMessagingContext(normApp, windowTitle ?? string.Empty, browserUrl ?? string.Empty) ||
-                SafetyGate.IsMessagingContext(normProc, windowTitle ?? string.Empty, browserUrl ?? string.Empty))
-            {
-                return true;
-            }
-
-            string lowTitle = (windowTitle ?? string.Empty).ToLowerInvariant();
-            foreach (string cue in BrowserChatTitleCues)
-            {
-                if (lowTitle.Contains(cue, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
+        string? browserUrl = "") =>
+        ChatNewlinePolicy.ShouldRemapNewlineToShiftEnter(appName, processName, windowTitle, browserUrl);
 
     private static bool IsForegroundChatContext()
     {

@@ -190,11 +190,12 @@ public sealed class SherpaParakeetStt : IParakeetStt
                 return true;
             }
 
-            string systemDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            string tarExe = string.IsNullOrEmpty(systemDir) ? string.Empty : Path.Combine(systemDir, "tar.exe");
+            string tarExe = ResolveSystemTar();
             if (string.IsNullOrEmpty(tarExe) || !File.Exists(tarExe))
             {
-                status?.Report("Windows tar.exe was not found in the system directory.");
+                status?.Report(OperatingSystem.IsWindows()
+                    ? "Windows tar.exe was not found in the system directory."
+                    : "tar was not found in /usr/bin or /bin.");
                 return false;
             }
 
@@ -479,6 +480,21 @@ public sealed class SherpaParakeetStt : IParakeetStt
         }
 
         throw new InvalidOperationException("Too many HTTP redirects while downloading model.");
+    }
+
+    // Only the OS copy of tar is used, never one found on PATH. The Linux app shares this file.
+    private static string ResolveSystemTar()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            string systemDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            return string.IsNullOrEmpty(systemDir) ? string.Empty : Path.Combine(systemDir, "tar.exe");
+        }
+        foreach (string candidate in new[] { "/usr/bin/tar", "/bin/tar" })
+        {
+            if (File.Exists(candidate)) return candidate;
+        }
+        return string.Empty;
     }
 
     private static async Task<ProcessRunResult> RunProcessCappedAsync(

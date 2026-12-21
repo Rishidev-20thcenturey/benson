@@ -1,0 +1,41 @@
+# .NET build artifacts
+bin/
+obj/
+publish/
+dist/
+smoke-out/
+*.user
+.vs/
+.idea/
+TestResults/
+
+# OS files
+.DS_Store
+
+# Runtime-downloaded models (stored in ~/.local/share/Benson/Models, never committed)
+/models/
+/Models/
+*.onnx
+*.tar.bz2
+
+# Secrets, certificates, and signing keys
+.env
+.env.*
+*.p12
+*.pfx
+*.key
+*.pem
+
+# Logs, temporary files, and release archives
+*.log
+*.tmp
+*.tar.gz
+*.zip
+
+# Local editor/agent/toolchain state and personal memory
+.claude/
+.cursor/
+.local/
+.dotnet/
+.nuget/
+memory.md

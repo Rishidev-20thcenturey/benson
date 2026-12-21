@@ -1,18 +1,23 @@
 name: CI (macOS)
 
-# The Mac app. The Windows app under windows/ has its own workflow (windows-ci.yml), so a
-# change that only touches one platform runs only that platform's checks.
+# The Mac app. The Windows app under windows/ and the Linux app under linux/ have their own
+# workflows (windows-ci.yml, linux-ci.yml), so a change that only touches one platform runs only
+# that platform's checks.
 on:
   push:
     branches:
       - main
     paths-ignore:
       - "windows/**"
+      - "linux/**"
       - ".github/workflows/windows-ci.yml"
+      - ".github/workflows/linux-ci.yml"
   pull_request:
     paths-ignore:
       - "windows/**"
+      - "linux/**"
       - ".github/workflows/windows-ci.yml"
+      - ".github/workflows/linux-ci.yml"
 
 permissions:
   contents: read
