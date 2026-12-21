@@ -14,7 +14,7 @@ if [[ -z "${RAW_VERSION}" && "${GITHUB_REF_NAME:-}" == v[0-9]* ]]; then
   RAW_VERSION="${GITHUB_REF_NAME#v}"
 fi
 BUNDLE_SHORT_VERSION="${RAW_VERSION#v}"
-BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-0.5.11}"
+BUNDLE_SHORT_VERSION="${BUNDLE_SHORT_VERSION:-0.5.12}"
 BUNDLE_VERSION="${2:-${BENSON_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-15}}}"
 
 echo "Building ${APP_NAME} ${BUNDLE_SHORT_VERSION} (${BUNDLE_VERSION}) (release, Apple Silicon)..."
@@ -76,6 +76,31 @@ for tier in pico nano clear; do
   fi
 done
 
+# Optional local click model runtime: llama-server built from a pinned llama.cpp release
+# (scripts/build_llama_server.sh, cached in Vendor/llama.cpp). Without it the app works as before and
+# Settings says the runtime is not included. CI builds (CI=true) and BENSON_REQUIRE_LLAMA_SERVER=1 fail
+# instead, so a release never ships without it by accident. BENSON_SKIP_LLAMA_SERVER=1 leaves it out.
+REQUIRE_LLAMA_SERVER="${BENSON_REQUIRE_LLAMA_SERVER:-${CI:+1}}"
+if [[ "${BENSON_SKIP_LLAMA_SERVER:-0}" != "1" ]]; then
+  LLAMA_SERVER_BIN=""
+  if zsh "${ROOT_DIR}/scripts/build_llama_server.sh"; then
+    LLAMA_SERVER_BIN="$(zsh "${ROOT_DIR}/scripts/build_llama_server.sh" --print)"
+  fi
+  if [[ -n "${LLAMA_SERVER_BIN}" && -x "${LLAMA_SERVER_BIN}" ]]; then
+    cp "${LLAMA_SERVER_BIN}" "${HELPERS_DIR}/llama-server"
+    chmod 755 "${HELPERS_DIR}/llama-server"
+    if [[ -d "$(dirname "${LLAMA_SERVER_BIN}")/licenses" ]]; then
+      mkdir -p "${CONTENTS_DIR}/Resources/LICENSES/llama.cpp"
+      cp "$(dirname "${LLAMA_SERVER_BIN}")/licenses/"* "${CONTENTS_DIR}/Resources/LICENSES/llama.cpp/"
+    fi
+  elif [[ "${REQUIRE_LLAMA_SERVER}" == "1" ]]; then
+    echo "error: llama-server could not be built, and this build requires it." >&2
+    exit 1
+  else
+    echo "warning: llama-server could not be built; the local click model is unavailable in this build." >&2
+  fi
+fi
+
 cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -117,29 +142,90 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
 </plist>
 EOF
 
+# Valid code-signing identities, one per line as "<SHA-1> <name>".
+VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null \
+  | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"(.+)"[[:space:]]*$/\1 \2/p' || true)"
+
+# When the certificate with this SHA-1 stops being valid, in seconds since 1970 (0 if unknown).
+cert_expiry() {
+  local sha="$1" name="$2" pem end
+  pem="$(security find-certificate -a -Z -p -c "${name}" 2>/dev/null | awk -v want="${sha:u}" '
+    /^SHA-1 hash:/ { keep = (toupper($3) == want); next }
+    /hash:/ { next }
+    keep { print }
+    /-----END CERTIFICATE-----/ { keep = 0 }
+  ')"
+  [[ -n "${pem}" ]] || { echo 0; return; }
+  end="$(print -r -- "${pem}" | openssl x509 -noout -enddate 2>/dev/null | sed -e 's/^notAfter=//' | tr -s ' ')"
+  [[ -n "${end}" ]] || { echo 0; return; }
+  date -j -u -f '%b %d %T %Y %Z' "${end}" +%s 2>/dev/null || echo 0
+}
+
+# Of the valid identities whose name contains $1, the one whose certificate expires last, as
+# "<SHA-1> <name>" (empty when none match). A Mac can hold several Developer ID certificates, for
+# example an old team's next to the current one: the newest is the one to use.
+pick_identity() {
+  local wanted="$1" line sha name expiry best="" best_expiry=-1
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] || continue
+    sha="${line%% *}"
+    name="${line#* }"
+    [[ "${name}" == *"${wanted}"* ]] || continue
+    expiry="$(cert_expiry "${sha}" "${name}")"
+    if (( expiry > best_expiry )); then
+      best_expiry="${expiry}"
+      best="${sha} ${name}"
+    fi
+  done <<< "${VALID_IDENTITIES}"
+  print -r -- "${best}"
+}
+
+# BENSON_SIGN_IDENTITY wins when it is set: a name (or part of one, the newest match is used), a
+# SHA-1, or "-" for ad-hoc. Otherwise the newest Developer ID Application identity, then a local
+# development certificate, then ad-hoc. SIGN_REF is what codesign gets (a SHA-1 when the identity
+# was looked up, so two certificates with similar names are never ambiguous); SIGN_NAME is shown.
 SIGN_IDENTITY="${BENSON_SIGN_IDENTITY:-${JARVIS_SIGN_IDENTITY:-}}"
-if [[ -z "${SIGN_IDENTITY}" ]]; then
-  DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 "Developer ID Application:" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
-  if [[ -n "${DEV_ID}" ]]; then
-    SIGN_IDENTITY="${DEV_ID}"
-  elif security find-identity -v -p codesigning 2>/dev/null | grep -q "Benson Local Dev"; then
-    SIGN_IDENTITY="Benson Local Dev"
-  elif security find-identity -v -p codesigning 2>/dev/null | grep -q "Jarvis Local Dev"; then
-    SIGN_IDENTITY="Jarvis Local Dev"
+SIGN_REF=""
+SIGN_NAME=""
+if [[ -n "${SIGN_IDENTITY}" ]]; then
+  if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    SIGN_REF="-"
+  elif [[ "${SIGN_IDENTITY}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    SIGN_REF="${SIGN_IDENTITY}"
+    SIGN_NAME="$(print -r -- "${VALID_IDENTITIES}" | awk -v want="${SIGN_IDENTITY:u}" 'toupper($1) == want { $1 = ""; sub(/^ /, ""); print; exit }')"
   else
-    SIGN_IDENTITY="-"
+    PICKED="$(pick_identity "${SIGN_IDENTITY}")"
+    if [[ -n "${PICKED}" ]]; then
+      SIGN_REF="${PICKED%% *}"
+      SIGN_NAME="${PICKED#* }"
+    else
+      # Not among the valid identities (an untrusted self-signed certificate, say): codesign decides.
+      SIGN_REF="${SIGN_IDENTITY}"
+      SIGN_NAME="${SIGN_IDENTITY}"
+    fi
+  fi
+else
+  PICKED="$(pick_identity "Developer ID Application:")"
+  if [[ -z "${PICKED}" ]]; then PICKED="$(pick_identity "Benson Local Dev")"; fi
+  if [[ -z "${PICKED}" ]]; then PICKED="$(pick_identity "Jarvis Local Dev")"; fi
+  if [[ -n "${PICKED}" ]]; then
+    SIGN_REF="${PICKED%% *}"
+    SIGN_NAME="${PICKED#* }"
+  else
+    SIGN_REF="-"
   fi
 fi
 
-if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+if [[ "${SIGN_REF}" == "-" ]]; then
   echo "Signing with identity: - (ad-hoc, Hardened Runtime)"
   SIGN_ARGS=(--force --options runtime --sign "-")
   HELPER_SIGN_ARGS=(--force --options runtime --sign "-")
 else
-  echo "Signing with identity: ${SIGN_IDENTITY} (Hardened Runtime)"
-  SIGN_ARGS=(--force --options runtime --sign "${SIGN_IDENTITY}")
-  HELPER_SIGN_ARGS=(--force --options runtime --sign "${SIGN_IDENTITY}")
-  if [[ "${SIGN_IDENTITY}" == "Developer ID Application:"* ]]; then
+  echo "Signing with identity: ${SIGN_NAME:-${SIGN_REF}} (Hardened Runtime)"
+  SIGN_ARGS=(--force --options runtime --sign "${SIGN_REF}")
+  HELPER_SIGN_ARGS=(--force --options runtime --sign "${SIGN_REF}")
+  # Developer ID signatures carry a secure timestamp, which notarization requires.
+  if [[ "${SIGN_NAME}" == "Developer ID Application:"* || "${BENSON_SIGN_TIMESTAMP:-0}" == "1" ]]; then
     SIGN_ARGS+=(--timestamp)
     HELPER_SIGN_ARGS+=(--timestamp)
   fi
@@ -148,8 +234,9 @@ if [[ -f "${ENTITLEMENTS_PATH}" ]]; then
   SIGN_ARGS+=(--entitlements "${ENTITLEMENTS_PATH}")
 fi
 
-# Sign nested helper binaries FIRST (required for Hardened Runtime & Gatekeeper verification)
-for helper in "${HELPERS_DIR}"/darian-*(N); do
+# Sign nested helper binaries FIRST (required for Hardened Runtime & Gatekeeper verification), with the
+# same identity as the app. llama-server needs no entitlements.
+for helper in "${HELPERS_DIR}"/darian-*(N) "${HELPERS_DIR}"/llama-server(N); do
   codesign "${HELPER_SIGN_ARGS[@]}" "${helper}"
 done
 

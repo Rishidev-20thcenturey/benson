@@ -22,7 +22,7 @@ public enum SimpleEffortLevel: String, CaseIterable, Identifiable, Sendable {
     public var detail: String {
         switch self {
         case .fast: return "Acts right away. Best for everyday commands."
-        case .balanced: return "Thinks a little before acting. Better on multi-step tasks."
+        case .balanced: return "Thinks a little before acting. Better for longer tasks."
         case .thorough: return "Thinks carefully before acting. Slower and costs more."
         }
     }
@@ -337,12 +337,13 @@ public enum DiagnosticsReport {
             ("push to talk", state.pushToTalkTrigger.rawValue),
             ("abort hotkey", state.abortHotkey.rawValue),
             ("command bar hotkey", state.notchBarHotkey.rawValue),
-            ("pill placement", state.statusPillPlacement.rawValue),
+            ("top bar", state.topBarPositions.diagnosticsSummary),
             ("privacy shield", onOff(state.enablePrivacyShield)),
             ("confirm risky actions", onOff(state.requireVoiceConfirmation)),
             ("background mode", onOff(state.backgroundModeEnabled)),
             ("cdp", onOff(state.enableBrowserCDP)),
             ("chimes", onOff(state.enableChimes)),
+            ("local click model", onOff(state.useLocalClickModel)),
             ("locale packs", lexicon.activeLanguages.isEmpty ? "none" : lexicon.activeLanguages.joined(separator: ",")),
             ("power", VoicePowerPolicy.current.summary)
         ]
@@ -353,6 +354,7 @@ public enum DiagnosticsReport {
             ("smart turn", state.isSmartTurnInstalled ? "installed" : "not installed"),
             ("voice id", "\(state.isSpeakerModelInstalled ? "installed" : "not installed")\(state.isSpeakerEnrolled ? ", enrolled" : "")"),
             ("echo cancellation", state.isEnhancerModelInstalled ? "installed" : "not installed"),
+            ("local click model", LocalClickModelFiles.installedPaths() != nil ? "installed" : "not installed"),
             ("voice lexicon schema", "\(lexicon.lexicon.schemaVersion)")
         ]
         let permissions: [(String, String)] = [
@@ -372,6 +374,9 @@ public enum DiagnosticsReport {
         memory.append(("reply card", onOff(!(state.replyText?.isEmpty ?? true))))
         memory.append(("drawings", "\(state.drawings.count)"))
         memory.append(("background preview", onOff(state.backgroundPiPThumbnail != nil)))
+        if let serverBytes = LocalClickServer.serverFootprintBytes() {
+            memory.append(("local click server footprint", ProcessMemorySnapshot.megabytes(serverBytes)))
+        }
         return Snapshot(
             appVersion: version,
             build: build,

@@ -277,10 +277,12 @@ public struct DesktopContextSnapshot: Sendable {
         elements.count < 4
     }
 
+    /// `relevantTo` (the command or goal) turns on `AXPromptTrim` for long lists; nil lists every element.
     public func compactPromptSummary(
         redactSecrets: Bool = true,
         imageLogicalBounds: CGRect? = nil,
-        imageEncodedSize: CGSize? = nil
+        imageEncodedSize: CGSize? = nil,
+        relevantTo: String? = nil
     ) -> String {
         let hasImageProjection = (imageLogicalBounds != nil && imageEncodedSize != nil)
         let safeWindowTitle = redactSecrets ? PrivacyRedactor.redactText(windowTitle) : windowTitle
@@ -298,8 +300,20 @@ public struct DesktopContextSnapshot: Sendable {
             lines.append("AX Elements: NONE (opaque/canvas UI — request screenshot if clicking needed)")
         } else {
             let coordNote = hasImageProjection ? "coords in attached screenshot px" : "logical pts"
-            lines.append("AX Elements (\(elements.count), \(coordNote)):")
-            for el in elements {
+            let shown: [AXNodeSnapshot] = relevantTo == nil
+                ? elements
+                : AXPromptTrim.select(
+                    elements,
+                    command: relevantTo,
+                    hasScreenshot: hasImageProjection,
+                    visibleBounds: imageLogicalBounds ?? (windowFrame.width > 0 && windowFrame.height > 0 ? windowFrame : nil)
+                )
+            if shown.count < elements.count {
+                lines.append("AX Elements (\(shown.count) of \(elements.count), most relevant to the command; \(coordNote); press {label} reaches unlisted ones):")
+            } else {
+                lines.append("AX Elements (\(elements.count), \(coordNote)):")
+            }
+            for el in shown {
                 lines.append("  \(el.compactLine(redactSecrets: redactSecrets, imageLogicalBounds: imageLogicalBounds, imageEncodedSize: imageEncodedSize))")
             }
         }
@@ -1329,6 +1343,52 @@ public final class AccessibilityEngine: @unchecked Sendable {
     /// Return the cached OS-level AX snapshot for `id` so SafetyGate checks real element titles, not LLM claims.
     public func cachedNode(id: Int) -> AXNodeSnapshot? {
         lock.withLock { snapshotCache[id] }
+    }
+
+    /// The current value of a cached element ("on"/"off" for switches and checkboxes), read live.
+    public func liveValue(id: Int) -> String? {
+        lock.lock()
+        let el = elementCache[id]
+        let role = snapshotCache[id]?.role ?? ""
+        lock.unlock()
+        guard let el else { return nil }
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        return formattedValueAttr(el, role: role)
+    }
+
+    /// Whether the page in the front window of `pid` has finished loading, from its accessibility web area
+    /// (`AXLoaded`, `AXLoadingProgress`, exposed by Safari and Chromium browsers). nil when no web area is found.
+    public func webAreaLoadState(pid: pid_t) -> (loaded: Bool?, progress: Double?)? {
+        guard pid > 0, isTrusted(prompt: false) else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.15)
+        var winObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winObj else { return nil }
+        var queue: [(AXUIElement, Int)] = [(winObj as! AXUIElement, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 400 {
+            let (el, depth) = queue.removeFirst()
+            visited += 1
+            AXUIElementSetMessagingTimeout(el, 0.1)
+            var roleObj: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj)
+            if (roleObj as? String) == "AXWebArea" {
+                var loadedObj: CFTypeRef?
+                var progressObj: CFTypeRef?
+                AXUIElementCopyAttributeValue(el, "AXLoaded" as CFString, &loadedObj)
+                AXUIElementCopyAttributeValue(el, "AXLoadingProgress" as CFString, &progressObj)
+                let progress = (progressObj as? NSNumber)?.doubleValue
+                return (Self.extractBool(loadedObj), progress)
+            }
+            guard depth < 14 else { continue }
+            var kids: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success,
+               let arr = kids as? [AXUIElement] {
+                for child in arr.prefix(40) { queue.append((child, depth + 1)) }
+            }
+        }
+        return nil
     }
 
     /// Hit-test the live macOS Accessibility element at a global top-left point so SafetyGate knows

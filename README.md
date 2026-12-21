@@ -37,15 +37,8 @@ Every [release](https://github.com/kenveroworks/benson/releases/latest) has all 
 Needs an Apple Silicon Mac on macOS 14 or later.
 
 1. **Download** the latest `Benson-…-macos-arm64.zip` from [Releases](https://github.com/kenveroworks/benson/releases/latest) and unzip it.
-2. **Drag `Benson.app` into Applications.**
-3. **Open it once.** macOS says it cannot verify the app, because Benson is not notarized by Apple yet. Close that message.
-4. Go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway**. The button only appears after step 3.
-
-   Or skip steps 3 and 4 with one Terminal line:
-   ```zsh
-   xattr -dr com.apple.quarantine /Applications/Benson.app
-   ```
-5. Benson appears in the menu bar and walks you through setup: an API key, three permissions (Microphone, Accessibility, Screen Recording), and your voice.
+2. **Drag `Benson.app` into Applications** and open it. Benson is signed with an Apple Developer ID and notarized by Apple, so it opens like any other app.
+3. Benson appears in the menu bar and walks you through setup: an API key, three permissions (Microphone, Accessibility, Screen Recording), and your voice.
 
 Setup finishes right away. A more accurate voice pack (about 632 MB) downloads in the background while you start using Benson, and you can skip it.
 
@@ -130,7 +123,7 @@ Skydive is the closest product, so here is an honest comparison as of this writi
 
 Benson checks for a new version once a day and tells you when one is out. Download the new archive and replace the app (on Linux, run `./install.sh` from the new folder).
 
-On a Mac, releases from v0.5.11 on are signed with the same certificate every time, so macOS keeps Benson's permissions across updates. Updating from v0.5.10 or earlier may ask you to grant them once more. If Benson stops responding to commands after an update, open its Settings: it explains what happened and has a **Reset Benson's Entry** button that clears the stale entry so you can grant it again.
+On a Mac, releases from v0.5.12 on are signed with Benson's Apple Developer ID every time, so macOS keeps Benson's permissions across updates. Updating from v0.5.11 or earlier asks you to grant them once more, because the app's signature changed. If Benson stops responding to commands after an update, open its Settings: it explains what happened and has a **Reset Benson's Entry** button that clears the stale entry so you can grant it again.
 
 ## Troubleshooting
 
@@ -160,7 +153,7 @@ open build/Benson.app
 
 > Tip: Create a self-signed code-signing certificate named `Benson Local Dev` in Keychain Access so `./scripts/build_app.sh` preserves macOS Accessibility, Screen Recording, and Keychain permissions across rebuilds. Without it, ad-hoc signing asks you to re-grant permissions after updates.
 
-**Release signing (maintainers).** `./scripts/make_signing_cert.sh "Benson Release Signing"` creates a long-lived self-signed code-signing certificate on your own Mac and prints the three GitHub secrets to set (`BENSON_SIGN_P12_BASE64`, `BENSON_SIGN_P12_PASSWORD`, `BENSON_SIGN_IDENTITY`). With those set, the release workflow signs every build with that one certificate, so the app keeps the same identity and macOS keeps its Accessibility, Screen Recording and Keychain grants across updates. It is not Apple Developer ID signing or notarization: Gatekeeper still shows the "Open Anyway" step on first launch. Without the secrets, releases are ad-hoc signed.
+**Release signing (maintainers).** `./scripts/build_app.sh` signs with `BENSON_SIGN_IDENTITY` when it is set, and otherwise with the Developer ID Application certificate in your keychain that expires last (then `Benson Local Dev`, then ad-hoc). The release workflow signs with the Developer ID certificate in the `BENSON_SIGN_P12_BASE64`, `BENSON_SIGN_P12_PASSWORD` and `BENSON_SIGN_IDENTITY` secrets (Hardened Runtime and a secure timestamp, helpers first), notarizes the app with the App Store Connect API key in `BENSON_NOTARY_KEY_P8` (the base64 of the .p8 file), `BENSON_NOTARY_KEY_ID` and `BENSON_NOTARY_ISSUER_ID`, and staples the ticket before zipping. A tag fails unless Apple accepts it. A pull request that changes the workflow runs the same steps as a dry run.
 
 **Voice regression.** `swift test` replays a shared corpus through the wake, endpoint and addressee logic and fails if wake recall, false wakes, early cut-offs or endpoint delay get worse. To hear how the bundled recognizer does on spoken phrases (system voice, no microphone, no network):
 

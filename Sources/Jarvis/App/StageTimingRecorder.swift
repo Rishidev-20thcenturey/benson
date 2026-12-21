@@ -19,6 +19,10 @@ public struct VoiceTurnTiming: Codable, Equatable, Sendable {
     public var sttDoneMs: Int?
     /// Command handed to the agent.
     public var dispatchMs: Int?
+    /// The model request whose answer was used was sent (a speculative draft can go before dispatch).
+    public var requestSentMs: Int?
+    /// First streamed event of that request arrived (keep-alive comments do not count).
+    public var firstEventMs: Int?
     /// First streamed model output.
     public var firstTokenMs: Int?
     /// First action started executing.
@@ -101,6 +105,30 @@ public final class StageTimingRecorder: @unchecked Sendable {
         }
     }
 
+    /// Milliseconds from the end of the active turn's speech to `uptime`, or nil when no turn is being timed.
+    public func msSinceSpeechEnd(atUptime uptime: Double) -> Int? {
+        state.withLock { st in
+            guard st.active != nil else { return nil }
+            return Int(((uptime - st.activeStart) * 1000.0).rounded())
+        }
+    }
+
+    /// Places the model request whose answer the turn used on the turn's timeline (send and first streamed event).
+    /// Only the first call per turn counts, so later agent turns never overwrite the first request.
+    public func noteModelRequest(_ rec: LLMRequestRecord) {
+        guard rec.startUptime > 0 else { return }
+        state.withLock { st in
+            guard var turn = st.active, turn.requestSentMs == nil else { return }
+            func offset(_ ms: Int?) -> Int? {
+                guard let ms else { return nil }
+                return Int(((rec.startUptime + Double(ms) / 1000.0 - st.activeStart) * 1000.0).rounded())
+            }
+            turn.requestSentMs = offset(rec.sentMs)
+            turn.firstEventMs = offset(rec.firstEventMs)
+            st.active = turn
+        }
+    }
+
     /// True while a dispatched turn is waiting for its `done` mark.
     public var hasDispatchedTurn: Bool {
         state.withLock { $0.active?.dispatchMs != nil }
@@ -158,6 +186,8 @@ public final class StageTimingRecorder: @unchecked Sendable {
             let backend = t.sttBackend.map { " (\($0))" } ?? ""
             parts.append("STT \(format(t.sttDoneMs))\(backend)")
         }
+        if let sent = t.requestSentMs { parts.append("request \(format(max(0, sent)))") }
+        if let byte = t.firstEventMs { parts.append("first event \(format(max(0, byte)))") }
         if let first = t.firstTokenMs { parts.append("first token \(format(first))") }
         if let action = t.firstActionMs { parts.append("first action \(format(action))") }
         parts.append("done \(format(t.doneMs))")

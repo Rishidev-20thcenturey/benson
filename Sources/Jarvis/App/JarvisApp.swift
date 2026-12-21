@@ -20,8 +20,15 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
     private var wasListeningBeforeLock = false
     private var unlockResumeRetryTask: Task<Void, Never>?
 
+    public func applicationWillTerminate(_ notification: Notification) {
+        LocalClickServer.terminateForAppExit()
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         let state = AppState.shared
+        DispatchQueue.global(qos: .utility).async {
+            LocalClickServer.cleanUpStaleServer()
+        }
 
         setupMenuBarAndPopover()
         HUDOverlayController.shared.start(appState: state)
@@ -395,14 +402,17 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         // macOS window restoration re-opens the SwiftUI `Settings` scene window at launch whenever
         // the app was last terminated with it visible (the saved state is keyed by bundle ID, so it
         // survives rebuilds and reinstalls, and force-quits preserve it indefinitely). Benson's
-        // settings window is on-demand only (⌘, / quick menu), so dismiss any restored instance —
-        // restoration can complete slightly after didFinishLaunching, hence the second sweep.
+        // settings window is on-demand only (⌘, / quick menu) and is its own window
+        // (`SettingsWindowController`), so dismiss any restored scene instance. Restoration can
+        // complete slightly after didFinishLaunching, hence the second sweep.
         Task { @MainActor [weak self] in
             guard self != nil else { return }
             Self.dismissRestoredSettingsWindow()
             try? await Task.sleep(nanoseconds: 600_000_000)
             guard !Task.isCancelled else { return }
             Self.dismissRestoredSettingsWindow()
+            // From now on ⌘, (the SwiftUI Settings scene) opens Benson's Settings window.
+            SettingsWindowController.shared.allowsSceneRedirect = true
         }
     }
 
@@ -541,6 +551,7 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
         }
         InputInjector.shared.onPushToTalkDown = {
+            LocalClickServer.prewarmIfEnabled()
             Task { @MainActor in
                 WakeAndSTTManager.shared.beginPushToTalkCapture()
             }
@@ -578,12 +589,15 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         pop.behavior = .transient
         pop.animates = true
         pop.delegate = self
-        let rootView = SettingsView(
+        let rootView = MenuBarPanelView(
             appState: AppState.shared,
             onOpenNotchBar: { [weak self] in
                 let prior = self?.appBeforePopover
                 self?.closePopover()
                 NotchCommandBarController.shared.show(preferredPreviousApp: prior)
+            },
+            onOpenSettings: { [weak self] page in
+                self?.openSettingsWindow(page: page)
             },
             onRerunSetup: { [weak self] in
                 self?.closePopover()
@@ -594,14 +608,21 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
             }
         )
         let host = NSHostingController(rootView: rootView)
+        // The panel sizes itself to its content (it grows for banners and the setup checklist).
+        host.sizingOptions = [.preferredContentSize]
         pop.contentViewController = host
-        pop.contentSize = NSSize(width: 444, height: 600)
         self.popover = pop
         PopoverMetricsState.shared.onRequestCloseSettingsPopover = { [weak self] in
             self?.closePopoverAndYieldFocus()
         }
         PopoverMetricsState.shared.onRequestOpenSettingsPopover = { [weak self] in
             self?.openSettingsFromExternal()
+        }
+        PopoverMetricsState.shared.onRequestOpenSettingsWindow = { [weak self] page in
+            self?.openSettingsWindow(page: page)
+        }
+        SettingsWindowController.shared.onRerunSetup = {
+            OnboardingWindowController.shared.show(startStep: 0)
         }
 
         refreshMenuBarAppearance()
@@ -843,9 +864,15 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         }
     }
 
-    /// Opens the menu-bar Settings popover programmatically (e.g. from a reply-card "Add Key" button).
+    /// Opens the menu-bar popover programmatically (e.g. from the pill when the mic is off).
     public func openSettingsFromExternal() {
         showPopover()
+    }
+
+    /// Opens the Settings window, optionally on a page (e.g. Model & Keys from an "Add Key" button).
+    public func openSettingsWindow(page: SettingsPage? = nil) {
+        closePopover()
+        SettingsWindowController.shared.show(page: page)
     }
 
     private func showPopover() {
@@ -937,13 +964,10 @@ public final class JarvisAppDelegate: NSObject, NSApplicationDelegate, NSPopover
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 5), in: button)
     }
 
-    /// Opens the standard SwiftUI Settings window (the `Settings` scene in `JarvisApp`),
-    /// per the macOS convention of a real settings window distinct from the quick-status popover.
+    /// Opens the Settings window, per the macOS convention of a real settings window distinct
+    /// from the quick-status popover.
     @objc private func menuOpenSettings() {
-        NSApp.activate(ignoringOtherApps: true)
-        if !NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) {
-            NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
-        }
+        openSettingsWindow()
     }
 
     @objc private func menuOpenUpdate() {
@@ -1023,7 +1047,7 @@ public struct JarvisApp: App {
 
     public var body: some Scene {
         Settings {
-            SettingsView(appState: AppState.shared)
+            SettingsSceneRedirectView()
         }
     }
 }

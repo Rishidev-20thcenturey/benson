@@ -88,23 +88,12 @@ final class StatusPillPolicyTests: XCTestCase {
         XCTAssertFalse(shows(other: true), "The undo chip, an error or a confirmation takes the slot")
     }
 
-    func testPillPlacementAndDragSnapping() {
+    func testLegacyPanelOriginForTheOldSlots() {
         let screen = NSRect(x: 100, y: 0, width: 1500, height: 900)
         let width: CGFloat = 368
         XCTAssertEqual(StatusPillController.panelOriginX(placement: .topCenter, screenFrame: screen, panelWidth: width), 100 + 750 - 184)
         XCTAssertEqual(StatusPillController.panelOriginX(placement: .topLeft, screenFrame: screen, panelWidth: width), 108)
         XCTAssertEqual(StatusPillController.panelOriginX(placement: .topRight, screenFrame: screen, panelWidth: width), 1600 - 368 - 8)
-
-        XCTAssertEqual(StatusPillController.placement(forCenterX: 200, screenFrame: screen), .topLeft)
-        XCTAssertEqual(StatusPillController.placement(forCenterX: 850, screenFrame: screen), .topCenter)
-        XCTAssertEqual(StatusPillController.placement(forCenterX: 1500, screenFrame: screen), .topRight)
-        XCTAssertEqual(StatusPillController.placement(forCenterX: 0, screenFrame: .zero), .topCenter)
-
-        // Dropping the pill where a placement puts it snaps back to that placement.
-        for slot in StatusPillPlacement.allCases {
-            let originX = StatusPillController.panelOriginX(placement: slot, screenFrame: screen, panelWidth: width)
-            XCTAssertEqual(StatusPillController.placement(forCenterX: originX + width / 2, screenFrame: screen), slot)
-        }
     }
 
     func testPillAppearsOnTheDisplayInUse() {

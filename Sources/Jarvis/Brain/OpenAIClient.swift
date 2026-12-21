@@ -257,53 +257,73 @@ public final class OpenAIClient: JarvisLLMClient, @unchecked Sendable {
         req.setValue("Bearer \(payload.apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        req.httpBody = try LLMNetworking.serializeRequestBody(body)
+        let trace = LLMRequestTrace(payload: payload, endpointURL: Self.endpointURL, api: "responses", streaming: true)
+        do {
+            req.httpBody = try LLMNetworking.serializeRequestBody(body)
+            trace.markBuilt(bodyBytes: req.httpBody?.count ?? 0, messages: payload.messages)
 
-        let (status, chunkStream) = try await LLMNetworking.streamData(for: req)
-        guard (200..<300).contains(status) else {
-            let errBytes = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
-            let errText = LLMNetworking.scrubErrorBody(String(decoding: errBytes, as: UTF8.self), secretKey: payload.apiKey)
-            throw LLMClientError.httpError(status, errText)
-        }
+            let (status, chunkStream) = try await LLMNetworking.streamData(for: req, trace: trace)
+            guard (200..<300).contains(status) else {
+                let errBytes = await LLMNetworking.collectErrorBody(from: chunkStream, maxBytes: 4096)
+                let errText = LLMNetworking.scrubErrorBody(String(decoding: errBytes, as: UTF8.self), secretKey: payload.apiKey)
+                throw LLMClientError.httpError(status, errText)
+            }
 
-        var sseDecoder = SSELineDecoder()
-        var accumulator = ResponsesStreamAccumulator()
-        accumulator.onIgnoreKnown = onIgnoreKnown
+            var sseDecoder = SSELineDecoder()
+            var accumulator = ResponsesStreamAccumulator()
+            accumulator.onIgnoreKnown = onIgnoreKnown
+            let tracedAction: @Sendable (ActionStep) -> Void = { step in
+                trace.markFirstAction()
+                onActionReady(step)
+            }
+            let tracedSay: @Sendable (String) -> Void = { delta in
+                trace.markFirstDelta()
+                onSayDelta(delta)
+            }
 
-        for try await chunk in chunkStream {
-            if Task.isCancelled { throw CancellationError() }
-            for data in sseDecoder.feedDataPayloads(chunk) {
+            for try await chunk in chunkStream {
+                if Task.isCancelled { throw CancellationError() }
+                for data in sseDecoder.feedDataPayloads(chunk) {
+                    trace.markFirstEvent()
+                    try accumulator.handleEvent(
+                        data,
+                        modelID: payload.modelID,
+                        secretKey: payload.apiKey,
+                        fastMode: fastMode,
+                        onActionReady: tracedAction,
+                        onSayDelta: tracedSay
+                    )
+                }
+            }
+            for data in sseDecoder.finishDataPayloads() {
                 try accumulator.handleEvent(
                     data,
                     modelID: payload.modelID,
                     secretKey: payload.apiKey,
                     fastMode: fastMode,
-                    onActionReady: onActionReady,
-                    onSayDelta: onSayDelta
+                    onActionReady: tracedAction,
+                    onSayDelta: tracedSay
                 )
             }
-        }
-        for data in sseDecoder.finishDataPayloads() {
-            try accumulator.handleEvent(
-                data,
-                modelID: payload.modelID,
-                secretKey: payload.apiKey,
-                fastMode: fastMode,
-                onActionReady: onActionReady,
-                onSayDelta: onSayDelta
+
+            let parsed = try accumulator.finalize(using: self, modelID: payload.modelID, fastMode: fastMode)
+            trace.setUsage(parsed.usage)
+            trace.setToolCall(.valid)
+            let elapsed = start.duration(to: clock.now)
+            let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
+
+            var result = LLMResponseResult(
+                plan: parsed.plan,
+                latencyMs: ms,
+                modelUsed: payload.modelID,
+                usage: parsed.usage
             )
+            result.trace = trace.finish()
+            return result
+        } catch {
+            trace.finish(error: error)
+            throw error
         }
-
-        let parsed = try accumulator.finalize(using: self, modelID: payload.modelID, fastMode: fastMode)
-        let elapsed = start.duration(to: clock.now)
-        let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
-
-        return LLMResponseResult(
-            plan: parsed.plan,
-            latencyMs: ms,
-            modelUsed: payload.modelID,
-            usage: parsed.usage
-        )
     }
 
     private func sendResponsesRequest(

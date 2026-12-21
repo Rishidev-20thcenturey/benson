@@ -72,6 +72,21 @@ public sealed class OrchestratorUpgradeTests
     }
 
     [Test]
+    public void WindowsAndLinuxPrompts_StayLean_AndCheckTogglesBeforePressing()
+    {
+        const string toggleRule = "Before pressing a toggle (play/pause, on/off, mute), check its current state; if it already shows what was asked, the step is done.";
+        foreach (var prompt in new[] { JarvisPrompts.WindowsSystemPrompt, JarvisPrompts.LinuxSystemPrompt })
+        {
+            Assert.That(prompt.ReplaceLineEndings("\n").Length, Is.LessThanOrEqualTo(2500));
+            Assert.That(prompt, Does.Contain(toggleRule));
+            Assert.That(prompt, Does.Contain("Ctrl+C"));
+            Assert.That(prompt, Does.Contain("Ctrl+V"));
+            Assert.That(prompt, Does.Not.Contain("\u2014"));
+            Assert.That(prompt, Does.Not.Contain("\u2013"));
+        }
+    }
+
+    [Test]
     public void SystemPrompt_IsLeanWindowsPromptWithZeroEmOrEnDashes_AndFullSchema()
     {
         Assert.That(JarvisPrompts.SystemPrompt.Length, Is.LessThanOrEqualTo(2500));

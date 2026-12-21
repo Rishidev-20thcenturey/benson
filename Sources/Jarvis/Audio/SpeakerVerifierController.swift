@@ -224,6 +224,22 @@ public final class SpeakerVerifierController {
         }
     }
 
+    /// Deletes the downloaded embedding model (from Settings > Local Models). The enrolled voice
+    /// profile stays, so Voice ID works again after a fresh download; the on/off preference is kept.
+    public func removeCachedModel() {
+        guard activeDownloadTask == nil else { return }
+        let keepEnabled = isEnabled
+        setEnabled(false)
+        try? FileManager.default.removeItem(at: Self.cachedModelURL())
+        isModelInstalled = Self.isModelCachedOnDisk()
+        statusNote = ""
+        AppState.shared.appendLog("Voice ID model removed from disk")
+        if keepEnabled {
+            setEnabled(true)
+        }
+        onStateChanged?()
+    }
+
     /// Explicitly downloads and validates only `wespeaker_v2.mlmodelc` from FluidAudio's pinned
     /// `FluidInference/speaker-diarization-coreml` revision (enforcing the HTTPS HuggingFace host allowlist).
     public func downloadModelIfNeeded(progress: (@MainActor (String) -> Void)? = nil) async -> Bool {

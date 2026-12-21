@@ -340,8 +340,20 @@ public final class PopoverMetricsState: ObservableObject {
 
     /// Callback wired by `JarvisAppDelegate` to dismiss the Settings popover and yield focus back to the user's app.
     public var onRequestCloseSettingsPopover: (() -> Void)?
-    /// Callback wired by `JarvisAppDelegate` to open the Settings popover (e.g. from a reply-card "Add Key" chip).
+    /// Callback wired by `JarvisAppDelegate` to open the menu-bar popover (e.g. from the pill).
     public var onRequestOpenSettingsPopover: (() -> Void)?
+    /// Callback wired by `JarvisAppDelegate` to open the Settings window on a page (e.g. Model & Keys
+    /// from a reply-card "Add Key" chip).
+    public var onRequestOpenSettingsWindow: ((SettingsPage) -> Void)?
+
+    /// Opens the Settings window on `page`, or the popover when the window is not wired (tests).
+    public func openSettings(page: SettingsPage) {
+        if let open = onRequestOpenSettingsWindow {
+            open(page)
+        } else {
+            onRequestOpenSettingsPopover?()
+        }
+    }
 
     private init() {}
 
@@ -769,9 +781,18 @@ public final class AppState: ObservableObject {
     @Published public var pauseListeningWhenLocked: Bool {
         didSet { UserDefaults.standard.set(pauseListeningWhenLocked, forKey: "jarvis.pauseListeningWhenLocked") }
     }
-    /// Where the status pill sits along the top of the screen (default center).
-    @Published public var statusPillPlacement: StatusPillPlacement {
-        didSet { UserDefaults.standard.set(statusPillPlacement.rawValue, forKey: "jarvis.statusPillPlacement") }
+    /// Where the top bar sits on each display (default top center). Dragging the bar sets it;
+    /// the old left, center or right setting is migrated on first read.
+    @Published public var topBarPositions: TopBarPositions {
+        didSet {
+            guard topBarPositions != oldValue else { return }
+            topBarPositions.save(to: .standard)
+        }
+    }
+
+    /// Puts the top bar back at top center on every display.
+    public func resetTopBarPosition() {
+        topBarPositions = .standard
     }
 
     // Verified Dec 2026 model IDs + Custom OpenAI-compatible provider (OpenRouter, Gemini, Groq, Ollama/MLX)
@@ -872,7 +893,7 @@ public final class AppState: ObservableObject {
         self.preferredInputDeviceUID = defaults.string(forKey: "jarvis.preferredInputDeviceUID") ?? ""
         self.preferBuiltInMicWithBluetooth = defaults.object(forKey: "jarvis.preferBuiltInMicWithBluetooth") as? Bool ?? false
         self.pauseListeningWhenLocked = defaults.object(forKey: "jarvis.pauseListeningWhenLocked") as? Bool ?? true
-        self.statusPillPlacement = StatusPillPlacement(rawValue: defaults.string(forKey: "jarvis.statusPillPlacement") ?? "") ?? .topCenter
+        self.topBarPositions = TopBarPositions.load(from: defaults)
 
         self.openAIFastModel = "gpt-6-luna"
         self.openAIVisionModel = "gpt-6-luna"

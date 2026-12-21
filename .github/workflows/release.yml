@@ -53,28 +53,30 @@ jobs:
     needs: mac-test
     # GitHub Actions `macos-latest` runners are Apple Silicon (arm64).
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      # Optional: sign with a fixed self-signed certificate (see scripts/make_signing_cert.sh).
-      # Every release then has the same designated requirement, so macOS keeps the Accessibility,
-      # Screen Recording and Keychain grants across updates. This is not Developer ID signing or
-      # notarization: Gatekeeper still warns on first launch.
-      #
-      # With none of the three secrets set, this step does nothing and the build is ad-hoc signed,
-      # exactly as before. With the secrets set, any signing failure fails the job: it never
-      # falls back to ad-hoc silently.
-      - name: Import signing certificate (optional)
+      # The app is signed with the Developer ID certificate in BENSON_SIGN_P12_BASE64 (a base64
+      # .p12), BENSON_SIGN_P12_PASSWORD and BENSON_SIGN_IDENTITY (its name), then notarized by
+      # Apple. A pushed tag needs all of them. A dry run without them (a pull request from a fork)
+      # builds ad-hoc signed and skips notarization. Partly set secrets always fail the job, and
+      # a signing failure never falls back to ad-hoc.
+      - name: Import Developer ID certificate
         id: signing
         env:
           P12_BASE64: ${{ secrets.BENSON_SIGN_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.BENSON_SIGN_P12_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.BENSON_SIGN_IDENTITY }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           if [ -z "${P12_BASE64}" ] && [ -z "${P12_PASSWORD}" ] && [ -z "${SIGN_IDENTITY}" ]; then
-            echo "No signing secrets configured: building ad-hoc signed."
+            if [ "${IS_TAG}" = "true" ]; then
+              echo "::error::A release must be signed and notarized. Set BENSON_SIGN_P12_BASE64, BENSON_SIGN_P12_PASSWORD and BENSON_SIGN_IDENTITY."
+              exit 1
+            fi
+            echo "::warning::No signing secrets (a pull request from a fork?): building ad-hoc signed, without notarization."
             echo "mode=adhoc" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -82,19 +84,26 @@ jobs:
             echo "::error::Signing is partly configured. Set all three secrets (BENSON_SIGN_P12_BASE64, BENSON_SIGN_P12_PASSWORD, BENSON_SIGN_IDENTITY) or none of them."
             exit 1
           fi
+          case "${SIGN_IDENTITY}" in
+            "Developer ID Application:"*) ;;
+            *)
+              echo "::error::BENSON_SIGN_IDENTITY must name a Developer ID Application certificate; notarization accepts no other."
+              exit 1
+              ;;
+          esac
 
           KEYCHAIN="${RUNNER_TEMP}/benson-signing.keychain-db"
           P12_FILE="${RUNNER_TEMP}/benson-signing.p12"
-          CERT_FILE="${RUNNER_TEMP}/benson-signing-cert.pem"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
           echo "keychain=${KEYCHAIN}" >> "$GITHUB_OUTPUT"
 
           # Remember the keychain search list so the cleanup step can restore it.
           security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "${RUNNER_TEMP}/benson-original-keychains.txt"
 
+          umask 077
           if ! printf '%s' "${P12_BASE64}" | base64 --decode > "${P12_FILE}" 2> /dev/null || [ ! -s "${P12_FILE}" ]; then
             rm -f "${P12_FILE}"
-            echo "::error::BENSON_SIGN_P12_BASE64 is not valid base64. Paste the contents of benson-signing.p12.base64 exactly."
+            echo "::error::BENSON_SIGN_P12_BASE64 is not valid base64 of a .p12 file."
             exit 1
           fi
 
@@ -104,7 +113,7 @@ jobs:
 
           if ! security import "${P12_FILE}" -k "${KEYCHAIN}" -P "${P12_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security > /dev/null 2>&1; then
             rm -f "${P12_FILE}"
-            echo "::error::Could not import the signing certificate. Check BENSON_SIGN_P12_PASSWORD, and that the .p12 came from scripts/make_signing_cert.sh."
+            echo "::error::Could not import the signing certificate. Check BENSON_SIGN_P12_PASSWORD and that the .p12 holds the certificate with its private key."
             exit 1
           fi
           rm -f "${P12_FILE}"
@@ -120,84 +129,59 @@ jobs:
           # (The `${array[@]+...}` form keeps bash 3.2 with `set -u` happy when the list is empty.)
           security list-keychains -d user -s "${KEYCHAIN}" ${ORIGINAL_KEYCHAINS[@]+"${ORIGINAL_KEYCHAINS[@]}"}
 
-          # Captured first and matched with a here-string: a pipe into `grep -q` can end in SIGPIPE
-          # under `pipefail` and look like a failure.
-          IDENTITIES="$(security find-identity -p codesigning "${KEYCHAIN}" 2>&1 || true)"
-          if ! grep -F -q -- "${SIGN_IDENTITY}" <<< "${IDENTITIES}"; then
-            echo "::error::The imported certificate does not contain a code-signing identity named BENSON_SIGN_IDENTITY. The secret must match the name given to scripts/make_signing_cert.sh."
+          # A Developer ID certificate is valid only with Apple's intermediate certificate, which a
+          # runner may not have. Adding Apple's published intermediates is harmless: one that does
+          # not chain to Apple's root (already trusted by macOS) makes nothing valid.
+          # (Captured first and matched with a here-string: a pipe into `grep -q` can end in SIGPIPE
+          # under `pipefail` and look like a failure.)
+          VALID="$(security find-identity -v -p codesigning "${KEYCHAIN}" 2>&1 || true)"
+          if ! grep -F -q -- "\"${SIGN_IDENTITY}\"" <<< "${VALID}"; then
+            for ca in DeveloperIDG2CA DeveloperIDCA; do
+              CA_FILE="${RUNNER_TEMP}/${ca}.cer"
+              if curl -fsSL --retry 3 --proto '=https' -o "${CA_FILE}" "https://www.apple.com/certificateauthority/${ca}.cer"; then
+                security import "${CA_FILE}" -k "${KEYCHAIN}" > /dev/null 2>&1 || true
+              fi
+              rm -f "${CA_FILE}"
+            done
+            VALID="$(security find-identity -v -p codesigning "${KEYCHAIN}" 2>&1 || true)"
+          fi
+          if ! grep -F -q -- "\"${SIGN_IDENTITY}\"" <<< "${VALID}"; then
+            echo "::error::The imported .p12 has no valid code-signing identity named BENSON_SIGN_IDENTITY (expired, revoked, or not a Developer ID Application certificate)."
             exit 1
           fi
 
-          # A self-signed certificate is not trusted by default, and codesign refuses an untrusted
-          # identity ("no identity found", checked locally with a throwaway certificate). So trust it
-          # for code signing on this throwaway runner. If that fails, fall back to signing by the
-          # certificate's SHA-1 fingerprint so the untrusted=1 tolerance path works as intended.
-          CERT_SHA1=""
-          if security find-certificate -c "${SIGN_IDENTITY}" -p "${KEYCHAIN}" > "${CERT_FILE}" 2> /dev/null && [ -s "${CERT_FILE}" ]; then
-            CERT_SHA1="$(openssl x509 -in "${CERT_FILE}" -noout -fingerprint -sha1 2>/dev/null | sed -e 's/^.*=//' -e 's/://g' | tr 'a-f' 'A-F' || true)"
-            sudo security authorizationdb write com.apple.trust-settings.admin allow > /dev/null 2>&1 || true
-            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "${CERT_FILE}" > /dev/null 2>&1 \
-              || sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${CERT_FILE}" > /dev/null 2>&1 \
-              || echo "::warning::Could not mark the signing certificate as trusted on this runner. Continuing; the signing probe decides."
-          fi
-          rm -f "${CERT_FILE}"
-          if [ -z "${CERT_SHA1}" ]; then
-            MATCHED_IDENTITY="$(grep -F -m 1 -- "${SIGN_IDENTITY}" <<< "${IDENTITIES}" || true)"
-            CERT_SHA1="$(sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]].*/\1/p' <<< "${MATCHED_IDENTITY}" || true)"
-          fi
-
-          # Prove the identity can sign before spending the build time.
-          EFFECTIVE_SIGN_REF="${SIGN_IDENTITY}"
+          # Prove the identity signs the way notarization needs (Hardened Runtime and a secure
+          # timestamp) before spending the build time.
           PROBE="${RUNNER_TEMP}/benson-sign-probe"
           PROBE_LOG="${RUNNER_TEMP}/benson-probe.log"
           cp /usr/bin/true "${PROBE}"
-          if ! codesign --force --sign "${EFFECTIVE_SIGN_REF}" "${PROBE}" > "${PROBE_LOG}" 2>&1; then
-            if [[ "${CERT_SHA1}" =~ ^[0-9A-Fa-f]{40}$ ]] && codesign --force --sign "${CERT_SHA1}" "${PROBE}" > "${PROBE_LOG}" 2>&1; then
-              echo "::warning::Signing by name failed for the untrusted self-signed certificate; using SHA-1 fingerprint instead."
-              EFFECTIVE_SIGN_REF="${CERT_SHA1}"
-            else
-              sed -e 's/^/codesign: /' "${PROBE_LOG}" || true
-              rm -f "${PROBE}" "${PROBE_LOG}"
-              echo "::error::codesign could not sign with the imported certificate. The release is not built (it will not fall back to ad-hoc signing)."
-              exit 1
-            fi
-          fi
-          # Signed. Does verification accept the certificate here? If the only complaint is that
-          # the self-signed certificate is not trusted, the signature itself is still intact and
-          # the designated requirement is still stable, so the build may proceed with that noted.
-          if codesign --verify --strict "${PROBE}" > "${PROBE_LOG}" 2>&1; then
-            echo "untrusted=0" >> "$GITHUB_OUTPUT"
-          elif grep -q "CSSMERR_TP_NOT_TRUSTED" "${PROBE_LOG}"; then
-            echo "::warning::The signing certificate is not trusted on this runner. Signatures are intact; verification will tolerate only that one finding."
-            echo "untrusted=1" >> "$GITHUB_OUTPUT"
-          else
+          if ! codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${PROBE}" > "${PROBE_LOG}" 2>&1 \
+             || ! codesign --verify --strict "${PROBE}" >> "${PROBE_LOG}" 2>&1; then
             sed -e 's/^/codesign: /' "${PROBE_LOG}" || true
             rm -f "${PROBE}" "${PROBE_LOG}"
-            echo "::error::A binary signed with the imported certificate did not verify. The release is not built."
+            echo "::error::codesign could not sign with the imported certificate. The release is not built (it will not fall back to ad-hoc signing)."
             exit 1
           fi
           rm -f "${PROBE}" "${PROBE_LOG}"
-          if [ "${EFFECTIVE_SIGN_REF}" != "${SIGN_IDENTITY}" ]; then
-            echo "sign_sha1=${EFFECTIVE_SIGN_REF}" >> "$GITHUB_OUTPUT"
-          fi
-          echo "Signing certificate imported and usable."
+          echo "Developer ID certificate imported and usable."
           echo "mode=signed" >> "$GITHUB_OUTPUT"
 
       - name: Build Benson.app (arm64)
         env:
           BENSON_BUILD_NUMBER: ${{ github.run_number }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
-          SIGNER_UNTRUSTED: ${{ steps.signing.outputs.untrusted }}
           SIGN_IDENTITY: ${{ secrets.BENSON_SIGN_IDENTITY }}
-          SIGN_SHA1: ${{ steps.signing.outputs.sign_sha1 }}
         run: |
           set -euo pipefail
-          export BENSON_VERSION="${RELEASE_TAG#v}"
+          # A tag sets the version. A dry run keeps the version in scripts/build_app.sh, so Apple
+          # checks the same kind of bundle a release ships.
+          case "${RELEASE_TAG}" in
+            *-dryrun) ;;
+            *) export BENSON_VERSION="${RELEASE_TAG#v}" ;;
+          esac
           if [ "${SIGNING_MODE}" = "signed" ]; then
-            export BENSON_SIGN_IDENTITY="${SIGN_SHA1:-${SIGN_IDENTITY}}"
-            if [ "${SIGNER_UNTRUSTED}" = "1" ]; then
-              export BENSON_ALLOW_UNTRUSTED_SIGNER=1
-            fi
+            export BENSON_SIGN_IDENTITY="${SIGN_IDENTITY}"
+            export BENSON_SIGN_TIMESTAMP=1
           else
             export BENSON_SIGN_IDENTITY="-"
           fi
@@ -206,45 +190,134 @@ jobs:
       - name: Verify signature and print designated requirement
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
-          SIGNER_UNTRUSTED: ${{ steps.signing.outputs.untrusted }}
         run: |
           set -euo pipefail
           VERIFY_LOG="${RUNNER_TEMP}/benson-verify.log"
           if ! codesign --verify --strict --deep build/Benson.app > "${VERIFY_LOG}" 2>&1; then
-            if [ "${SIGNING_MODE}" = "signed" ] && [ "${SIGNER_UNTRUSTED}" = "1" ] && grep -q "CSSMERR_TP_NOT_TRUSTED" "${VERIFY_LOG}"; then
-              echo "::warning::Signature intact; the self-signed certificate is not trusted on this runner."
-            else
-              sed -e 's/^/codesign: /' "${VERIFY_LOG}" || true
-              echo "::error::The built app did not pass signature verification."
-              exit 1
-            fi
+            sed -e 's/^/codesign: /' "${VERIFY_LOG}" || true
+            echo "::error::The built app did not pass signature verification."
+            exit 1
           fi
-          DETAILS="$(codesign -dvv build/Benson.app 2>&1 || true)"
+          rm -f "${VERIFY_LOG}"
           if [ "${SIGNING_MODE}" = "signed" ]; then
-            # Signing was requested: an ad-hoc result is a failure, not a fallback.
-            if grep -q '^Signature=adhoc' <<< "${DETAILS}"; then
-              echo "::error::Signing secrets are set, but the app came out ad-hoc signed."
+            # Notarization needs every executable signed with Developer ID, the Hardened Runtime
+            # and a secure timestamp: check the app and each helper before sending it to Apple.
+            for code in build/Benson.app build/Benson.app/Contents/Helpers/*; do
+              [ -e "${code}" ] || continue
+              DETAILS="$(codesign -dvv "${code}" 2>&1 || true)"
+              NAME="${code#build/}"
+              if ! grep -q '^Authority=Developer ID Application:' <<< "${DETAILS}"; then
+                echo "::error::${NAME} is not signed with a Developer ID Application certificate."
+                exit 1
+              fi
+              if ! grep -q '^Timestamp=' <<< "${DETAILS}"; then
+                echo "::error::${NAME} has no secure timestamp."
+                exit 1
+              fi
+              if ! grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]*\(.*runtime.*\)' <<< "${DETAILS}"; then
+                echo "::error::${NAME} is not signed with the Hardened Runtime."
+                exit 1
+              fi
+              echo "${NAME}: Developer ID, Hardened Runtime, timestamped."
+            done
+            if codesign -d --entitlements - --xml build/Benson.app 2> /dev/null | grep -q 'com.apple.security.get-task-allow'; then
+              echo "::error::The app carries the get-task-allow entitlement, which notarization refuses."
               exit 1
             fi
-            if ! grep -q '^Authority=' <<< "${DETAILS}"; then
-              echo "::error::Signing secrets are set, but the app has no signing authority."
-              exit 1
-            fi
-            echo "Signed with the release certificate."
           else
-            echo "Ad-hoc signed (no signing secrets configured)."
+            echo "Ad-hoc signed (no signing secrets)."
           fi
           # This line must be identical on every signed release. If it changes, macOS treats the
           # update as a different app and users have to grant permissions again.
           echo "Designated requirement:"
           codesign -d -r- build/Benson.app 2>&1 | grep -v '^Executable=' || true
 
-      - name: Remove signing keychain
+      # Apple checks the signed app for malware and issues a ticket; stapling the ticket to the app
+      # lets Gatekeeper accept it even offline. BENSON_NOTARY_KEY_P8 is an App Store Connect API key
+      # (the base64 of its .p8 file), with BENSON_NOTARY_KEY_ID and BENSON_NOTARY_ISSUER_ID.
+      - name: Notarize and staple
+        if: steps.signing.outputs.mode == 'signed'
+        timeout-minutes: 45
+        env:
+          NOTARY_KEY_P8: ${{ secrets.BENSON_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.BENSON_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.BENSON_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NOTARY_KEY_P8}" ] || [ -z "${NOTARY_KEY_ID}" ] || [ -z "${NOTARY_ISSUER_ID}" ]; then
+            echo "::error::The app is Developer ID signed but cannot be notarized. Set BENSON_NOTARY_KEY_P8, BENSON_NOTARY_KEY_ID and BENSON_NOTARY_ISSUER_ID."
+            exit 1
+          fi
+          NOTARY_DIR="${RUNNER_TEMP}/benson-notary"
+          rm -rf "${NOTARY_DIR}"
+          mkdir -m 700 "${NOTARY_DIR}"
+          KEY_FILE="${NOTARY_DIR}/key.p8"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          umask 077
+          if ! printf '%s' "${NOTARY_KEY_P8}" | base64 --decode > "${KEY_FILE}" 2> /dev/null \
+             || ! grep -q -- '-----BEGIN PRIVATE KEY-----' "${KEY_FILE}"; then
+            echo "::error::BENSON_NOTARY_KEY_P8 is not the base64 of an App Store Connect API key (.p8)."
+            exit 1
+          fi
+
+          ZIP="${NOTARY_DIR}/Benson-notarize.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/Benson.app "${ZIP}"
+
+          RESULT="${NOTARY_DIR}/submit.json"
+          set +e
+          xcrun notarytool submit "${ZIP}" \
+            --key "${KEY_FILE}" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}" \
+            --wait --timeout 40m --output-format json > "${RESULT}" 2> "${NOTARY_DIR}/submit.err"
+          SUBMIT_EXIT=$?
+          set -e
+          SUBMISSION_ID="$(plutil -extract id raw -o - "${RESULT}" 2> /dev/null || true)"
+          STATUS="$(plutil -extract status raw -o - "${RESULT}" 2> /dev/null || true)"
+          echo "Notarization submission ${SUBMISSION_ID:-unknown}: ${STATUS:-no status} (notarytool exit ${SUBMIT_EXIT})"
+
+          print_log() {
+            if [ -n "${SUBMISSION_ID}" ]; then
+              xcrun notarytool log "${SUBMISSION_ID}" \
+                --key "${KEY_FILE}" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}" \
+                "${NOTARY_DIR}/log.json" > /dev/null 2>&1 || true
+              if [ -s "${NOTARY_DIR}/log.json" ]; then
+                echo "Notarization log:"
+                cat "${NOTARY_DIR}/log.json"
+                echo
+              fi
+            fi
+          }
+
+          if [ "${STATUS}" != "Accepted" ]; then
+            sed -e 's/^/notarytool: /' "${NOTARY_DIR}/submit.err" || true
+            print_log
+            echo "::error::Notarization did not come back Accepted (status: ${STATUS:-none})."
+            exit 1
+          fi
+          # Accepted can still carry warnings worth reading.
+          print_log
+          rm -f "${KEY_FILE}"
+
+          xcrun stapler staple build/Benson.app
+          xcrun stapler validate build/Benson.app
+          # Gatekeeper's own verdict, as on a user's Mac: it must say Notarized Developer ID.
+          ASSESS="$(spctl --assess --type execute -vv build/Benson.app 2>&1 || true)"
+          echo "${ASSESS}"
+          if grep -q 'override=security disabled' <<< "${ASSESS}"; then
+            echo "::warning::Gatekeeper is turned off on this runner, so its verdict is not available; the stapled ticket validated above."
+          elif ! grep -q 'source=Notarized Developer ID' <<< "${ASSESS}"; then
+            echo "::error::Gatekeeper does not accept the stapled app as notarized."
+            exit 1
+          fi
+          codesign --verify --strict --deep build/Benson.app
+          echo "Notarized and stapled."
+
+      - name: Remove signing keychain and notary key
         if: always()
         env:
           KEYCHAIN: ${{ steps.signing.outputs.keychain }}
         run: |
           set -uo pipefail
+          rm -rf "${RUNNER_TEMP}/benson-notary"
           if [ -n "${KEYCHAIN:-}" ]; then
             if [ -s "${RUNNER_TEMP}/benson-original-keychains.txt" ]; then
               ORIGINAL_KEYCHAINS=()
@@ -257,10 +330,11 @@ jobs:
             fi
             security delete-keychain "${KEYCHAIN}" > /dev/null 2>&1 || true
           fi
-          rm -f "${RUNNER_TEMP}/benson-signing.p12" "${RUNNER_TEMP}/benson-signing-cert.pem" \
-            "${RUNNER_TEMP}/benson-sign-probe" "${RUNNER_TEMP}/benson-probe.log" \
-            "${RUNNER_TEMP}/benson-verify.log" "${RUNNER_TEMP}/benson-original-keychains.txt"
+          rm -f "${RUNNER_TEMP}/benson-signing.p12" "${RUNNER_TEMP}/benson-sign-probe" \
+            "${RUNNER_TEMP}/benson-probe.log" "${RUNNER_TEMP}/benson-verify.log" \
+            "${RUNNER_TEMP}/benson-original-keychains.txt"
 
+      # Zipped after stapling, so the archive carries the notarization ticket.
       - name: Package release archive
         run: |
           set -euo pipefail

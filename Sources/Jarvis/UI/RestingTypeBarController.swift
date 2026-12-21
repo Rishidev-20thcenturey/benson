@@ -427,7 +427,11 @@ final class RestingTypeBarController {
         let pillNotchTop = pillScreen.flatMap { frame in NSScreen.screens.first(where: { $0.frame == frame }) }?
             .safeAreaInsets.top ?? 0
         let slot = pillScreen.map {
-            RestingTypeBarLayout.pillSlotFrame(placement: appState.statusPillPlacement, screenFrame: $0, notchTop: pillNotchTop)
+            RestingTypeBarLayout.pillSlotFrame(
+                placement: appState.topBarPositions.fallback.legacyPlacement ?? .topCenter,
+                screenFrame: $0,
+                notchTop: pillNotchTop
+            )
         }
         return RestingTypeBarPolicy.Inputs(
             isEnabled: RestingTypeBarSettings.isEnabled(),
@@ -633,28 +637,5 @@ final class RestingTypeBarController {
         p.contentView = host
         panel = p
         return p
-    }
-}
-
-// MARK: - Settings row
-
-/// Toggle for "Always show the type bar", placed next to the command bar hotkey in Settings.
-struct AlwaysShowTypeBarToggleRow: View {
-    let hotkeyName: String?
-    private var activationHint: String {
-        hotkeyName.map { "Click it or press \($0) to type." } ?? "Click it to type."
-    }
-    @AppStorage(RestingTypeBarSettings.defaultsKey) private var isOn: Bool = RestingTypeBarSettings.defaultValue
-
-    var body: some View {
-        Toggle(isOn: $isOn) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Always show command bar")
-                Text("Keeps Benson's compact input and voice bar at the top of the screen while idle. \(activationHint)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
     }
 }

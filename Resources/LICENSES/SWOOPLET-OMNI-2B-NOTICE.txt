@@ -1,0 +1,30 @@
+Optional local click model: Swooplet-Omni-2B
+=============================================
+
+Swooplet-Omni-2B by Kareem Gameel, built on Liquid AI's LFM3-Omni-2B (LFM Open License v1.0).
+https://huggingface.co/kareemgameel/Swooplet-Omni-2B
+
+Benson does not ship these model files. When "Local Click Model (Experimental)" is switched on in
+Settings, Benson downloads them from Hugging Face (revision 0f8d064e60c59f5667f71f74227ac145b0d3e4b9),
+checks each one against its SHA-256, and keeps the model's LICENSE and NOTICE.txt next to them. The
+licence is in LFM-OPEN-LICENSE-1.0.txt in this folder. Benson's code that talks to the model was
+written from the model card; it contains no code from the Swooplet app or its examples.
+
+The model's NOTICE.txt, reproduced as published:
+
+Swooplet-Omni-2B is a changed version of LFM3-Omni-2B by Liquid AI, Inc.
+https://huggingface.co/LiquidAI/LFM3-Omni-2B (revision 8a1db8d1217a2d50931d2b2e65038c9b362e2a83)
+LFM3-Omni-2B is made available under the LFM Open License v1.0, see LICENSE. The same licence applies to this version,
+including its limit for commercial use by companies with 10 million US dollars or more in yearly revenue.
+
+CHANGES: the files were modified. The language and vision parts were fine-tuned (LoRA) to control a computer, and the result was
+converted to GGUF and made smaller (Q4_K_M and Q8_0). This is not an official Liquid AI model.
+
+Training data
+- GroundCUA by ServiceNow (MIT), https://huggingface.co/datasets/ServiceNow/GroundCUA
+- AgentNet by XLANG Lab (MIT), https://huggingface.co/datasets/xlangai/AgentNet
+- Screen2AX-Task by MacPaw Research (Apache-2.0), https://huggingface.co/datasets/macpaw-research/Screen2AX-Task
+- Spoken commands made with Piper voices trained on LibriTTS-R and VCTK (CC BY 4.0). Some of the texts were written down by
+  Earlybird-29M (MIT), https://huggingface.co/sahilmahendrakar/Earlybird-29M
+
+Keep this notice and the LICENSE file when you share these files.

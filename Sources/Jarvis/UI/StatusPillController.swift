@@ -54,6 +54,23 @@ private final class UnifiedBarState: ObservableObject {
     @Published var notchHeight: CGFloat = 0
     @Published var notchWidth: CGFloat = 0
     @Published var topBleed: CGFloat = 0
+    /// How big the bar is drawn: tucked into the notch, a small pill, or the full bar.
+    @Published var form: TopBarForm = .full
+    /// Distance from the top of the window to the top of the bar (or, when `opensAbove`, from the
+    /// bottom of the window to the bottom of the bar).
+    @Published var barEdgeInset: CGFloat = 6
+    /// The bar sits in the lower half of its display: cards open above it, and it grows upward.
+    @Published var opensAbove: Bool = false
+    /// Distance from the bar's resting center to the left and right limits of its display, so
+    /// wider content (typing, a confirmation) shifts inward instead of running off screen.
+    @Published var leftRoom: CGFloat = 100_000
+    @Published var rightRoom: CGFloat = 100_000
+    @Published var isAtTopCenter: Bool = true
+
+    /// Horizontal shift that keeps something `width` wide, centered on the bar, on screen.
+    func offset(forWidth width: CGFloat) -> CGFloat {
+        TopBarGeometry.centeringOffset(width: width, leftRoom: leftRoom, rightRoom: rightRoom)
+    }
 }
 
 /// Unified pure-black top morphing command & status bar:
@@ -79,6 +96,51 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
     private static let compactRowHeight: CGFloat = 36
     private static let floatingCompactRowHeight: CGFloat = 38
     private static let typingRowHeight: CGFloat = 48
+    /// Transparent space between the bar and the window edge it hangs from, for the appear animation.
+    private static let barEdgePadding: CGFloat = 6
+    /// Transparent space on the far side of the bar. Nothing is drawn there: the bar has no shadow.
+    private static let barFarPadding: CGFloat = 8
+    /// Space the confirmation card and the background tab preview need next to the bar.
+    private static let confirmCardExtent: CGFloat = 310
+    private static let backgroundTabCardExtent: CGFloat = 166
+    /// Widths of what can sit next to the bar, so it can be kept on screen.
+    nonisolated static let confirmCardWidth: CGFloat = 336
+    nonisolated static let backgroundTabCardWidth: CGFloat = 192
+    nonisolated static let pausedRowWidth: CGFloat = 344
+    nonisolated static let undoRowMaxWidth: CGFloat = 296
+    /// How long the pointer rests on the small bar before it opens up.
+    private static let hoverDwellNanos: UInt64 = 150_000_000
+    /// How long the full bar stays open after the pointer leaves or Benson finishes.
+    private static let collapseDelayNanos: UInt64 = 700_000_000
+    /// Long enough for the bar's spring to settle before its window shrinks to fit.
+    private static let panelShrinkDelay: TimeInterval = 0.36
+
+    /// Where everything in the bar's window went on the last sync, in AppKit screen coordinates.
+    private struct BarLayout {
+        let screen: TopBarScreen
+        /// The full bar at rest, where the user placed it.
+        let restFrame: CGRect
+        let panelFrame: CGRect
+        /// The bar as currently drawn (its size depends on the form and the state).
+        let barRect: CGRect
+        /// The confirmation card or background tab preview next to the bar, if one is showing.
+        let cardRect: CGRect?
+        let opensAbove: Bool
+        let form: TopBarForm
+        /// Where the pointer counts as being on the bar (it keeps the full bar open).
+        let hoverZone: CGRect
+    }
+
+    /// One press on the bar, from mouse down to mouse up.
+    private struct PointerSession {
+        let startMouse: CGPoint
+        let startBarFrame: CGRect
+        let isSynthetic: Bool
+        var isMoving = false
+        var isReleased = false
+        var barFrame: CGRect?
+        var screenFrame: CGRect?
+    }
 
     private var panel: StatusPillPanel?
     private let barState = UnifiedBarState()
@@ -86,13 +148,27 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var hideDebounceTask: Task<Void, Never>?
     private var presentTask: Task<Void, Never>?
-    private var shrinkFrameTask: Task<Void, Never>?
+    private var panelShrinkTask: Task<Void, Never>?
+    private var panelShrinkAllowedAt: Date?
     private var syntheticBackoffTask: Task<Void, Never>?
+    private var hoverDwellTask: Task<Void, Never>?
+    private var hoverPollTask: Task<Void, Never>?
+    private var collapseHoldTask: Task<Void, Never>?
+    private var isPointerOverBar = false
+    private var wasActiveExpanded = false
+    private var isPopoverOpen = false
+    private weak var popoverWindow: NSWindow?
+    /// Lets the snapshot tests place the bar on a made-up display, and show it as if hovered.
+    var snapshotScreenOverride: (screen: TopBarScreen, notchWidth: CGFloat)?
+    var snapshotForcesPointerOver = false
     private var visibilityToken: UInt64 = 0
     private var isTemporarilyDodged: Bool = false
     private var isSyntheticBackedOff: Bool = false
     private var pinnedScreenFrame: NSRect?
-    private var dragOriginX: CGFloat?
+    private var pointer: PointerSession?
+    private var mouseUpMonitor: Any?
+    private var layout: BarLayout?
+    private var lastAnnouncedRestFrame: CGRect?
     private var previousApp: NSRunningApplication?
     private var commandHistory: [String] = []
     private var historyIndex: Int?
@@ -330,13 +406,21 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Which slot a bar dropped with its center at `centerX` snaps to (thirds of the screen).
-    public nonisolated static func placement(forCenterX centerX: CGFloat, screenFrame: NSRect) -> StatusPillPlacement {
-        guard screenFrame.width > 0 else { return .topCenter }
-        let fraction = (centerX - screenFrame.minX) / screenFrame.width
-        if fraction < 1.0 / 3.0 { return .topLeft }
-        if fraction > 2.0 / 3.0 { return .topRight }
-        return .topCenter
+    /// Width of the full bar at rest: the compact bar width, or wider for a notch over 220 pt.
+    public nonisolated static func restingBarWidth(notchWidth: CGFloat) -> CGFloat {
+        max(compactBarWidth, notchWidth + 44)
+    }
+
+    /// Width of the full bar in a state, for keeping it on screen. Rows that size themselves
+    /// (undo, guide) use their widest.
+    nonisolated static func fullBarWidth(mode: UnifiedBarDisplayMode, notchWidth: CGFloat, isPaused: Bool) -> CGFloat {
+        let resting = restingBarWidth(notchWidth: notchWidth)
+        switch mode {
+        case .typing: return NotchBarLayout.barWidth
+        case .undoChip: return max(undoRowMaxWidth, notchWidth + 28)
+        case .working: return isPaused ? pausedRowWidth : resting
+        case .ready, .hidden: return resting
+        }
     }
 
     /// The screen the user is working on: the one under the mouse, else the main one.
@@ -372,10 +456,10 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
             .store(in: &cancellables)
 
         appState.$isSessionAwake
-            .combineLatest(appState.$errorPillLabel, appState.$statusPillPlacement, appState.$isWakeListeningEnabled)
-            .combineLatest(appState.$isListeningPausedForLock, appState.$pausedByUserTakeover)
+            .combineLatest(appState.$errorPillLabel, appState.$topBarPositions, appState.$isWakeListeningEnabled)
+            .combineLatest(appState.$isListeningPausedForLock, appState.$pausedByUserTakeover, appState.$replyText.map { $0 != nil }.removeDuplicates())
             .receive(on: RunLoop.main)
-            .sink { [weak self] _, _, _ in
+            .sink { [weak self] _, _, _, _ in
                 self?.sync(appState: appState)
             }
             .store(in: &cancellables)
@@ -426,6 +510,29 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
 
         observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { controller in
             controller.pinnedScreenFrame = nil
+            controller.sync(appState: appState)
+        }
+
+        // The menu bar panel drops from Benson's icon on the right of the menu bar. While it is
+        // open the bar stays out of its way.
+        observe(NotificationCenter.default, NSPopover.willShowNotification) { controller in
+            controller.isPopoverOpen = true
+            controller.sync(appState: appState)
+        }
+        let shown = NotificationCenter.default.addObserver(forName: NSPopover.didShowNotification, object: nil, queue: .main) { [weak self] note in
+            // Delivered on the main queue.
+            nonisolated(unsafe) let object = note.object
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isPopoverOpen = true
+                self.popoverWindow = (object as? NSPopover)?.contentViewController?.view.window
+                self.sync(appState: appState)
+            }
+        }
+        observers.append((center: NotificationCenter.default, token: shown))
+        observe(NotificationCenter.default, NSPopover.didCloseNotification) { controller in
+            controller.isPopoverOpen = false
+            controller.popoverWindow = nil
             controller.sync(appState: appState)
         }
 
@@ -510,6 +617,7 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
 
     public func showCommandBar(preferredPreviousApp: NSRunningApplication? = nil) {
         let appState = AppState.shared
+        LocalClickServer.prewarmIfEnabled()
         // Remember whatever app the user was working in BEFORE taking keyboard focus to type.
         if let preferredPreviousApp {
             previousApp = preferredPreviousApp
@@ -523,11 +631,10 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
             mouseLocation: NSEvent.mouseLocation,
             screenFrames: NSScreen.screens.map(\.frame)
         )
-        shrinkFrameTask?.cancel()
-        shrinkFrameTask = nil
         syntheticBackoffTask?.cancel()
         syntheticBackoffTask = nil
         isSyntheticBackedOff = false
+        cancelPointerSession()
 
         barState.isSteeringMode = JarvisOrchestrator.shared.hasRunningTask
         barState.placeholder = ThingsToTry.placeholder(forIndex: placeholderIndex)
@@ -539,14 +646,18 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         barState.focusTrigger += 1
 
         sync(appState: appState)
-        guard let panel else { return }
+        guard let panel, !isRenderingSnapshot else { return }
         panel.allowsKeyFocus = true
         panel.level = NotchCommandBarController.panelWindowLevel
         panel.sharingType = .none
-        panel.ignoresMouseEvents = false
+        // `ignoresMouseEvents` is never set on this window, so clicks on its transparent parts
+        // pass through to whatever is underneath.
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }
+
+    /// Set by the snapshot tests: typing opens without taking keyboard focus.
+    var isRenderingSnapshot = false
 
     public func hideCommandBar(restoreFocus: Bool = false) {
         let appState = AppState.shared
@@ -565,19 +676,9 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
             self.restoreFocus(to: previousApp)
         }
 
+        // The window shrinks once the bar's spring has finished collapsing (see `applyPanelFrame`).
         guard wasTyping else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            sync(appState: appState)
-            return
-        }
-        // Let the SwiftUI width spring finish collapsing before shrinking the window frame.
-        shrinkFrameTask?.cancel()
-        shrinkFrameTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 190_000_000)
-            guard !Task.isCancelled, let self, !self.barState.isTyping else { return }
-            self.shrinkFrameTask = nil
-            self.sync(appState: appState)
-        }
+        sync(appState: appState)
     }
 
     public func windowDidResignKey(_ notification: Notification) {
@@ -684,24 +785,16 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
 
     /// Global macOS top-left rect of the visible bar region (nil when hidden).
     public var visibleCGFrame: CGRect? {
-        guard let panel, panel.isVisible, let primaryH = NSScreen.screens.first?.frame.height else { return nil }
-        let f = panel.frame
+        guard let panel, panel.isVisible, let layout, let primaryH = NSScreen.screens.first?.frame.height else { return nil }
         let appState = AppState.shared
-        let barCGTop = primaryH - f.maxY
+        let rect: CGRect
         if appState.pendingConfirmation != nil || appState.backgroundPiPThumbnail != nil || barState.isTyping {
-            return CGRect(x: f.origin.x, y: barCGTop, width: f.width, height: f.height)
+            rect = panel.frame
+        } else {
+            // Just the bar, so clicks beside it never trigger needless dodges.
+            rect = layout.barRect.insetBy(dx: -8, dy: -7)
         }
-        // Return the compact visible bar footprint so clicks outside the pill never trigger unnecessary dodges.
-        let visibleW: CGFloat = min(f.width, max(280, barState.notchWidth + 60))
-        let visibleH: CGFloat = barState.isNotchDocked
-            ? (barState.notchHeight + barState.topBleed + Self.compactRowHeight + 6)
-            : (Self.floatingCompactRowHeight + 14)
-        return CGRect(
-            x: f.midX - visibleW * 0.5,
-            y: barCGTop,
-            width: visibleW,
-            height: min(f.height, visibleH)
-        )
+        return Self.cgRect(fromAppKit: rect, primaryHeight: primaryH)
     }
 
     /// True if a global macOS top-left point intersects the currently visible bar panel.
@@ -710,31 +803,18 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         return rect.insetBy(dx: -padding, dy: -padding).contains(pt)
     }
 
-    private func computeConfirmationCardCGFrame(panelFrame: NSRect) -> CGRect? {
-        guard let primaryH = NSScreen.screens.first?.frame.height else { return nil }
-        let panelCG = CGRect(
-            x: panelFrame.origin.x,
-            y: primaryH - panelFrame.origin.y - panelFrame.height,
-            width: panelFrame.width,
-            height: panelFrame.height
-        )
-        let cardW: CGFloat = min(344, panelCG.width)
-        let headerH: CGFloat = barState.isNotchDocked
-            ? (barState.notchHeight + barState.topBleed + Self.compactRowHeight + 6)
-            : (Self.floatingCompactRowHeight + 12)
-        let cardH: CGFloat = max(80, panelCG.height - headerH)
-        return CGRect(
-            x: panelCG.midX - cardW * 0.5,
-            y: panelCG.minY + headerH,
-            width: cardW,
-            height: cardH
-        )
+    private static func cgRect(fromAppKit rect: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
     }
 
-    private func syncConfirmationCardAccessibility(appState: AppState, panelFrame: NSRect?) {
+    private func computeConfirmationCardCGFrame() -> CGRect? {
+        guard let card = layout?.cardRect, let primaryH = NSScreen.screens.first?.frame.height else { return nil }
+        return Self.cgRect(fromAppKit: card, primaryHeight: primaryH)
+    }
+
+    private func syncConfirmationCardAccessibility(appState: AppState) {
         if appState.pendingConfirmation != nil {
-            let rect = panelFrame.flatMap { computeConfirmationCardCGFrame(panelFrame: $0) }
-            AccessibilityEngine.setConfirmationCardVisible(true, cgFrame: rect)
+            AccessibilityEngine.setConfirmationCardVisible(true, cgFrame: computeConfirmationCardCGFrame())
         } else {
             AccessibilityEngine.setConfirmationCardVisible(false)
         }
@@ -743,14 +823,14 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
     /// True if a global macOS top-left point lands on (or within `padding` of) an active confirmation card.
     public func overlapsActiveConfirmation(_ pt: CGPoint, padding: CGFloat = 12) -> Bool {
         guard AppState.shared.pendingConfirmation != nil else { return false }
-        if let panel, let rect = computeConfirmationCardCGFrame(panelFrame: panel.frame) {
+        if panel != nil, let rect = computeConfirmationCardCGFrame() {
             return rect.insetBy(dx: -padding, dy: -padding).contains(pt)
         }
         return AccessibilityEngine.isPointInsideActiveConfirmationCard(pt, padding: padding)
     }
 
-    /// Briefly yields the floating bar panel during a hit-test / click / drag targeting the top-center
-    /// area so it NEVER blocks clicks or trips SafetyGate.
+    /// Briefly yields the floating bar panel during a hit-test / click / drag targeting the area
+    /// around the bar so it NEVER blocks clicks or trips SafetyGate.
     public func withTemporaryDodge<T>(for point: CGPoint, _ body: @MainActor () async -> T) async -> T {
         guard AppState.shared.pendingConfirmation == nil,
               !barState.isTyping,
@@ -759,18 +839,53 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
             return await body()
         }
         isTemporarilyDodged = true
-        panel.ignoresMouseEvents = true
+        // Ordered out, the panel cannot take the click. (`ignoresMouseEvents` stays unset so the
+        // transparent parts of the window keep passing clicks through.)
         panel.orderOut(nil)
         CATransaction.flush()
         try? await Task.sleep(nanoseconds: 25_000_000)
         defer {
             self.isTemporarilyDodged = false
-            panel.ignoresMouseEvents = false
             if !self.isSyntheticBackedOff && self.isActiveState(appState: AppState.shared) {
                 panel.orderFrontRegardless()
             }
         }
         return await body()
+    }
+
+    /// Where the bar sits, for anything that follows it (the reply card).
+    public struct Anchor: Equatable, Sendable {
+        /// The display, in AppKit screen coordinates.
+        public let screenFrame: CGRect
+        /// The full bar at rest, in AppKit screen coordinates.
+        public let barFrame: CGRect
+        /// The bar is in the lower half of its display, so cards open above it.
+        public let opensAbove: Bool
+    }
+
+    /// The bar's place on the display it is on, or would appear on. Nil without displays.
+    public func currentAnchor(appState: AppState = .shared) -> Anchor? {
+        if let layout, panel?.isVisible == true {
+            return Anchor(screenFrame: layout.screen.frame, barFrame: layout.restFrame, opensAbove: layout.opensAbove)
+        }
+        guard let placement = resolvePlacement(appState: appState, adoptPinned: false) else { return nil }
+        let rest = placement.restFrame
+        return Anchor(
+            screenFrame: placement.screen.frame,
+            barFrame: rest,
+            opensAbove: TopBarGeometry.cardsOpenAbove(barFrame: rest, on: placement.screen)
+        )
+    }
+
+    /// The display the bar is on, for Settings.
+    public var currentDisplayKey: String? {
+        layout?.screen.key ?? resolvePlacement(appState: .shared, adoptPinned: false)?.screen.key
+    }
+
+    /// Puts the bar back at top center on every display.
+    public func moveToTopCenter() {
+        cancelPointerSession()
+        AppState.shared.resetTopBarPosition()
     }
 
     public func hide() {
@@ -779,10 +894,13 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         hideDebounceTask = nil
         presentTask?.cancel()
         presentTask = nil
-        shrinkFrameTask?.cancel()
-        shrinkFrameTask = nil
+        cancelPanelShrink()
         syntheticBackoffTask?.cancel()
         syntheticBackoffTask = nil
+        cancelPointerSession()
+        endPointerHover()
+        collapseHoldTask?.cancel()
+        collapseHoldTask = nil
         isTemporarilyDodged = false
         isSyntheticBackedOff = false
         barState.isTyping = false
@@ -832,8 +950,8 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         currentDisplayMode(appState: appState) != .hidden
     }
 
-    private func desiredPanelWidth(for appState: AppState) -> CGFloat {
-        if barState.isTyping || shrinkFrameTask != nil {
+    private func basePanelWidth(for appState: AppState) -> CGFloat {
+        if barState.isTyping {
             return Self.typingPanelWidth
         }
         if appState.pendingConfirmation != nil {
@@ -842,53 +960,303 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         return Self.compactPanelWidth
     }
 
-    private func desiredPanelHeight(for appState: AppState, isNotchDocked: Bool, notchTop: CGFloat, topBleed: CGFloat) -> CGFloat {
-        let rowHeight: CGFloat
-        if barState.isTyping {
-            rowHeight = Self.typingRowHeight
-        } else {
-            rowHeight = isNotchDocked ? Self.compactRowHeight : Self.floatingCompactRowHeight
-        }
-        let headerHeight: CGFloat = isNotchDocked
-            ? (notchTop + topBleed + rowHeight)
-            : (6 + rowHeight)
-        let extraBelow: CGFloat
+    /// The confirmation card or the background tab preview, when one shows next to the bar.
+    private func cardInfo(for appState: AppState) -> (width: CGFloat, extent: CGFloat)? {
         if appState.pendingConfirmation != nil {
-            extraBelow = 310
-        } else if appState.backgroundPiPThumbnail != nil && !barState.isTyping {
-            extraBelow = 166
-        } else if barState.isTyping || shrinkFrameTask != nil {
-            extraBelow = NotchBarLayout.bottomPadding
+            return (Self.confirmCardWidth, Self.confirmCardExtent)
+        }
+        if appState.backgroundPiPThumbnail != nil && !barState.isTyping {
+            return (Self.backgroundTabCardWidth, Self.backgroundTabCardExtent)
+        }
+        return nil
+    }
+
+    // MARK: - Placement
+
+    private struct Placement {
+        let nsScreen: NSScreen?
+        let screen: TopBarScreen
+        let notchWidth: CGFloat
+        let notchHeight: CGFloat
+        let topBleed: CGFloat
+        let spot: TopBarSpot
+        /// The full bar at rest where the user placed it (or where it is being dragged).
+        let restFrame: CGRect
+        var hasNotch: Bool { notchHeight > 0 && notchWidth > 0 }
+    }
+
+    /// Picks the display (pinned while busy, else the one in use, else the main one) and the
+    /// bar's resting frame on it.
+    private func resolvePlacement(appState: AppState, adoptPinned: Bool) -> Placement? {
+        if let override = snapshotScreenOverride {
+            let ts = override.screen
+            let notchH = ts.safeAreaTop
+            let size = CGSize(width: Self.restingBarWidth(notchWidth: override.notchWidth), height: Self.floatingCompactRowHeight)
+            let spot = appState.topBarPositions.spot(forDisplay: ts.key)
+            let rest = (pointer?.isMoving == true ? pointer?.barFrame : nil)
+                ?? TopBarGeometry.barFrame(for: spot, barSize: size, on: ts)
+            return Placement(nsScreen: nil, screen: ts, notchWidth: override.notchWidth, notchHeight: notchH,
+                             topBleed: NotchBarLayout.topBleed, spot: spot, restFrame: rest)
+        }
+        let screens = NSScreen.screens
+        let frames = screens.map(\.frame)
+        var pinned = pinnedScreenFrame
+        if let moving = pointer, moving.isMoving, let frame = moving.screenFrame {
+            pinned = frame
+        }
+        guard let index = TopBarGeometry.screenIndex(pinnedFrame: pinned, mouseLocation: NSEvent.mouseLocation, frames: frames) else {
+            return nil
+        }
+        let screen = screens[index]
+        if adoptPinned { pinnedScreenFrame = screen.frame }
+        let ts = TopBarDisplay.screen(screen)
+        let notchH = screen.safeAreaInsets.top
+        let notchW = RestingTypeBarLayout.notchWidth(
+            screenWidth: screen.frame.width,
+            notchTop: notchH,
+            leftAreaWidth: screen.auxiliaryTopLeftArea?.width,
+            rightAreaWidth: screen.auxiliaryTopRightArea?.width
+        )
+        let size = CGSize(width: Self.restingBarWidth(notchWidth: notchW), height: Self.floatingCompactRowHeight)
+        let spot = appState.topBarPositions.spot(forDisplay: ts.key)
+        let rest: CGRect
+        if let moving = pointer, moving.isMoving, let frame = moving.barFrame {
+            rest = frame
         } else {
-            extraBelow = 34
+            rest = TopBarGeometry.barFrame(for: spot, barSize: size, on: ts)
         }
-        return headerHeight + extraBelow
+        return Placement(
+            nsScreen: screen,
+            screen: ts,
+            notchWidth: notchW,
+            notchHeight: notchH,
+            topBleed: NotchBarLayout.resolvedTopBleed(screenFrame: screen.frame, otherScreenFrames: frames),
+            spot: spot,
+            restFrame: rest
+        )
     }
 
-    // MARK: - Dragging the bar to another slot along the top edge
+    // MARK: - Pointer: click, drag, hover
 
-    func continueDrag() {
-        guard !barState.isTyping, let panel, let screenFrame = pinnedScreenFrame ?? NSScreen.main?.frame else { return }
-        let mouseX = NSEvent.mouseLocation.x
-        let w = panel.frame.width
-        let minX = screenFrame.minX + 4
-        let maxX = screenFrame.maxX - w - 4
-        let originX = min(max(mouseX - w / 2.0, minX), max(minX, maxX))
-        dragOriginX = originX
-        panel.setFrameOrigin(NSPoint(x: originX, y: panel.frame.origin.y))
+    /// Mouse down or drag on the bar (a SwiftUI drag gesture with no minimum distance).
+    fileprivate func pointerChanged() {
+        guard !barState.isTyping else { return }
+        let mouse = NSEvent.mouseLocation
+        guard var session = pointer, !session.isReleased else {
+            guard let layout else { return }
+            pointer = PointerSession(
+                startMouse: mouse,
+                startBarFrame: layout.restFrame,
+                isSynthetic: isCurrentEventSynthetic()
+            )
+            installMouseUpMonitor()
+            return
+        }
+        // Benson's own synthetic drags never move the bar.
+        guard !session.isSynthetic else { return }
+        let dx = mouse.x - session.startMouse.x
+        let dy = mouse.y - session.startMouse.y
+        if !session.isMoving {
+            guard hypot(dx, dy) >= TopBarGeometry.dragThreshold else { return }
+            session.isMoving = true
+            endPointerHover()
+        }
+        let proposed = session.startBarFrame.offsetBy(dx: dx, dy: dy)
+        if let override = snapshotScreenOverride {
+            session.barFrame = TopBarGeometry.draggedBarFrame(proposed: proposed, on: override.screen)
+            session.screenFrame = override.screen.frame
+        } else {
+            let screens = NSScreen.screens
+            guard let index = TopBarGeometry.screenIndex(for: CGPoint(x: proposed.midX, y: proposed.midY), in: screens.map(\.frame)) else { return }
+            let screen = screens[index]
+            let notchW = RestingTypeBarLayout.notchWidth(
+                screenWidth: screen.frame.width,
+                notchTop: screen.safeAreaInsets.top,
+                leftAreaWidth: screen.auxiliaryTopLeftArea?.width,
+                rightAreaWidth: screen.auxiliaryTopRightArea?.width
+            )
+            // The bar is a little wider on a display with a wide notch.
+            let width = Self.restingBarWidth(notchWidth: notchW)
+            let sized = CGRect(x: proposed.midX - width / 2, y: proposed.maxY - proposed.height, width: width, height: proposed.height)
+            session.barFrame = TopBarGeometry.draggedBarFrame(proposed: sized, on: TopBarDisplay.screen(screen))
+            session.screenFrame = screen.frame
+            pinnedScreenFrame = screen.frame
+        }
+        pointer = session
+        sync(appState: AppState.shared)
     }
 
-    func finishDrag(appState: AppState) {
-        defer {
-            dragOriginX = nil
-            sync(appState: appState)
+    /// Mouse up on the bar. A press that never moved is a click; a drag is never a click.
+    fileprivate func pointerEnded(onClick: () -> Void) {
+        finishPointerSession()
+        guard let session = pointer else { return }
+        pointer = nil
+        if session.isSynthetic {
+            triggerSyntheticClickBackoff()
+            return
         }
-        guard !barState.isTyping, let panel, let screenFrame = pinnedScreenFrame ?? NSScreen.main?.frame else { return }
-        let slot = Self.placement(forCenterX: panel.frame.midX, screenFrame: screenFrame)
-        if appState.statusPillPlacement != slot {
-            appState.statusPillPlacement = slot
+        if !session.isMoving {
+            onClick()
         }
     }
+
+    /// Mouse up, seen before SwiftUI hands it to the gesture (and even if the view under the
+    /// pointer was replaced mid-drag). Commits a drag; leaves a click to `pointerEnded`.
+    private func finishPointerSession() {
+        removeMouseUpMonitor()
+        guard var session = pointer, !session.isReleased else { return }
+        session.isReleased = true
+        pointer = session
+        guard session.isMoving, let frame = session.barFrame else { return }
+        let screen: TopBarScreen?
+        if let override = snapshotScreenOverride {
+            screen = override.screen
+        } else {
+            screen = NSScreen.screens.first(where: { $0.frame == session.screenFrame }).map(TopBarDisplay.screen)
+        }
+        // A drag is never a click, and the gesture's own end may never arrive, so it ends here.
+        pointer = nil
+        if let screen {
+            let spot = TopBarGeometry.spot(forBarFrame: frame, on: screen)
+            var positions = AppState.shared.topBarPositions
+            positions.setSpot(spot, forDisplay: screen.key)
+            if snapshotScreenOverride == nil { pinnedScreenFrame = screen.frame }
+            if positions != AppState.shared.topBarPositions {
+                AppState.shared.topBarPositions = positions
+            }
+        }
+        // The pointer is still on the bar: it stays open until the pointer leaves.
+        beginPointerHover()
+    }
+
+    private func cancelPointerSession() {
+        removeMouseUpMonitor()
+        guard pointer != nil else { return }
+        pointer = nil
+    }
+
+    private func installMouseUpMonitor() {
+        removeMouseUpMonitor()
+        mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.finishPointerSession()
+            }
+            return event
+        }
+    }
+
+    private func removeMouseUpMonitor() {
+        if let monitor = mouseUpMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseUpMonitor = nil
+        }
+    }
+
+    /// The pointer entered the bar. The small bar opens after a short rest, so sweeping across the
+    /// top of the screen does not set it off.
+    fileprivate func pointerEnteredBar() {
+        guard !isPointerOverBar, hoverDwellTask == nil else { return }
+        let dwell = (layout?.form ?? .full) == .full ? 0 : Self.hoverDwellNanos
+        hoverDwellTask = Task { @MainActor [weak self] in
+            if dwell > 0 { try? await Task.sleep(nanoseconds: dwell) }
+            guard !Task.isCancelled, let self else { return }
+            self.hoverDwellTask = nil
+            guard let zone = self.layout?.hoverZone, zone.contains(NSEvent.mouseLocation) else { return }
+            self.beginPointerHover()
+        }
+    }
+
+    private func beginPointerHover() {
+        isPointerOverBar = true
+        collapseHoldTask?.cancel()
+        collapseHoldTask = nil
+        sync(appState: AppState.shared)
+        // The bar can move away from under the pointer as it opens (out of the notch), so the
+        // pointer leaving is checked against the whole area the bar covers, not by SwiftUI.
+        hoverPollTask?.cancel()
+        hoverPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.pointer?.isMoving == true { continue }
+                let inside = self.layout?.hoverZone.contains(NSEvent.mouseLocation) ?? false
+                guard !inside else { continue }
+                self.hoverPollTask = nil
+                self.isPointerOverBar = false
+                self.startCollapseHold()
+                self.sync(appState: AppState.shared)
+                return
+            }
+        }
+    }
+
+    private func endPointerHover() {
+        hoverDwellTask?.cancel()
+        hoverDwellTask = nil
+        hoverPollTask?.cancel()
+        hoverPollTask = nil
+        isPointerOverBar = false
+    }
+
+    /// Keeps the full bar open a moment after the pointer leaves or Benson finishes.
+    private func startCollapseHold() {
+        collapseHoldTask?.cancel()
+        collapseHoldTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.collapseDelayNanos)
+            guard !Task.isCancelled, let self else { return }
+            self.collapseHoldTask = nil
+            self.sync(appState: AppState.shared)
+        }
+    }
+
+    // MARK: - Window frame
+
+    /// Sets the window frame. When the bar shrinks in place, the window keeps its size until the
+    /// bar's spring has settled, so the shrinking bar is never cut off.
+    private func applyPanelFrame(_ desired: NSRect, to panel: NSPanel, anchoredAtTop: Bool) {
+        let current = panel.frame
+        guard current != desired else {
+            cancelPanelShrink()
+            return
+        }
+        let sameAnchor = abs(current.midX - desired.midX) < 1
+            && (anchoredAtTop ? abs(current.maxY - desired.maxY) < 1 : abs(current.minY - desired.minY) < 1)
+        let containsDesired = current.insetBy(dx: -0.5, dy: -0.5).contains(desired)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if panel.isVisible, sameAnchor, !reduceMotion, !(pointer?.isMoving ?? false) {
+            let grown = current.union(desired)
+            if containsDesired || grown != desired {
+                if grown != current { panel.setFrame(grown, display: true) }
+                let now = Date()
+                if let allowed = panelShrinkAllowedAt, now >= allowed {
+                    panelShrinkAllowedAt = nil
+                    panel.setFrame(desired, display: true)
+                    return
+                }
+                if panelShrinkAllowedAt == nil {
+                    panelShrinkAllowedAt = now.addingTimeInterval(Self.panelShrinkDelay)
+                    panelShrinkTask?.cancel()
+                    panelShrinkTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: UInt64(Self.panelShrinkDelay * 1_000_000_000) + 10_000_000)
+                        guard !Task.isCancelled, let self else { return }
+                        self.panelShrinkTask = nil
+                        self.sync(appState: AppState.shared)
+                    }
+                }
+                return
+            }
+        }
+        cancelPanelShrink()
+        panel.setFrame(desired, display: true)
+    }
+
+    private func cancelPanelShrink() {
+        panelShrinkTask?.cancel()
+        panelShrinkTask = nil
+        panelShrinkAllowedAt = nil
+    }
+
+    // MARK: - Sync
 
     private func sync(appState: AppState) {
         let shouldShow = isActiveState(appState: appState) && !isSyntheticBackedOff
@@ -926,6 +1294,7 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
                 }
                 self.hideDebounceTask = nil
                 self.barState.isVisible = false
+                self.cancelPanelShrink()
                 self.panel?.allowsKeyFocus = false
                 self.panel?.orderOut(nil)
                 AccessibilityEngine.setConfirmationCardVisible(false)
@@ -940,69 +1309,212 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         presentTask?.cancel()
         presentTask = nil
 
-        if pinnedScreenFrame == nil || !NSScreen.screens.contains(where: { $0.frame == pinnedScreenFrame }) {
-            pinnedScreenFrame = Self.screenFrameInUse(
-                mouseLocation: NSEvent.mouseLocation,
-                screenFrames: NSScreen.screens.map(\.frame)
-            )
-        }
-        let screen = NSScreen.screens.first(where: { $0.frame == pinnedScreenFrame }) ?? NSScreen.screens.first ?? NSScreen.main
-        guard let screen else {
-            syncConfirmationCardAccessibility(appState: appState, panelFrame: nil)
+        guard var placement = resolvePlacement(appState: appState, adoptPinned: true) else {
+            syncConfirmationCardAccessibility(appState: appState)
             return
         }
 
-        let rawNotchTop = screen.safeAreaInsets.top
-        let notchW = RestingTypeBarLayout.notchWidth(
-            screenWidth: screen.frame.width,
-            notchTop: rawNotchTop,
-            leftAreaWidth: screen.auxiliaryTopLeftArea?.width,
-            rightAreaWidth: screen.auxiliaryTopRightArea?.width
+        let mode = currentDisplayMode(appState: appState)
+        let isDragging = pointer?.isMoving == true
+        // Benson finishing (or a reply closing) keeps the full bar open a moment before it shrinks.
+        let formInputsBase = TopBarFormPolicy.Inputs(
+            mode: mode,
+            isDragging: isDragging,
+            isReplyShowing: appState.replyText != nil,
+            spot: placement.spot,
+            hasNotch: placement.hasNotch
         )
-        // The bar always floats below the menu bar as its own pill, in every state, and never merges
-        // into the notch. The notch still sets its width (`notchWidth` above).
-        let isNotchDocked = false
-        let topBleed = isNotchDocked
-            ? NotchBarLayout.resolvedTopBleed(screenFrame: screen.frame, otherScreenFrames: NSScreen.screens.map(\.frame))
-            : 0
+        let activeExpanded = TopBarFormPolicy.needsFullBar(formInputsBase)
+        if wasActiveExpanded && !activeExpanded && !isPointerOverBar && collapseHoldTask == nil {
+            startCollapseHold()
+        }
+        wasActiveExpanded = activeExpanded
+        var formInputs = formInputsBase
+        formInputs.isPointerHolding = isPointerOverBar || snapshotForcesPointerOver
+        formInputs.isHeldOpen = collapseHoldTask != nil
+        formInputs.isMenuBarPanelOpen = isPopoverOpen
+        if !barState.isVisible || !barState.isPresented {
+            // Appearing: no hold, no hover from an earlier showing.
+            formInputs.isHeldOpen = false
+        }
+        let form = TopBarFormPolicy.form(formInputs)
 
-        if barState.isNotchDocked != isNotchDocked { barState.isNotchDocked = isNotchDocked }
-        if barState.notchHeight != rawNotchTop { barState.notchHeight = rawNotchTop }
-        if barState.notchWidth != notchW { barState.notchWidth = notchW }
-        if barState.topBleed != topBleed { barState.topBleed = topBleed }
+        let screen = placement.screen
+        let area = TopBarGeometry.bounds(on: screen)
+        let isPaused = appState.pausedByUserTakeover
+        let fullWidth = Self.fullBarWidth(mode: mode, notchWidth: placement.notchWidth, isPaused: isPaused)
+        let rowHeight = barState.isTyping ? Self.typingRowHeight : Self.floatingCompactRowHeight
+        let card = cardInfo(for: appState)
 
-        let targetWidth = desiredPanelWidth(for: appState)
-        let targetHeight = desiredPanelHeight(for: appState, isNotchDocked: isNotchDocked, notchTop: rawNotchTop, topBleed: topBleed)
+        // Tucked into the notch at rest, the bar's window hangs from the very top of the screen,
+        // and the full bar drops out of the notch to its usual place below the menu bar.
+        var notchLayout = placement.hasNotch && placement.spot == .topCenter && !isDragging
+        var opensAbove = notchLayout ? false : TopBarGeometry.cardsOpenAbove(barFrame: placement.restFrame, on: screen)
 
-        let originX: CGFloat
-        if let dragX = dragOriginX {
-            originX = dragX
-        } else if barState.isTyping && isNotchDocked {
-            originX = (screen.frame.midX - targetWidth / 2.0).rounded()
-        } else {
-            originX = Self.panelOriginX(
-                placement: appState.statusPillPlacement,
-                screenFrame: screen.frame,
-                panelWidth: targetWidth
-            ).rounded()
+        // Keep clear of the menu bar panel.
+        if isPopoverOpen, let popover = popoverWindow?.frame, form != .notch {
+            let size = TopBarFormPolicy.size(
+                for: form,
+                fullSize: CGSize(width: fullWidth, height: rowHeight),
+                notchWidth: placement.notchWidth,
+                notchHeight: placement.notchHeight,
+                topBleed: placement.topBleed
+            )
+            let rest = placement.restFrame
+            var content = CGRect(
+                x: rest.midX - size.width / 2,
+                y: opensAbove ? rest.minY : rest.maxY - size.height,
+                width: size.width,
+                height: size.height
+            )
+            if let card {
+                content = content.union(CGRect(
+                    x: rest.midX - card.width / 2,
+                    y: opensAbove ? rest.maxY : rest.minY - card.extent,
+                    width: card.width,
+                    height: card.extent
+                ))
+            }
+            if let dx = TopBarGeometry.sidewaysClearance(for: content, avoiding: popover, within: area) {
+                if dx != 0 {
+                    placement = Placement(
+                        nsScreen: placement.nsScreen, screen: screen, notchWidth: placement.notchWidth,
+                        notchHeight: placement.notchHeight, topBleed: placement.topBleed, spot: placement.spot,
+                        restFrame: placement.restFrame.offsetBy(dx: dx, dy: 0)
+                    )
+                    notchLayout = false
+                    opensAbove = TopBarGeometry.cardsOpenAbove(barFrame: placement.restFrame, on: screen)
+                }
+            } else {
+                // No room beside the panel: step aside until it closes.
+                panel?.orderOut(nil)
+                return
+            }
         }
 
+        let rest = placement.restFrame
+        let leftRoom = rest.midX - area.minX
+        let rightRoom = area.maxX - rest.midX
+        let shellSize = TopBarFormPolicy.size(
+            for: form,
+            fullSize: CGSize(width: fullWidth, height: rowHeight),
+            notchWidth: placement.notchWidth,
+            notchHeight: placement.notchHeight,
+            topBleed: placement.topBleed
+        )
+        let barOffset = form == .notch ? 0 : TopBarGeometry.centeringOffset(width: shellSize.width, leftRoom: leftRoom, rightRoom: rightRoom)
+        let cardOffset = card.map { TopBarGeometry.centeringOffset(width: $0.width, leftRoom: leftRoom, rightRoom: rightRoom) } ?? 0
+
+        // Panel: centered on the bar, hanging from the top of the screen (notch), from just above
+        // the bar (upper half) or from just below it (lower half).
+        let panelHalfWidth: CGFloat
+        switch form {
+        case .notch:
+            panelHalfWidth = placement.notchWidth / 2 + 4
+        case .compact:
+            panelHalfWidth = shellSize.width / 2 + 12
+        case .full:
+            panelHalfWidth = max(
+                basePanelWidth(for: appState) / 2,
+                abs(barOffset) + shellSize.width / 2 + 12,
+                card.map { abs(cardOffset) + $0.width / 2 + 12 } ?? 0
+            )
+        }
+        // An even width keeps the window centered on the same whole point in every form.
+        let panelWidth = ceil(panelHalfWidth) * 2
+        let edgeInset: CGFloat
+        let panelHeight: CGFloat
         let originY: CGFloat
-        if isNotchDocked {
-            originY = screen.frame.maxY + topBleed - targetHeight
+        let barRect: CGRect
+        let cardRect: CGRect?
+        let barMidX = rest.midX + barOffset
+        if notchLayout {
+            let panelTop = screen.frame.maxY + placement.topBleed
+            let barTopInset = panelTop - rest.maxY
+            if form == .notch {
+                edgeInset = 0
+                panelHeight = shellSize.height + 4
+            } else {
+                edgeInset = barTopInset
+                panelHeight = barTopInset + shellSize.height + Self.barFarPadding + (card.map { 6 + $0.extent } ?? 0)
+            }
+            originY = panelTop - panelHeight
+            barRect = CGRect(x: barMidX - shellSize.width / 2, y: panelTop - edgeInset - shellSize.height,
+                             width: shellSize.width, height: shellSize.height)
+        } else if opensAbove {
+            edgeInset = Self.barEdgePadding
+            panelHeight = edgeInset + shellSize.height + Self.barFarPadding + (card.map { 6 + $0.extent } ?? 0)
+            originY = rest.minY - edgeInset
+            barRect = CGRect(x: barMidX - shellSize.width / 2, y: rest.minY, width: shellSize.width, height: shellSize.height)
         } else {
-            let menuBarTop = max(rawNotchTop, 26)
-            originY = screen.frame.maxY - menuBarTop - targetHeight - 2
+            edgeInset = Self.barEdgePadding
+            panelHeight = edgeInset + shellSize.height + Self.barFarPadding + (card.map { 6 + $0.extent } ?? 0)
+            originY = rest.maxY + edgeInset - panelHeight
+            barRect = CGRect(x: barMidX - shellSize.width / 2, y: rest.maxY - shellSize.height, width: shellSize.width, height: shellSize.height)
+        }
+        if let card {
+            let cardMidX = rest.midX + cardOffset
+            let cardW = min(card.width + 8, panelWidth)
+            if opensAbove && !notchLayout {
+                cardRect = CGRect(x: cardMidX - cardW / 2, y: barRect.maxY + 6, width: cardW, height: max(80, card.extent - Self.barFarPadding))
+            } else {
+                let top = barRect.minY - 6
+                cardRect = CGRect(x: cardMidX - cardW / 2, y: top - max(80, card.extent - Self.barFarPadding), width: cardW, height: max(80, card.extent - Self.barFarPadding))
+            }
+        } else {
+            cardRect = nil
         }
 
-        let frame = NSRect(x: originX, y: originY, width: targetWidth, height: targetHeight)
+        let frame = NSRect(x: (rest.midX - panelWidth / 2).rounded(), y: originY, width: panelWidth, height: panelHeight)
+
+        // Where the pointer keeps the bar open: the bar and its cards, plus the notch it drops
+        // out of, so the pointer resting on the notch does not shut the bar it just opened.
+        var hoverZone = barRect
+        if let cardRect { hoverZone = hoverZone.union(cardRect) }
+        if notchLayout {
+            let notchSize = TopBarFormPolicy.size(for: .notch, fullSize: .zero, notchWidth: placement.notchWidth,
+                                                  notchHeight: placement.notchHeight, topBleed: placement.topBleed)
+            hoverZone = hoverZone.union(CGRect(x: rest.midX - notchSize.width / 2, y: screen.frame.maxY + placement.topBleed - notchSize.height,
+                                               width: notchSize.width, height: notchSize.height))
+        }
+        hoverZone = hoverZone.insetBy(dx: -6, dy: -6)
+
+        // Publish the layout to the view.
+        let roundedLeft = leftRoom.rounded()
+        let roundedRight = rightRoom.rounded()
+        if barState.isNotchDocked { barState.isNotchDocked = false }
+        if barState.notchHeight != placement.notchHeight { barState.notchHeight = placement.notchHeight }
+        if barState.notchWidth != placement.notchWidth { barState.notchWidth = placement.notchWidth }
+        if barState.topBleed != placement.topBleed { barState.topBleed = placement.topBleed }
+        if barState.form != form { barState.form = form }
+        if barState.barEdgeInset != edgeInset { barState.barEdgeInset = edgeInset }
+        if barState.opensAbove != opensAbove { barState.opensAbove = opensAbove }
+        if barState.leftRoom != roundedLeft { barState.leftRoom = roundedLeft }
+        if barState.rightRoom != roundedRight { barState.rightRoom = roundedRight }
+        let atTopCenter = appState.topBarPositions.isTopCenterEverywhere
+        if barState.isAtTopCenter != atTopCenter { barState.isAtTopCenter = atTopCenter }
+
+        layout = BarLayout(
+            screen: screen,
+            restFrame: rest,
+            panelFrame: frame,
+            barRect: barRect,
+            cardRect: cardRect,
+            opensAbove: opensAbove,
+            form: form,
+            hoverZone: hoverZone
+        )
+
         let existing = ensurePanelCreated(appState: appState, initialFrame: frame)
         existing.sharingType = (appState.stealthOnScreenShare || barState.isTyping) ? .none : .readOnly
         if !barState.isVisible {
             barState.isVisible = true
         }
-        if existing.frame != frame {
-            existing.setFrame(frame, display: true)
+        if existing.isVisible {
+            applyPanelFrame(frame, to: existing, anchoredAtTop: notchLayout || !opensAbove)
+        } else {
+            cancelPanelShrink()
+            if existing.frame != frame { existing.setFrame(frame, display: true) }
         }
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1027,13 +1539,18 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         } else if !barState.isPresented {
             barState.isPresented = true
         }
-        syncConfirmationCardAccessibility(appState: appState, panelFrame: existing.frame)
+        syncConfirmationCardAccessibility(appState: appState)
+
+        if lastAnnouncedRestFrame != rest {
+            lastAnnouncedRestFrame = rest
+            HUDOverlayController.shared.topBarDidMove()
+        }
     }
 
     @discardableResult
     private func ensurePanelCreated(appState: AppState, initialFrame: NSRect? = nil) -> StatusPillPanel {
         if let existing = panel { return existing }
-        let defaultHeight: CGFloat = 96
+        let defaultHeight: CGFloat = 60
         let frame: NSRect
         if let initialFrame {
             frame = initialFrame
@@ -1060,6 +1577,7 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         p.sharingType = appState.stealthOnScreenShare ? .none : .readOnly
         p.backgroundColor = .clear
         p.isOpaque = false
+        // No window shadow, and no SwiftUI shadow either: nothing is drawn outside the bar's shape.
         p.hasShadow = false
         p.hidesOnDeactivate = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -1085,6 +1603,19 @@ public final class StatusPillController: NSObject, NSWindowDelegate {
         self.panel = p
         return p
     }
+
+    /// The bar's window, for the snapshot tests.
+    var snapshotWindow: NSWindow? { panel }
+    /// The bar's current rect inside its window (top-left origin), for the snapshot tests.
+    var snapshotBarRectInWindow: CGRect? {
+        guard let layout, let panel else { return nil }
+        let f = panel.frame
+        return CGRect(x: layout.barRect.minX - f.minX, y: f.maxY - layout.barRect.maxY, width: layout.barRect.width, height: layout.barRect.height)
+    }
+    var snapshotForm: TopBarForm? { layout?.form }
+    /// The bar as drawn and its cards, in screen coordinates, for the snapshot tests.
+    var snapshotBarRect: CGRect? { layout?.barRect }
+    var snapshotCardRect: CGRect? { layout?.cardRect }
 }
 
 // MARK: - Live Voice Indicator (Isolated 20 Hz Subview Inside Ready / Open-Mic Bar)
@@ -1475,28 +2006,66 @@ private struct UnifiedTopBarView: View {
         if appState.phase == .thinking || appState.phase == .acting {
             return "Click to steer Benson. Drag to move the bar."
         }
-        return "Drag to move the bar to the left, center or right"
+        return "Drag to move the bar anywhere. Right-click to move it back."
     }
 
     private var barCornerRadius: CGFloat {
-        if barState.isNotchDocked {
-            return barState.isTyping ? NotchBarLayout.cornerRadius : 16
+        switch barState.form {
+        case .notch: return TopBarFormPolicy.notchCornerRadius
+        case .compact: return TopBarFormPolicy.compactSize.height / 2
+        case .full: return barState.isTyping ? NotchBarLayout.cornerRadius : 19
         }
-        return barState.isTyping ? NotchBarLayout.cornerRadius : 19
     }
 
-    private var dockedShape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(
-            topLeadingRadius: 0,
+    /// The bar's outline in every form. Tucked into the notch its top corners are square, so it
+    /// meets the top of the screen like the notch does; elsewhere it is a rounded pill. The radii
+    /// animate, so the notch shape morphs into the pill.
+    private var barShape: UnevenRoundedRectangle {
+        let top: CGFloat = barState.form == .notch ? 0 : barCornerRadius
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top,
             bottomLeadingRadius: barCornerRadius,
             bottomTrailingRadius: barCornerRadius,
-            topTrailingRadius: 0,
+            topTrailingRadius: top,
             style: .continuous
         )
     }
 
-    private var floatingShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: barCornerRadius, style: .continuous)
+    private var shellSize: CGSize? {
+        switch barState.form {
+        case .full:
+            return nil
+        case .compact:
+            return TopBarFormPolicy.compactSize
+        case .notch:
+            return TopBarFormPolicy.size(
+                for: .notch,
+                fullSize: .zero,
+                notchWidth: barState.notchWidth,
+                notchHeight: barState.notchHeight,
+                topBleed: barState.topBleed
+            )
+        }
+    }
+
+    private var currentFullBarWidth: CGFloat {
+        StatusPillController.fullBarWidth(
+            mode: displayMode,
+            notchWidth: barState.notchWidth,
+            isPaused: appState.pausedByUserTakeover
+        )
+    }
+
+    private var barOffsetX: CGFloat {
+        switch barState.form {
+        case .notch: return 0
+        case .compact: return barState.offset(forWidth: TopBarFormPolicy.compactSize.width)
+        case .full: return barState.offset(forWidth: currentFullBarWidth)
+        }
+    }
+
+    private var barAnimation: Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)
     }
 
     private var borderStrokeColor: Color {
@@ -1544,7 +2113,8 @@ private struct UnifiedTopBarView: View {
 
     var body: some View {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        ZStack(alignment: .top) {
+        let above = barState.opensAbove
+        ZStack(alignment: above ? .bottom : .top) {
             if barState.isTyping {
                 // Clicks outside the expanded typing bar dismiss typing and restore focus.
                 Color.clear
@@ -1554,35 +2124,24 @@ private struct UnifiedTopBarView: View {
                     }
             }
 
+            // In the lower half of the screen the cards open above the bar instead of below it.
             VStack(spacing: 6) {
-                unifiedBarShell
-                    .padding(.top, barState.isNotchDocked ? 0 : 6)
-                    .animation(
-                        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84),
-                        value: displayMode
-                    )
-
-                // SafetyGate Confirm popover unfolds cleanly beneath the unified bar.
-                if let pending = appState.pendingConfirmation {
-                    confirmPill(pending)
+                if above {
+                    barCards
                 }
-
-                // Background Browser Mini-PiP tucked cleanly beneath the bar.
-                if !barState.isTyping,
-                   appState.pendingConfirmation == nil,
-                   let thumbData = appState.backgroundPiPThumbnail,
-                   let nsImage = NSImage(data: thumbData) {
-                    backgroundPiPCard(
-                        image: nsImage,
-                        title: appState.backgroundPiPTabTitle,
-                        tabID: appState.backgroundPiPTabID
-                    )
+                unifiedBarShell
+                    .offset(x: barOffsetX)
+                    .padding(above ? .bottom : .top, barState.barEdgeInset)
+                    .animation(barAnimation, value: displayMode)
+                    .animation(barAnimation, value: barState.form)
+                if !above {
+                    barCards
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: above ? .bottom : .top)
             .opacity(barState.isPresented ? 1.0 : 0.0)
-            .scaleEffect(barState.isPresented ? 1.0 : 0.92, anchor: .top)
-            .offset(y: barState.isPresented ? 0 : -10)
+            .scaleEffect(barState.isPresented ? 1.0 : 0.92, anchor: above ? .bottom : .top)
+            .offset(y: barState.isPresented ? 0 : (above ? 10 : -10))
             .animation(
                 reduceMotion
                     ? nil
@@ -1624,57 +2183,116 @@ private struct UnifiedTopBarView: View {
         .environment(\.colorScheme, .dark)
     }
 
+    /// The confirmation card and the background tab preview, next to the bar.
+    @ViewBuilder
+    private var barCards: some View {
+        // SafetyGate Confirm popover unfolds cleanly next to the unified bar.
+        if let pending = appState.pendingConfirmation {
+            confirmPill(pending)
+                .offset(x: barState.offset(forWidth: StatusPillController.confirmCardWidth))
+        }
+
+        // Background Browser Mini-PiP tucked cleanly next to the bar.
+        if !barState.isTyping,
+           appState.pendingConfirmation == nil,
+           let thumbData = appState.backgroundPiPThumbnail,
+           let nsImage = NSImage(data: thumbData) {
+            backgroundPiPCard(
+                image: nsImage,
+                title: appState.backgroundPiPTabTitle,
+                tabID: appState.backgroundPiPTabID
+            )
+            .offset(x: barState.offset(forWidth: StatusPillController.backgroundTabCardWidth))
+        }
+    }
+
     // MARK: - Single Pure-Black Morphing Bar Shell
 
-    @ViewBuilder
+    /// The bar itself. Solid black inside its rounded shape and nothing outside it: no shadow, no
+    /// backdrop. (A SwiftUI shadow here used to be cut off by the window's top edge, which drew a
+    /// faint sharp-cornered rectangle behind the bar.)
     private var unifiedBarShell: some View {
-        let content = barContentRow
-            .frame(height: targetRowHeight)
-            .padding(.top, topSpacerHeight)
-            .background(Color.black)
-            .overlay(alignment: .bottom) {
-                if displayMode == .undoChip {
-                    DrainingHairlineBar(
-                        startedAt: appState.undoChipStartedAt,
-                        duration: appState.undoChipDuration,
-                        isPaused: appState.isUndoHoverPaused || !barState.isVisible,
-                        color: Color.white.opacity(0.55)
-                    )
-                }
+        let isFull = barState.form == .full
+        return ZStack {
+            switch barState.form {
+            case .full:
+                barContentRow
+                    .frame(height: targetRowHeight)
+                    .padding(.top, topSpacerHeight)
+                    .transition(.opacity)
+            case .compact:
+                compactRestingGlyph
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .contextMenu { moveToTopCenterMenuItem }
+                    .transition(.opacity)
+            case .notch:
+                // Nothing inside: it reads as part of the notch.
+                Color.clear
+                    .contentShape(Rectangle())
+                    .contextMenu { moveToTopCenterMenuItem }
+                    .accessibilityElement()
+                    .accessibilityLabel("Ask Benson")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { StatusPillController.shared.showCommandBar() }
             }
-
-        if barState.isNotchDocked {
-            content
-                .overlay {
-                    dockedShape
-                        .strokeBorder(borderStrokeColor, lineWidth: appState.steeringNotedFlash ? 1.15 : 0.75)
-                        .mask {
-                            Rectangle().padding(.top, NotchBarLayout.openTopInset)
-                        }
-                        .allowsHitTesting(false)
-                }
-                .clipShape(dockedShape)
-                .contentShape(dockedShape)
-                .shadow(
-                    color: Color.black.opacity(barState.isTyping ? 0.34 : 0.24),
-                    radius: barState.isTyping ? 12 : 8,
-                    y: barState.isTyping ? 5 : 3
-                )
-        } else {
-            content
-                .overlay {
-                    floatingShape
-                        .strokeBorder(borderStrokeColor, lineWidth: appState.steeringNotedFlash ? 1.15 : 0.85)
-                        .allowsHitTesting(false)
-                }
-                .clipShape(floatingShape)
-                .contentShape(floatingShape)
-                .shadow(
-                    color: Color.black.opacity(barState.isTyping ? 0.34 : 0.28),
-                    radius: barState.isTyping ? 14 : 11,
-                    y: barState.isTyping ? 5 : 4
-                )
         }
+        .frame(width: shellSize?.width, height: shellSize?.height)
+        .background(Color.black)
+        .overlay(alignment: .bottom) {
+            if isFull && displayMode == .undoChip {
+                DrainingHairlineBar(
+                    startedAt: appState.undoChipStartedAt,
+                    duration: appState.undoChipDuration,
+                    isPaused: appState.isUndoHoverPaused || !barState.isVisible,
+                    color: Color.white.opacity(0.55)
+                )
+            }
+        }
+        .overlay {
+            barShape
+                .strokeBorder(borderStrokeColor.opacity(barState.form == .notch ? 0 : 1), lineWidth: appState.steeringNotedFlash ? 1.15 : 0.85)
+                .allowsHitTesting(false)
+        }
+        .clipShape(barShape)
+        .contentShape(barShape)
+        .onHover { hovering in
+            if hovering { StatusPillController.shared.pointerEnteredBar() }
+        }
+        // At rest the whole small bar is the click and drag target; the full bar's rows have
+        // their own (its buttons and text field must keep working).
+        .gesture(
+            barPointerGesture { StatusPillController.shared.handleReadyBarTap() },
+            including: barState.form == .full ? .subviews : .all
+        )
+    }
+
+    /// Right-click menu on the bar (never on the text field while typing).
+    @ViewBuilder
+    private var moveToTopCenterMenuItem: some View {
+        Button("Move to Top Center") {
+            StatusPillController.shared.moveToTopCenter()
+        }
+        .disabled(barState.isAtTopCenter)
+    }
+
+    /// A press on the bar: a click if it never moves, otherwise it drags the bar.
+    private func barPointerGesture(onClick: @escaping @MainActor () -> Void) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .onChanged { _ in StatusPillController.shared.pointerChanged() }
+            .onEnded { _ in StatusPillController.shared.pointerEnded(onClick: onClick) }
+    }
+
+    /// The compact resting pill shows only a small mic.
+    private var compactRestingGlyph: some View {
+        let micAvailable = appState.isWakeListeningEnabled && !appState.isListeningPausedForLock
+        return Image(systemName: micAvailable ? "mic.fill" : "mic.slash.fill")
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(0.5))
+            .accessibilityLabel("Ask Benson")
+            .accessibilityHint(barState.hotkeySpokenName.map { "Opens inline typing. Shortcut: \($0)." } ?? "Opens inline typing")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { StatusPillController.shared.showCommandBar() }
     }
 
     @ViewBuilder
@@ -1730,25 +2348,23 @@ private struct UnifiedTopBarView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .onTapGesture {
-                StatusPillController.shared.handleReadyBarTap()
-            }
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { _ in StatusPillController.shared.continueDrag() }
-                    .onEnded { _ in StatusPillController.shared.finishDrag(appState: appState) }
-            )
+            // One gesture for both: a press that never moves is a click (type), one that moves
+            // drags the bar. A drag never counts as a click.
+            .gesture(barPointerGesture { StatusPillController.shared.handleReadyBarTap() })
             .help(
-                barState.hotkeySpokenName.map { "Click or press \($0) to type to Benson. Drag to reposition." }
-                    ?? "Click to type to Benson. Drag to reposition."
+                barState.hotkeySpokenName.map { "Click or press \($0) to type to Benson. Drag to move the bar." }
+                    ?? "Click to type to Benson. Drag to move the bar."
             )
             .accessibilityLabel("Ask Benson")
             .accessibilityHint("Opens inline typing")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { StatusPillController.shared.showCommandBar() }
         }
         .padding(.leading, 6)
         .padding(.trailing, 10)
         .frame(width: readyBarWidth)
         .onHover { isHoveringReady = $0 }
+        .contextMenu { moveToTopCenterMenuItem }
     }
 
     // MARK: - Mode 2: Inline Typing / Steering Row
@@ -1850,18 +2466,13 @@ private struct UnifiedTopBarView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .onTapGesture {
+            .gesture(barPointerGesture {
                 if isErrorState {
                     PopoverMetricsState.shared.onRequestOpenSettingsPopover?()
                 } else if canSteer {
                     StatusPillController.shared.showCommandBar()
                 }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 6)
-                    .onChanged { _ in StatusPillController.shared.continueDrag() }
-                    .onEnded { _ in StatusPillController.shared.finishDrag(appState: appState) }
-            )
+            })
             .help(pillHoverText)
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Benson status: \(statusTitle)")
@@ -1915,6 +2526,7 @@ private struct UnifiedTopBarView: View {
         .padding(.leading, 7)
         .padding(.trailing, 5.5)
         .frame(width: rowWidth)
+        .contextMenu { moveToTopCenterMenuItem }
     }
 
     // MARK: - Mode 4: Undo Row
@@ -1945,6 +2557,7 @@ private struct UnifiedTopBarView: View {
         .onHover { hovering in
             appState.setUndoHoverPaused(hovering)
         }
+        .contextMenu { moveToTopCenterMenuItem }
         .help("Rewind Benson's last reversible actions")
         .accessibilityLabel(appState.lastTaskUndoSummary.isEmpty ? "Undo last task" : "Undo: \(appState.lastTaskUndoSummary)")
     }
@@ -1985,6 +2598,7 @@ private struct UnifiedTopBarView: View {
         }
         .padding(.horizontal, 14)
         .frame(minWidth: max(224, barState.notchWidth + 28))
+        .contextMenu { moveToTopCenterMenuItem }
     }
 
     // MARK: - Secondary Cards Below Bar (Background Mini-PiP & SafetyGate Confirm)
@@ -2029,7 +2643,6 @@ private struct UnifiedTopBarView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
             )
-            .shadow(color: Color.black.opacity(0.34), radius: 14, y: 6)
         }
         .buttonStyle(.plain)
         .help("Click to focus background browser tab")
@@ -2076,7 +2689,6 @@ private struct UnifiedTopBarView: View {
                 )
         }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .shadow(color: Color.black.opacity(0.38), radius: 16, y: 7)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityLabel("Confirmation required. \(pending.summary)")

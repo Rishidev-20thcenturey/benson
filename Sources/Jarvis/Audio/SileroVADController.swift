@@ -332,6 +332,23 @@ public final class SileroVADController: @unchecked Sendable {
         }
     }
 
+    /// Deletes the downloaded weights (from Settings > Local Models). Detection falls back to the
+    /// basic volume check until the model is downloaded again; the on/off preference is kept.
+    @MainActor
+    public func removeCachedModel() {
+        let keepEnabled = AppState.shared.useSileroVAD
+        setEnabled(false)
+        if let url = Self.cachedModelURL() {
+            try? FileManager.default.removeItem(at: url)
+        }
+        AppState.shared.isSileroVADInstalled = Self.isModelCachedOnDisk()
+        AppState.shared.isSileroVADLoaded = false
+        AppState.shared.appendLog("Silero VAD model removed from disk")
+        if keepEnabled {
+            setEnabled(true)
+        }
+    }
+
     private func startConsumerPipeline() async {
         let (stream, cont) = AsyncStream<[Float]>.makeStream(bufferingPolicy: .bufferingNewest(4))
         let ringCapacity = VadManager.chunkSize * 4
