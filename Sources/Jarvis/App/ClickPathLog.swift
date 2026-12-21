@@ -38,6 +38,19 @@ public struct ClickPathRecord: Codable, Equatable, Sendable {
     /// Short, Privacy Shield redacted label that was asked for.
     public var target: String?
     public var failed: Bool
+    /// Time per step of the search ("ocr 1.4 s, list skipped, capture 150 ms, first look 1.1 s, close-up 0.5 s").
+    public var phases: String?
+
+    // "Local model handles all clicks" experiment: what each side chose and how long it took.
+    public var experiment: Bool?
+    public var normalPath: ClickPath?
+    public var normalTarget: String?
+    public var normalMs: Int?
+    public var localPath: ClickPath?
+    public var localTarget: String?
+    public var localMs: Int?
+    /// Same element, or within a few points of each other. nil when one side found nothing.
+    public var agree: Bool?
 
     public init(at: Date = Date(), op: String, path: ClickPath, ms: Int, localConfidence: Double? = nil, localNote: String? = nil, target: String? = nil, failed: Bool = false) {
         self.at = at
@@ -72,10 +85,14 @@ public final class ClickPathLog: @unchecked Sendable {
 
     public func record(_ record: ClickPathRecord) {
         var rec = record
-        if let t = rec.target {
+        func short(_ t: String?) -> String? {
+            guard let t else { return nil }
             let flat = PrivacyRedactor.redactText(t).split(whereSeparator: \.isNewline).joined(separator: " ")
-            rec.target = flat.count > 40 ? String(flat.prefix(40)) + "..." : flat
+            return flat.count > 40 ? String(flat.prefix(40)) + "..." : flat
         }
+        rec.target = short(rec.target)
+        rec.normalTarget = short(rec.normalTarget)
+        rec.localTarget = short(rec.localTarget)
         let finished = rec
         state.withLock { history in
             history.append(finished)
@@ -102,6 +119,11 @@ public final class ClickPathLog: @unchecked Sendable {
         var parts = ["\(r.op) \(r.path.rawValue) \(time)"]
         if let c = r.localConfidence { parts.append(String(format: "conf %.2f", c)) }
         if let n = r.localNote, !n.isEmpty { parts.append(n) }
+        if let p = r.phases, !p.isEmpty { parts.append(p) }
+        if r.experiment == true {
+            let agree = r.agree.map { $0 ? "agree" : "differ" } ?? "one side found nothing"
+            parts.append("normal \(r.normalPath?.rawValue ?? "none") \(r.normalMs ?? 0) ms vs local \(r.localPath?.rawValue ?? "none") \(r.localMs ?? 0) ms, \(agree)")
+        }
         if r.failed { parts.append("failed") }
         var out = parts.joined(separator: ", ")
         if let t = r.target, !t.isEmpty { out += " \"\(t)\"" }

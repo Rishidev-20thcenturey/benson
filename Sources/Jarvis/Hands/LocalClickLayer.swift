@@ -14,6 +14,14 @@ public enum LocalClickLayer {
     /// The Settings switch (off by default).
     public static var isSwitchedOn: Bool { UserDefaults.standard.bool(forKey: defaultsKey) }
 
+    public static let allClicksDefaultsKey = "jarvis.localClickAllClicks"
+
+    /// Experiment (off by default): the local model is asked first for every click target, even when
+    /// accessibility has an exact match, and the log compares both choices.
+    public static var allClicksExperiment: Bool {
+        isSwitchedOn && UserDefaults.standard.bool(forKey: allClicksDefaultsKey)
+    }
+
     /// Switched on and the model files are installed and verified.
     public static var isEnabled: Bool { isSwitchedOn && LocalClickModelFiles.installedPaths() != nil }
 
@@ -92,6 +100,10 @@ public enum LocalClickLayer {
         public let answer: String
         public let ms: Int
         public let note: String
+        /// Time per phase: screen capture, first look, close-up (ms).
+        public var captureMs: Int = 0
+        public var firstMs: Int = 0
+        public var closeUpMs: Int = 0
 
         public init(point: CGPoint?, firstPoint: CGPoint?, confidence: Double, firstConfidence: Double = 0,
                     closeUpConfidence: Double = 0, answer: String, ms: Int, note: String) {
@@ -103,6 +115,12 @@ public enum LocalClickLayer {
             self.answer = answer
             self.ms = ms
             self.note = note
+        }
+
+        /// "capture 150 ms, first look 1.1 s, close-up 0.5 s".
+        public var phases: String {
+            func t(_ ms: Int) -> String { ms >= 1000 ? String(format: "%.1f s", Double(ms) / 1000) : "\(ms) ms" }
+            return "capture \(t(captureMs)), first look \(t(firstMs)), close-up \(t(closeUpMs))"
         }
     }
 
@@ -119,12 +137,15 @@ public enum LocalClickLayer {
         let started = Date()
         guard let ep = await LocalClickServer.shared.endpoint(waitingUpTo: serverWait) else { return nil }
         let shot: (image: CGImage, frame: CGRect)
+        let captureStart = Date()
         do {
             shot = try await captureDisplay(containing: hintPoint, privacyShieldEnabled: privacyShieldEnabled, excludedAppNames: excludedAppNames)
         } catch {
             return ScreenResult(point: nil, firstPoint: nil, confidence: 0, answer: "", ms: elapsedMs(since: started), note: "screen capture failed")
         }
-        let result = await runScreenshot(command: command, image: shot.image, displayFrame: shot.frame, endpoint: ep, started: started)
+        let captureMs = elapsedMs(since: captureStart)
+        var result = await runScreenshot(command: command, image: shot.image, displayFrame: shot.frame, endpoint: ep, started: started)
+        result.captureMs = captureMs
         if result.note.hasPrefix("request failed") {
             await LocalClickServer.shared.noteRequestFailure()
         } else {
@@ -150,11 +171,13 @@ public enum LocalClickLayer {
         guard let firstJPEG = jpeg(image, maxPixels: LocalClickPolicy.firstLookMaxPixels) else { return fail("could not encode the screenshot") }
 
         let first: LlamaServerClient.Completion
+        let firstStart = Date()
         do {
             first = try await client.complete(prompt: prompt, images: [firstJPEG], nPredict: 16, timeout: 15)
         } catch {
             return fail("request failed (\(error))")
         }
+        let firstMs = elapsedMs(since: firstStart)
         guard let parsed1 = LocalClickParser.parse(first.text) else { return fail("malformed answer", answer: first.text) }
         guard case .point(.click, let x1, let y1) = parsed1.answer, !parsed1.hasMoreSteps else {
             return fail("not a single click", answer: first.text)
@@ -174,11 +197,13 @@ public enum LocalClickLayer {
             return fail("could not cut the close-up", answer: first.text, first: p1, confidence: conf1)
         }
         let second: LlamaServerClient.Completion
+        let closeStart = Date()
         do {
             second = try await client.complete(prompt: prompt, images: [closeJPEG], nPredict: 16, timeout: 10)
         } catch {
             return fail("request failed (\(error))", answer: first.text, first: p1, confidence: conf1)
         }
+        let closeMs = elapsedMs(since: closeStart)
         let answers = first.text + " | " + second.text
         guard let parsed2 = LocalClickParser.parse(second.text),
               case .point(.click, let x2, let y2) = parsed2.answer else {
@@ -186,7 +211,7 @@ public enum LocalClickLayer {
         }
         let p2 = LocalClickGrid.point(x: x2, y: y2, in: closeRect)
         let conf2 = LocalClickConfidence.pointConfidence(second.tokens, spreadScale: LocalClickPolicy.closeUpSpreadScale)
-        return ScreenResult(
+        var result = ScreenResult(
             point: p2,
             firstPoint: p1,
             confidence: min(conf1, conf2),
@@ -196,6 +221,9 @@ public enum LocalClickLayer {
             ms: elapsedMs(since: started),
             note: String(format: "first %.2f, close-up %.2f", conf1, conf2)
         )
+        result.firstMs = firstMs
+        result.closeUpMs = closeMs
+        return result
     }
 
     // MARK: - Pixels

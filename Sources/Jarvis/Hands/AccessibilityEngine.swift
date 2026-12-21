@@ -1331,6 +1331,52 @@ public final class AccessibilityEngine: @unchecked Sendable {
         lock.withLock { snapshotCache[id] }
     }
 
+    /// The current value of a cached element ("on"/"off" for switches and checkboxes), read live.
+    public func liveValue(id: Int) -> String? {
+        lock.lock()
+        let el = elementCache[id]
+        let role = snapshotCache[id]?.role ?? ""
+        lock.unlock()
+        guard let el else { return nil }
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        return formattedValueAttr(el, role: role)
+    }
+
+    /// Whether the page in the front window of `pid` has finished loading, from its accessibility web area
+    /// (`AXLoaded`, `AXLoadingProgress`, exposed by Safari and Chromium browsers). nil when no web area is found.
+    public func webAreaLoadState(pid: pid_t) -> (loaded: Bool?, progress: Double?)? {
+        guard pid > 0, isTrusted(prompt: false) else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.15)
+        var winObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winObj else { return nil }
+        var queue: [(AXUIElement, Int)] = [(winObj as! AXUIElement, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 400 {
+            let (el, depth) = queue.removeFirst()
+            visited += 1
+            AXUIElementSetMessagingTimeout(el, 0.1)
+            var roleObj: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj)
+            if (roleObj as? String) == "AXWebArea" {
+                var loadedObj: CFTypeRef?
+                var progressObj: CFTypeRef?
+                AXUIElementCopyAttributeValue(el, "AXLoaded" as CFString, &loadedObj)
+                AXUIElementCopyAttributeValue(el, "AXLoadingProgress" as CFString, &progressObj)
+                let progress = (progressObj as? NSNumber)?.doubleValue
+                return (Self.extractBool(loadedObj), progress)
+            }
+            guard depth < 14 else { continue }
+            var kids: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success,
+               let arr = kids as? [AXUIElement] {
+                for child in arr.prefix(40) { queue.append((child, depth + 1)) }
+            }
+        }
+        return nil
+    }
+
     /// Hit-test the live macOS Accessibility element at a global top-left point so SafetyGate knows
     /// the TRUE target app, bundle ID, role, and button label even if the LLM omits `label`.
     public func hitTestElement(at globalPoint: CGPoint) -> (appName: String, bundleID: String, title: String, role: String)? {

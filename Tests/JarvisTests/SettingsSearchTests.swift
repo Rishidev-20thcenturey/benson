@@ -147,10 +147,12 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertEqual(urls.count, Set(urls).count, "two models would share one delete target")
     }
 
-    func testClickModelSlotIsReservedButHidden() {
-        XCTAssertFalse(LocalClickModelSlot.isAvailable)
-        XCTAssertTrue(LocalClickModelSlot.searchEntries.isEmpty)
-        XCTAssertNil(LocalClickModelSlot.creditLine)
+    func testClickModelSlotIsFilledIn() {
+        XCTAssertTrue(LocalClickModelSlot.isAvailable)
+        XCTAssertEqual(LocalClickModelSlot.searchEntries.map(\.page), [.localModels, .localModels])
+        XCTAssertEqual(LocalClickModelSlot.creditLine, LocalClickModelInfo.credit)
+        XCTAssertTrue(SettingsSearch.results(for: "swooplet").contains(LocalClickModelSlot.model))
+        XCTAssertTrue(SettingsSearch.results(for: "all clicks").contains(LocalClickModelSlot.allClicks))
     }
 
     // MARK: - Menu bar panel

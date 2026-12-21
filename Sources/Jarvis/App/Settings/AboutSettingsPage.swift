@@ -58,8 +58,10 @@ struct AboutSettingsPage: View {
                 creditRow("Earlybird", detail: "Speech model by Sahil Mahendrakar, fine-tuned from Moonshine Tiny.", licence: "MIT")
                 creditRow("FluidAudio", detail: "On-device speech, voice detection and audio models by FluidInference.", licence: "Apache 2.0")
                 creditRow("Darian voices", detail: "Spoken reply voices by Austin Way, with the CMU Pronouncing Dictionary.", licence: "MIT")
-                if let line = LocalClickModelSlot.creditLine {
-                    SettingsNote(text: line)
+                if LocalClickModelSlot.creditLine != nil {
+                    ForEach(LocalClickModelSlot.credits, id: \.name) { credit in
+                        creditRow(credit.name, detail: credit.detail, licence: credit.licence)
+                    }
                 }
                 SettingsRow(title: "Licence texts", detail: "The full licences ship inside Benson.app.") {
                     Button("Show in Finder") {

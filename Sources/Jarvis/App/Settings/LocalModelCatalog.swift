@@ -113,23 +113,3 @@ enum LocalModelDisk {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
-
-/// Reserved spot on the Local Models page for the experimental local click model
-/// (Swooplet-Omni-2B). The branch that adds the model turns `isAvailable` on, fills in the search
-/// entries and credit line, and gives `LocalClickModelSection` its toggle, download progress and
-/// delete button. Until then the page shows nothing for it.
-enum LocalClickModelSlot {
-    static let isAvailable = false
-    static let searchEntries: [SettingsSearchEntry] = []
-    /// Shown under Credits on the About page once the model ships.
-    static let creditLine: String? = nil
-}
-
-/// The section the local click model drops into, after the speech models on Local Models.
-struct LocalClickModelSection: View {
-    @ObservedObject var appState: AppState
-
-    var body: some View {
-        EmptyView()
-    }
-}

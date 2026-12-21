@@ -131,7 +131,7 @@ public struct LocalClickListItem: Sendable, Equatable {
 }
 
 public enum LocalClickList {
-    public static let maxItems = 80
+    public static let maxItems = 60
     private static let maxTitleLength = 60
 
     /// Plain role words for the list. "button", "field" and "app" are the words the model card shows.
@@ -471,6 +471,8 @@ public enum LocalClickPolicy {
     public static let closeUpSpreadScale = 20.0
     /// Close-up: a third of the display each way, sent at up to 0.2 megapixels. First look: 0.6 megapixels.
     public static let closeUpFraction: CGFloat = 1.0 / 3.0
+    /// 0.6 MP, the size the model was trained with (600 image tokens). Smaller first looks were faster
+    /// (0.5 s at 0.42 MP) but missed 2 to 4 of the 16 test screenshots, so the size stays.
     public static let firstLookMaxPixels = 600_000.0
     public static let closeUpMaxPixels = 200_000.0
     /// Number of alternatives asked for per token (the confidence measures depend on it).
@@ -583,6 +585,57 @@ public enum LocalClickPolicy {
             if firstConfidence >= screenshotMinConfidence { return (true, "sharp answer") }
             return (false, String(format: "first look unsure %.2f and no name to check", firstConfidence))
         }
+    }
+
+    // MARK: Is the list worth asking?
+
+    /// What icons are usually called, for matching a described target against list labels.
+    private static let synonyms: [String: [String]] = [
+        "gear": ["settings", "preferences", "options"], "cog": ["settings", "preferences", "options"],
+        "trash": ["delete", "remove", "bin"], "bin": ["delete", "remove", "trash"], "garbage": ["delete", "trash"],
+        "plus": ["add", "new", "create"], "cross": ["close", "dismiss"], "x": ["close", "dismiss"],
+        "magnifier": ["search", "find"], "magnifying": ["search", "find"], "lens": ["search", "find"],
+        "info": ["information", "details", "about", "get"], "i": ["info", "information", "details"],
+        "heart": ["like", "favorite", "favourite", "love"], "star": ["favorite", "favourite", "starred"],
+        "bell": ["notifications", "alerts"], "pencil": ["edit", "compose", "rename"],
+        "dots": ["more", "options", "menu"], "ellipsis": ["more", "options", "menu"], "hamburger": ["menu"],
+        "avatar": ["account", "profile"], "profile": ["account", "avatar"], "arrow": ["back", "forward", "next"],
+        "close": ["x", "dismiss"], "play": ["pause"], "pause": ["play"], "mute": ["unmute", "volume", "sound"],
+        "volume": ["mute", "sound"], "fullscreen": ["full"], "settings": ["preferences", "gear"]
+    ]
+
+    /// Whether any listed element could be the target: its name shares a word with the target (or with
+    /// what such an icon is usually called). With nothing related in the list, list mode is skipped and the
+    /// screenshot is asked directly. A target with no words to compare is always worth asking.
+    public static func listMightContain(target: String, labels: [String]) -> Bool {
+        let want = contentWords(target)
+        guard !want.isEmpty else { return true }
+        let expanded = want.union(want.flatMap { synonyms[$0] ?? [] })
+        for label in labels {
+            for h in contentWords(label) {
+                for w in expanded {
+                    if w == h || (min(w.count, h.count) >= 4 && (w.hasPrefix(h) || h.hasPrefix(w))) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    // MARK: Experiment: do the normal path and the local model pick the same target?
+
+    /// Agreement for the "all clicks" experiment: the same element id, or one side's point inside the other
+    /// side's element (with a few points of slack), or the two points within `slack` of each other.
+    /// nil when either side has nothing.
+    public static func agree(
+        normalID: Int? = nil, normalRect: CGRect? = nil, normalPoint: CGPoint?,
+        localID: Int? = nil, localRect: CGRect? = nil, localPoint: CGPoint?,
+        slack: CGFloat = 8
+    ) -> Bool? {
+        guard let normalPoint, let localPoint else { return nil }
+        if let normalID, let localID, normalID == localID { return true }
+        if let r = normalRect, r.width > 0, r.insetBy(dx: -4, dy: -4).contains(localPoint) { return true }
+        if let r = localRect, r.width > 0, r.insetBy(dx: -4, dy: -4).contains(normalPoint) { return true }
+        return hypot(normalPoint.x - localPoint.x, normalPoint.y - localPoint.y) <= slack
     }
 
     private static let fastPathVerbs = [
