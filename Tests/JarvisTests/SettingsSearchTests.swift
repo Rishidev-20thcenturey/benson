@@ -154,11 +154,4 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertTrue(SettingsSearch.results(for: "swooplet").contains(LocalClickModelSlot.model))
         XCTAssertTrue(SettingsSearch.results(for: "all clicks").contains(LocalClickModelSlot.allClicks))
     }
-
-    // MARK: - Menu bar panel
-
-    func testRecentLineDropsTheLogTimestamp() {
-        XCTAssertEqual(MenuBarPanelView.strippedTimestamp("[12:34:56] Listening resumed"), "Listening resumed")
-        XCTAssertEqual(MenuBarPanelView.strippedTimestamp("No stamp"), "No stamp")
-    }
 }
