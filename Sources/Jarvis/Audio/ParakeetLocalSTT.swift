@@ -508,6 +508,20 @@ public final class ParakeetLocalSTT {
         }
     }
 
+    /// Deletes a downloaded Parakeet model from disk (Settings > Local Models). The active model
+    /// goes through `removeDownloadedModel()`, which also unloads it from memory.
+    public func removeModel(_ choice: ParakeetModelChoice) {
+        guard choice != Self.activeChoice else {
+            removeDownloadedModel()
+            return
+        }
+        let dir = Self.cacheDirectory(for: choice)
+        guard dir.standardizedFileURL != Self.cacheDirectory(for: Self.activeChoice).standardizedFileURL else { return }
+        try? FileManager.default.removeItem(at: dir)
+        _ = Self.refreshDownloadedCache(for: choice)
+        AppState.shared.appendLog("\(choice.shortName) model removed from disk")
+    }
+
     /// Transcribe a 16 kHz mono Int16 speech clip on-device via Parakeet CoreML ANE,
     /// distinguishing `.emptySilence` (model ran and produced empty output after cleanup) from `.unavailable`.
     public func transcribeOutcome(

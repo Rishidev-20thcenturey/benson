@@ -340,8 +340,20 @@ public final class PopoverMetricsState: ObservableObject {
 
     /// Callback wired by `JarvisAppDelegate` to dismiss the Settings popover and yield focus back to the user's app.
     public var onRequestCloseSettingsPopover: (() -> Void)?
-    /// Callback wired by `JarvisAppDelegate` to open the Settings popover (e.g. from a reply-card "Add Key" chip).
+    /// Callback wired by `JarvisAppDelegate` to open the menu-bar popover (e.g. from the pill).
     public var onRequestOpenSettingsPopover: (() -> Void)?
+    /// Callback wired by `JarvisAppDelegate` to open the Settings window on a page (e.g. Model & Keys
+    /// from a reply-card "Add Key" chip).
+    public var onRequestOpenSettingsWindow: ((SettingsPage) -> Void)?
+
+    /// Opens the Settings window on `page`, or the popover when the window is not wired (tests).
+    public func openSettings(page: SettingsPage) {
+        if let open = onRequestOpenSettingsWindow {
+            open(page)
+        } else {
+            onRequestOpenSettingsPopover?()
+        }
+    }
 
     private init() {}
 

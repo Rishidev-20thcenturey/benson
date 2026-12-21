@@ -328,7 +328,7 @@ public enum ErrorPresenter {
     public static func perform(_ target: FriendlyError.ActionTarget) {
         switch target {
         case .openSettings:
-            PopoverMetricsState.shared.onRequestOpenSettingsPopover?()
+            PopoverMetricsState.shared.openSettings(page: .modelAndKeys)
         case .openURL(let raw):
             if let url = URL(string: raw) {
                 NSWorkspace.shared.open(url)

@@ -635,26 +635,3 @@ final class RestingTypeBarController {
         return p
     }
 }
-
-// MARK: - Settings row
-
-/// Toggle for "Always show the type bar", placed next to the command bar hotkey in Settings.
-struct AlwaysShowTypeBarToggleRow: View {
-    let hotkeyName: String?
-    private var activationHint: String {
-        hotkeyName.map { "Click it or press \($0) to type." } ?? "Click it to type."
-    }
-    @AppStorage(RestingTypeBarSettings.defaultsKey) private var isOn: Bool = RestingTypeBarSettings.defaultValue
-
-    var body: some View {
-        Toggle(isOn: $isOn) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Always show command bar")
-                Text("Keeps Benson's compact input and voice bar at the top of the screen while idle. \(activationHint)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-}
