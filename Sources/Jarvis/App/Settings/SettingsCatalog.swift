@@ -94,7 +94,7 @@ public enum SettingsIndex {
     public static let stopShortcut = entry("general.stopShortcut", "Stop shortcut", .general, ["abort", "escape", "esc twice", "halt", "cancel", "hotkey"])
     public static let pushToTalk = entry("general.pushToTalk", "Push to talk", .general, ["hold to talk", "ptt", "fn", "globe", "right option", "key"])
     public static let pushToTalkMode = entry("general.pushToTalkMode", "Push-to-talk mode", .general, ["smart dictation", "voice command", "ptt"])
-    public static let topBarPosition = entry("general.topBarPosition", "Top bar position", .general, ["status pill", "placement", "left", "center", "right"])
+    public static let topBarPosition = entry("general.topBarPosition", "Top bar position", .general, ["status pill", "placement", "move", "drag", "top center", "reset", "left", "right"])
     public static let updates = entry("general.updates", "Updates", .general, ["version", "release", "download", "new version", "github"])
     public static let personalMemory = entry("general.personalMemory", "Personal memory", .general, ["memory.md", "remember", "instructions", "preferences", "clear"])
     public static let voiceShortcuts = entry("general.voiceShortcuts", "Voice shortcuts", .general, ["shortcuts.md", "when i say", "macros", "clear"])

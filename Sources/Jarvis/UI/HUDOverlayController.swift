@@ -120,6 +120,14 @@ public final class HUDOverlayController {
             }
             .store(in: &cancellables)
 
+        appState.$topBarPositions
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.topBarDidMove()
+            }
+            .store(in: &cancellables)
+
         appState.$phase
             .combineLatest(appState.$isScreenRecording, appState.$screenRecordingCountdown, appState.$canUndoLastTask)
             .combineLatest(appState.$backgroundPiPThumbnail, appState.$isSessionAwake)
@@ -563,7 +571,8 @@ public final class HUDOverlayController {
                 allScreenFrames: panels.map(\.cgFrame),
                 isPrimaryScreen: true
             ) {
-                targetEntry = panels[0]
+                // Unanchored replies follow the top bar to its display.
+                targetEntry = barEntry() ?? panels[0]
             } else {
                 targetEntry = nil
             }
@@ -686,12 +695,27 @@ public final class HUDOverlayController {
                 )
                 return local.intersects(CGRect(origin: .zero, size: entry.cgFrame.size)) ? local : nil
             }
+            // Below the bar (or above it when the bar sits in the lower half), centered on it.
+            var preferred: CGPoint?
+            if let bar = barRectLocal(in: entry) {
+                let barVisible = statusActive || openMicActive || RestingTypeBarSettings.isEnabled()
+                preferred = HUDCanvasView.barAnchoredReplyCenter(
+                    barRectLocal: bar.rect,
+                    opensAbove: bar.opensAbove,
+                    barVisible: barVisible,
+                    extraClearance: (statusActive && appState.backgroundPiPThumbnail != nil && !undoOnly) ? 134 : 0,
+                    cardSize: cardSize,
+                    screenSize: entry.cgFrame.size,
+                    notchHeight: entry.notchHeight
+                )
+            }
             localCenter = HUDCanvasView.unanchoredReplyCenter(
                 avoidRectLocal: avoidLocal,
                 cardSize: cardSize,
                 screenSize: entry.cgFrame.size,
                 notchHeight: entry.notchHeight,
-                desiredTop: desiredTop
+                desiredTop: desiredTop,
+                preferredCenter: preferred
             )
         }
 
@@ -728,6 +752,37 @@ public final class HUDOverlayController {
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
+    }
+
+    /// The overlay entry for the display the top bar is on.
+    private func barEntry() -> ScreenPanelEntry? {
+        guard let anchor = StatusPillController.shared.currentAnchor(), let primaryH = currentPrimaryHeight else { return nil }
+        let center = CGPoint(x: anchor.barFrame.midX, y: primaryH - anchor.barFrame.midY)
+        return panels.first(where: { $0.cgFrame.contains(center) })
+    }
+
+    /// The top bar's resting rect in an entry's local (top-left) coordinates, if it is on that display.
+    private func barRectLocal(in entry: ScreenPanelEntry) -> (rect: CGRect, opensAbove: Bool)? {
+        guard let anchor = StatusPillController.shared.currentAnchor(), let primaryH = currentPrimaryHeight else { return nil }
+        let global = CGRect(
+            x: anchor.barFrame.minX,
+            y: primaryH - anchor.barFrame.maxY,
+            width: anchor.barFrame.width,
+            height: anchor.barFrame.height
+        )
+        guard entry.cgFrame.contains(CGPoint(x: global.midX, y: global.midY)) else { return nil }
+        return (global.offsetBy(dx: -entry.cgFrame.minX, dy: -entry.cgFrame.minY), anchor.opensAbove)
+    }
+
+    private var currentPrimaryHeight: CGFloat? {
+        let h = primaryScreenHeight > 0 ? primaryScreenHeight : (NSScreen.screens.first?.frame.height ?? 0)
+        return h > 0 ? h : nil
+    }
+
+    /// The top bar moved (dragged, reset, or to another display): an unanchored reply follows it.
+    public func topBarDidMove() {
+        guard let state = boundAppState, state.replyText != nil, state.replyAnchorPoint == nil else { return }
+        syncReplyPanelFromCurrentState(appState: state)
     }
 
     private func screenNeedsVisibility(
@@ -1339,7 +1394,8 @@ public struct HUDCanvasView: View {
         cardSize: CGSize,
         screenSize: CGSize,
         notchHeight: CGFloat,
-        desiredTop: CGFloat
+        desiredTop: CGFloat,
+        preferredCenter: CGPoint? = nil
     ) -> CGPoint {
         let w = max(1, screenSize.width)
         let h = max(1, screenSize.height)
@@ -1356,7 +1412,8 @@ public struct HUDCanvasView: View {
         let cornerMinY = min(max(edgeTop + 56, desiredTop), maxTop) + halfH
         let maxY = max(edgeTop + halfH, h - replyBottomSafe - halfH)
 
-        let topCenter = CGPoint(x: w * 0.5, y: centerMinY)
+        // The bar's spot when it has been placed, else top center below the bar.
+        let topCenter = preferredCenter ?? CGPoint(x: w * 0.5, y: centerMinY)
         guard let rawAvoid = avoidRectLocal, !rawAvoid.isNull, !rawAvoid.isEmpty else {
             return topCenter
         }
@@ -1405,6 +1462,43 @@ public struct HUDCanvasView: View {
             }
         }
         return best
+    }
+
+    /// Where an unanchored reply card goes next to the top bar: just below it, or just above it
+    /// when the bar sits in the lower half, centered on it and kept on screen. With the bar not
+    /// showing, the card takes the bar's place. `barRectLocal` is the bar at rest, in the screen's
+    /// top-left coordinates; `extraClearance` leaves room for the background tab preview.
+    public nonisolated static func barAnchoredReplyCenter(
+        barRectLocal: CGRect,
+        opensAbove: Bool,
+        barVisible: Bool,
+        extraClearance: CGFloat = 0,
+        cardSize: CGSize,
+        screenSize: CGSize,
+        notchHeight: CGFloat
+    ) -> CGPoint {
+        let w = max(1, screenSize.width)
+        let h = max(1, screenSize.height)
+        let cardW = cardSize.width > 0 ? cardSize.width : 350
+        let cardH = cardSize.height > 0 ? cardSize.height : 96
+        let gap: CGFloat = 10
+        let edge: CGFloat = 8
+        let centerY: CGFloat
+        if opensAbove {
+            let bottom = barVisible ? barRectLocal.minY - gap - extraClearance : barRectLocal.maxY - 8
+            centerY = bottom - cardH / 2
+        } else {
+            let top = barVisible ? barRectLocal.maxY + gap + extraClearance : barRectLocal.minY + 8
+            centerY = top + cardH / 2
+        }
+        let minY = max(notchHeight, 26) + 8 + cardH / 2
+        let maxY = max(minY, h - edge - cardH / 2)
+        let minX = min(w / 2, cardW / 2 + edge)
+        let maxX = max(w / 2, w - cardW / 2 - edge)
+        return CGPoint(
+            x: min(max(barRectLocal.midX, minX), maxX),
+            y: min(max(centerY, minY), maxY)
+        )
     }
 
     private var drawingsForThisScreen: [HUDDrawing] {
@@ -1798,7 +1892,9 @@ private struct TypewriterReplyCardView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
-        .shadow(color: Color.black.opacity(useLightSurface ? 0.42 : 0.32), radius: 14, y: 6)
+        // Soft shadow that follows the card's rounded shape and fades out well inside the reply
+        // window's 36 pt margin, so it is never cut off into a straight edge.
+        .shadow(color: Color.black.opacity(useLightSurface ? 0.42 : 0.32), radius: 10, y: 4)
         .animation(.easeInOut(duration: 0.2), value: useLightSurface)
         .frame(width: StatusPillController.compactBarWidth)
         .onHover { hovering in
