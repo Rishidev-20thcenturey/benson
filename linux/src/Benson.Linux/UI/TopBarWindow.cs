@@ -97,6 +97,7 @@ internal sealed class TopBarWindow : Window
     private DateTime _confirmShownAt;
     private PendingConfirmation? _lastConfirmation;
     private bool _disposed;
+    private bool _ready;
 
     public bool IsTypingMode => _typing;
 
@@ -347,6 +348,7 @@ internal sealed class TopBarWindow : Window
         _state.VoiceMeter.PropertyChanged += OnVoiceMeter;
         _guide.StateChanged += () => SyncNow();
         WindowHints.SetWindowType(this, "UTILITY");
+        _ready = true;
         SyncCore();
     }
 
@@ -559,7 +561,8 @@ internal sealed class TopBarWindow : Window
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == ClientSizeProperty && !_disposed) PlaceAtTop();
+        // Avalonia raises this from the base constructor too, before this window's fields exist.
+        if (change.Property == ClientSizeProperty && _ready && !_disposed) PlaceAtTop();
     }
 
     private void PlaceAtTop()
