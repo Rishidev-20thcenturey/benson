@@ -19,7 +19,7 @@
 | **Wayland** (GNOME 46 and later, KDE Plasma 6) | **Experimental.** Built on xdg-desktop-portal; CI cannot run a real Wayland desktop, so it is not verified yet. | Seeing the screen and clicking and typing after you allow it once. No Esc twice and no pause when you move the mouse (Wayland does not let apps watch other input). The command-bar shortcut needs the GlobalShortcuts portal (GNOME 48 and later, KDE) or a desktop shortcut. Element positions from the accessibility tree may be missing, so Benson relies more on the screenshot. |
 | **Wayland on wlroots** (Sway, Hyprland) | Not supported. | Their portal has no RemoteDesktop interface. Run an X11 session instead. |
 
-Needs a 64-bit x86 or ARM PC with a glibc distribution such as Ubuntu 22.04 or later, Debian 12, or Fedora 40 or later. Run `benson --self-test` to see what works in your session.
+Needs a 64-bit x86 or ARM PC with a glibc distribution such as Ubuntu 22.04 or later, Debian 12, or Fedora 40 or later. Run `benson --self-test` to see what works in your session. Logs, including `crash.log`, are in `~/.local/share/Benson/Logs`.
 
 ## Install
 
@@ -125,7 +125,7 @@ dotnet test src/Benson.Linux.Tests/Benson.Linux.Tests.csproj   # also runs on ma
   - `UI`: Avalonia windows for the top bar, reply card, overlays, settings and the tray.
   - `App`: the composition root, single-instance commands, `--self-test`.
 - `windows/src/Benson.Core` (`net9.0`): the shared core (orchestrator, LLM clients, SafetyGate, Privacy Shield, Earlybird decoder, wake and speech control, scheduler, MCP server, headless runner).
-- `src/Benson.Linux.Tests` (`net9.0`): NUnit tests for the Linux layer (keysyms, desktop entries, AT-SPI roles, input behaviour, vision masking, sessions, audio and OCR parsing, portal and shortcut helpers).
+- `src/Benson.Linux.Tests` (`net9.0`): NUnit tests for the Linux layer (keysyms, desktop entries, AT-SPI roles, input behaviour, vision masking, sessions, audio and OCR parsing, portal and shortcut helpers) and headless UI tests that build and drive every window on Avalonia's headless platform.
 
 ## License
 
