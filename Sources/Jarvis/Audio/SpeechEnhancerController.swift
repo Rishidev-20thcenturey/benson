@@ -196,6 +196,21 @@ public final class SpeechEnhancerController {
         }
     }
 
+    /// Deletes the downloaded LocalVQE model (from Settings > Local Models); the on/off preference is kept.
+    public func removeCachedModel() {
+        guard activeDownloadTask == nil else { return }
+        let keepEnabled = isEnabled
+        setEnabled(false)
+        try? FileManager.default.removeItem(at: Self.cachedModelURL())
+        isModelInstalled = Self.isModelCachedOnDisk()
+        statusNote = ""
+        AppState.shared.appendLog("Echo cancellation model removed from disk")
+        if keepEnabled {
+            setEnabled(true)
+        }
+        onStateChanged?()
+    }
+
     private func activateRuntimePipeline() async {
         let headphones = AudioOutputRouteMonitor.detectHeadphonesActive()
         audioState.withLock { $0.headphonesActive = headphones }

@@ -1982,11 +1982,13 @@ public final class JarvisOrchestrator {
                 }
             }
         case .openSettings:
-            action = { PopoverMetricsState.shared.onRequestOpenSettingsPopover?() }
+            // Key and model problems open Model & Keys; anything else opens the activity log.
+            let page: SettingsPage = friendly.kind == .generic ? .activity : .modelAndKeys
+            action = { PopoverMetricsState.shared.openSettings(page: page) }
         case nil:
             switch presentation.action {
             case .openSettings:
-                action = { PopoverMetricsState.shared.onRequestOpenSettingsPopover?() }
+                action = { PopoverMetricsState.shared.openSettings(page: .modelAndKeys) }
             case .retry:
                 let retryCommand = actionsAlreadyRan ? "Continue the previous task from where it stopped." : command
                 action = { JarvisOrchestrator.shared.handleUserCommand(retryCommand) }
@@ -2139,7 +2141,7 @@ public final class JarvisOrchestrator {
                 actionLabel: "Add Key",
                 isError: true
             ) {
-                PopoverMetricsState.shared.onRequestOpenSettingsPopover?()
+                PopoverMetricsState.shared.openSettings(page: .modelAndKeys)
             }
             return
         }

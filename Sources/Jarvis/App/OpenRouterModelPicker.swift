@@ -2,6 +2,7 @@ import SwiftUI
 
 struct OpenRouterModelPicker: View {
     @Binding var selection: String
+    var listHeight: CGFloat = 128
 
     @State private var models: [OpenRouterCatalog.Model] = []
     @State private var query = ""
@@ -70,7 +71,7 @@ struct OpenRouterModelPicker: View {
                                 }
                             }
                         }
-                        .frame(height: 128)
+                        .frame(height: listHeight)
                         .onAppear { proxy.scrollTo(selection, anchor: .center) }
                         .onChange(of: query) { _, value in
                             if value.isEmpty {
