@@ -22,7 +22,7 @@ public enum SimpleEffortLevel: String, CaseIterable, Identifiable, Sendable {
     public var detail: String {
         switch self {
         case .fast: return "Acts right away. Best for everyday commands."
-        case .balanced: return "Thinks a little before acting. Better on multi-step tasks."
+        case .balanced: return "Thinks a little before acting. Better for longer tasks."
         case .thorough: return "Thinks carefully before acting. Slower and costs more."
         }
     }
