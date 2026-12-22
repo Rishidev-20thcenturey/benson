@@ -7,7 +7,7 @@ Android cannot provide a byte-for-byte port of the desktop product. It does not 
 ## Install / use
 
 1. Build and install the debug APK from Android Studio, or download the `benson-mobile-debug-apk` artifact from the Android Mobile workflow after it completes.
-2. In **Settings**, enter an HTTPS OpenAI-compatible base URL, model ID, and API key. Defaults are `https://api.openai.com/v1` and `gpt-4o-mini`; both are editable. Choose a model/endpoint that accepts image input for screen-aware tasks.
+2. In **Settings**, enter an HTTPS OpenAI-compatible base URL, model ID, and API key. Defaults are `https://api.openai.com/v1` and `gpt-4o-mini`; both are editable. For Gemini's OpenAI-compatible API, use base URL `https://generativelanguage.googleapis.com/v1beta/openai`, your Gemini API key, and a model ID currently enabled for your account (for example, check Google AI Studio). Choose a model/endpoint that accepts image input for screen-aware tasks.
 3. Tap **Enable control** and enable Benson Mobile under Android Accessibility settings.
 4. Tap **Share screen** and approve Android's system capture dialog. Android then displays a persistent screen-sharing notification; tap Stop there or in the app when finished.
 5. Ask Benson to help with the screen. Use typing or tap the microphone for dictated input.
