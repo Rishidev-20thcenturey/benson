@@ -52,7 +52,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private val textMain = Color.rgb(245, 246, 255)
     private val textMuted = Color.rgb(164, 168, 190)
     private val io = Executors.newSingleThreadExecutor()
-    private val conversation = JSONArray()
+    private var conversation = JSONArray()
     private lateinit var transcript: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
@@ -600,7 +600,7 @@ Return only one JSON object: {"reply":"short user-facing response","actions":[]}
             Toast.makeText(this, "Wait for the reply before starting a new chat.", Toast.LENGTH_SHORT).show()
             return
         }
-        conversation.clear()
+        conversation = JSONArray()
         transcript.removeAllViews()
         addWelcome()
         status.text = "New chat · Conversation is kept in memory only"
