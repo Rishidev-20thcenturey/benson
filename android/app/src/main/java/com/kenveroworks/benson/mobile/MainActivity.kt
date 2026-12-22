@@ -321,7 +321,8 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 val result = runActionWithUserApproval(action)
                 results.put(JSONObject().put("action", action.optString("type")).put("result", result))
                 runOnUiThread { status.text = "Action ${index + 1}/${minOf(actions.length(), MAX_ACTIONS_PER_TURN)} · ${action.optString("type")}" }
-                if (result.startsWith("Not run") || result.startsWith("Blocked")) break
+                if (result.startsWith("Not run: cancelled") || result.startsWith("Not run: approval timed out")) return "Stopped because you cancelled the phone action."
+                if (result.startsWith("Blocked")) return result
             }
             history.put(JSONObject().put("role", "user").put("content", "On-device action results: $results. Recheck the current screen before any next action. If the task is complete, return actions: [] and a short reply."))
             if (turn == MAX_AGENT_TURNS - 1) return finalReply.ifEmpty { "I reached the mobile action limit for one request." }

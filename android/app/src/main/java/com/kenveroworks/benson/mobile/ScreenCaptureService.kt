@@ -93,7 +93,10 @@ class ScreenCaptureService : Service() {
             .setContentTitle("Benson screen sharing is active")
             .setContentText("Tap Stop when you are done. Android shows a persistent screen-sharing indicator.")
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
+            .addAction(Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                "Stop", stopIntent
+            ).build())
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
