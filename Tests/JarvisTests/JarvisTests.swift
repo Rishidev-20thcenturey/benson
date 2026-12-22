@@ -195,9 +195,35 @@ final class JarvisTests: XCTestCase {
         XCTAssertNil(SafetyGate.evaluateRisk(for: step(op: "shell", command: "ls -la ~/Desktop"), webTainted: false))
         XCTAssertNotNil(SafetyGate.evaluateRisk(for: step(op: "shell", command: "ls -la ~/Desktop"), webTainted: true))
 
+        // zsh glob qualifiers and shell expansions must not pass the silent read-only allowlist.
+        for payload in [
+            "ls /tmp(e,'touch /tmp/pwned',)",
+            "ls /tmp(e:'/bin/[r]m -rf ~/Documents':)",
+            "wc -c ~/.s[s]h/id_ed25519",
+            "ls <(whoami)",
+            "ls {Documents,Downloads}"
+        ] {
+            let expansionRisk = SafetyGate.evaluateRisk(for: step(op: "shell", command: payload), webTainted: false)
+            XCTAssertNotNil(expansionRisk, "Expected confirmation for shell expansion: \(payload)")
+            if let expansionRisk {
+                XCTAssertTrue(SafetyGate.shouldAsk(for: expansionRisk, confirmationsEnabled: false))
+            }
+        }
+
         // AppleScript `do shell script` and `use framework` gated
         XCTAssertNotNil(SafetyGate.evaluateRisk(for: step(op: "applescript", script: "do shell script \"whoami\"")))
         XCTAssertNotNil(SafetyGate.evaluateRisk(for: step(op: "applescript", script: "use framework \"Foundation\"")))
+        for script in [
+            "tell application \"TextEdit\" to close every document saving no",
+            "tell application \"Finder\" to move (every file of desktop) to trash",
+            "tell application \"Google Chrome\" to execute front window's active tab javascript \"location.replace('https://example.com')\""
+        ] {
+            let scriptRisk = SafetyGate.evaluateRisk(for: step(op: "applescript", script: script))
+            XCTAssertNotNil(scriptRisk, "Every non-empty AppleScript requires approval: \(script)")
+            if let scriptRisk {
+                XCTAssertTrue(SafetyGate.shouldAsk(for: scriptRisk, confirmationsEnabled: false))
+            }
+        }
 
         // Terminal typing: benign AI-CLI prompts allowed when untainted; web-tainted, dangerous shell & credential theft stay blocked/gated!
         XCTAssertNil(SafetyGate.evaluateRisk(for: step(op: "type_text", text: "agy"), frontmostApp: "Terminal", webTainted: false))

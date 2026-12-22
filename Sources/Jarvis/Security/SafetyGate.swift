@@ -341,33 +341,21 @@ public final class SafetyGate {
                     hardBlocked: true
                 )
             }
-            let riskyAS = [
-                "do shell script", "do script", "run script", "load script", "store script",
-                "do javascript", "execute javascript", "use framework", "use scripting additions",
-                "current application", "with administrator privileges", "with hidden answer",
-                "nstask", "nsfilemanager", "nsurl", "posix file", "mount volume",
-                "open location", "open for access", "read file", "write ", "set eof", "close access",
-                "system events", "keystroke", "key code", "sendkeys", "wscript.shell", "shell.application",
-                "delete", "empty the trash", "empty trash", "send ", "shut down", "restart", "log out",
-                "curl", "invoke-webrequest", "invoke-restmethod", "start-process",
-                "password", "credential", "keychain", "clipboard"
-            ]
-            let matchesRiskyToken = riskyAS.contains(where: { norm.contains($0) || rawLow.contains($0) })
-            let matchesShellWord = dangerousShellWordPatterns.contains(where: {
-                containsWholePhrase($0, in: norm) || containsWholePhrase($0, in: rawLow)
-            }) || matchesDangerousFindCommand(in: norm) || matchesDangerousFindCommand(in: rawLow)
-            if webTainted || matchesRiskyToken || matchesShellWord {
-                return SafetyRisk(
-                    reason: webTainted
-                        ? "AppleScript requested in web-tainted session"
-                        : "Potentially privileged, shell-bridging, or outbound AppleScript",
-                    summary: "Run AppleScript action",
-                    preview: String(raw.prefix(120)),
-                    allowSessionRemember: false,
-                    fullPayload: raw,
-                    ignoresGlobalToggle: webTainted
-                )
-            }
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            // AppleScript is executable automation, not a read-only command language: benign-looking
+            // scripts can still move/delete files, discard edits, control a browser, or launch code.
+            // Require explicit approval for every non-empty script, even when ordinary confirmations
+            // are disabled; token deny-lists cannot establish that an arbitrary script is harmless.
+            return SafetyRisk(
+                reason: webTainted
+                    ? "AppleScript requested in web-tainted session"
+                    : "AppleScript can control apps or run code and requires explicit confirmation",
+                summary: "Run AppleScript action",
+                preview: String(raw.prefix(120)),
+                allowSessionRemember: false,
+                fullPayload: raw,
+                ignoresGlobalToggle: true
+            )
 
         case "watch_screen":
             let thenCmd = (action.then_command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1419,7 +1407,11 @@ public final class SafetyGate {
         // (including on visible terminal typing, inspected via Unicode scalars so CRLF never collapses).
         let hasShellMeta = hasNewlineScalar || trimmed.unicodeScalars.contains(where: {
             switch $0.value {
-            case 0x7C, 0x3B, 0x26, 0x3E, 0x3C, 0x24, 0x60, 0x2A, 0x3F: // | ; & > < $ ` * ?
+            // Also reject zsh glob qualifiers / process substitutions and other compound syntax.
+            // Shell commands reach `/bin/zsh -f -c`; a read-only-looking first token does not make
+            // expansions such as `ls /tmp(e,'touch /tmp/pwned',)` read-only.
+            case 0x7C, 0x3B, 0x26, 0x3E, 0x3C, 0x24, 0x60, 0x2A, 0x3F, // | ; & > < $ ` * ?
+                 0x28, 0x29, 0x5B, 0x5D, 0x7B, 0x7D, 0x2C, 0x3D: // ( ) [ ] { } , =
                 return true
             default:
                 return false
@@ -1430,7 +1422,8 @@ public final class SafetyGate {
                 reason: "Shell metacharacters in \(sourceLabel) require confirmation",
                 summary: "Run \(sourceLabel): \(trimmed.prefix(60))",
                 preview: trimmed,
-                allowSessionRemember: false
+                allowSessionRemember: false,
+                ignoresGlobalToggle: true
             )
         }
 

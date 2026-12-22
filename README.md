@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 
 ## Install
 
-Every [release](https://github.com/kenveroworks/benson/releases/latest) has all three apps: one zip for the Mac, one zip for each kind of Windows PC, and one archive for each kind of Linux PC.
+Desktop releases have all three desktop apps: one zip for the Mac, one zip for each kind of Windows PC, and one archive for each kind of Linux PC. An Android chat companion is also available as an APK artifact from the Android Mobile workflow; see [`android/`](android/) for its scope and build instructions.
 
 ### Mac
 
@@ -105,9 +105,13 @@ Benson asks before destructive actions such as deleting files, and it refuses to
 
 ## Privacy in one line
 
-Your speech is recognized on your computer and never leaves it; screenshots go only to the model provider whose key you entered, only when a task needs them, with passwords, keys and card numbers masked first.
+On desktop, speech is recognized on your computer and never leaves it; screenshots go only to the model provider whose key you entered, only when a task needs them, with passwords, keys and card numbers masked first. Android Mobile uses the speech-recognition service available on your device when you tap its microphone; that service may process audio according to its own provider and settings.
 
 API keys are stored only in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring (Secret Service: GNOME Keyring or KWallet). Password managers and any apps you block are never captured.
+
+### Android mobile companion
+
+The Android APK is a **chat-only companion**, not the desktop screen-control agent. It does not capture your screen, control apps, or listen in the background. It supports typed chat, optional speech-recognition input and spoken replies, using an OpenAI-compatible provider endpoint. Add your own HTTPS endpoint, model ID and API key in Settings. The key is encrypted with Android Keystore; the current conversation is memory-only. See [`android/README.md`](android/README.md) for installation, limitations and build steps. The installable debug APK is published as a GitHub Actions artifact by the Android Mobile workflow (not yet a signed Play Store release).
 
 ## How it differs from OpenAI's Skydive
 
@@ -135,7 +139,7 @@ On a Mac, releases from v0.5.12 on are signed with Benson's Apple Developer ID e
 
 ## Contributing
 
-Bug reports and pull requests are welcome. This repo holds all three apps: the Mac app (Swift) is at the root, the Windows app (C# / .NET 9) is in [`windows/`](windows/), and the Linux app (C# / .NET 9 with Avalonia) is in [`linux/`](linux/) and shares the Windows app's core. Each has its own CI, and one tag releases all three.
+Bug reports and pull requests are welcome. This repo holds the Mac app (Swift) at the root, the Windows app (C# / .NET 9) in [`windows/`](windows/), the Linux app (C# / .NET 9 with Avalonia) in [`linux/`](linux/), and a chat-only Android companion in [`android/`](android/) that shares no desktop automation code. The desktop apps share one release workflow; Android has a separate APK build workflow.
 
 ## Build from source
 
@@ -185,6 +189,16 @@ dotnet test src/Benson.Linux.Tests/Benson.Linux.Tests.csproj
 ```
 
 More options, including the one-shot `benson --run` mode for scripts and benchmarks, are in the [Linux README](linux/README.md#build-from-source).
+
+### Android
+
+Requires JDK 17 and Android SDK Platform 35. Build the phone-sized chat companion APK from `android/`:
+
+```sh
+gradle assembleDebug
+```
+
+The installable APK is `android/app/build/outputs/apk/debug/app-debug.apk`. See the [Android README](android/README.md) for device setup and its mobile-only feature limits.
 
 ## Under the hood
 
