@@ -39,7 +39,7 @@ jobs:
           gradle -p android :app:assembleDebug --no-daemon --stacktrace > "$RUNNER_TEMP/android-build.log" 2>&1
           result=$?
           if [ "$result" -ne 0 ]; then
-            details=$(grep -iE '(^e: | error:|error|failed|exception|not found|not defined|invalid|requires|could not)' "$RUNNER_TEMP/android-build.log" | tail -n 12 | tr '\n' ' ')
+            details=$(grep -E '(e: |\.kt:[0-9]+:|^FAILURE:|^> Task)' "$RUNNER_TEMP/android-build.log" | tail -n 25 | tr '\n' ' ')
             echo "::error title=Gradle build diagnostics::$details"
             tail -n 4 "$RUNNER_TEMP/android-build.log"
           else
