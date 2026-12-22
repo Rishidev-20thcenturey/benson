@@ -39,9 +39,10 @@ jobs:
           gradle -p android :app:assembleDebug --no-daemon --stacktrace > "$RUNNER_TEMP/android-build.log" 2>&1
           result=$?
           if [ "$result" -ne 0 ]; then
-            tail -n 35 "$RUNNER_TEMP/android-build.log" | while IFS= read -r line; do
+            grep -E '(^e: | error:|^FAILURE:|^> Task|^Execution failed|^Caused by:|^\* What went wrong:)' "$RUNNER_TEMP/android-build.log" | tail -n 35 | while IFS= read -r line; do
               echo "::error::$line"
             done
+            tail -n 8 "$RUNNER_TEMP/android-build.log"
           else
             tail -n 20 "$RUNNER_TEMP/android-build.log"
           fi
