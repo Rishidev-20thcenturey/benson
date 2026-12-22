@@ -33,7 +33,19 @@ jobs:
         with:
           gradle-version: "8.9"
       - name: Build installable debug APK
-        run: gradle -p android :app:assembleDebug --no-daemon
+        shell: bash
+        run: |
+          set +e
+          gradle -p android :app:assembleDebug --no-daemon --stacktrace > "$RUNNER_TEMP/android-build.log" 2>&1
+          result=$?
+          if [ "$result" -ne 0 ]; then
+            tail -n 35 "$RUNNER_TEMP/android-build.log" | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          else
+            tail -n 20 "$RUNNER_TEMP/android-build.log"
+          fi
+          exit "$result"
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
