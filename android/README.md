@@ -1,14 +1,18 @@
 # Benson Mobile for Android
 
-This is a small, touch-friendly Android chat companion for Benson. It is a separate mobile client, not a port of the desktop screen-control agent: Android Mobile has **no screen capture, accessibility service, device-control, or background microphone access**. It sends typed messages (or dictated text) to an OpenAI-compatible chat-completions endpoint and displays the answer. Voice input uses the speech-recognition service available on the device; voice replies use Android text-to-speech.
+Benson Mobile is an Android screen agent with a touch-friendly chat UI. It uses an OpenAI-compatible vision/chat endpoint, Android screen sharing, and an Android Accessibility service to inspect and act on the device. It supports screen-aware conversations, opening apps and HTTPS links, tapping visible controls or normalized coordinates, typing ordinary text into non-password fields, scrolling, Back/Home/Recents, spoken input, and spoken replies. Actions are planned in short observe/act cycles and stop after a small per-request limit.
+
+Android cannot provide a byte-for-byte port of the desktop product. It does not run AppleScript or shell commands, cannot use macOS/Windows/Linux window or keychain APIs, and cannot keep desktop-style passive listening in the background. Android gates screen capture behind a system consent prompt for each session; Accessibility must be explicitly enabled in Settings. UI elements and protected system surfaces that Android does not expose may be unavailable.
 
 ## Install / use
 
 1. Build and install the debug APK from Android Studio, or download the `benson-mobile-debug-apk` artifact from the Android Mobile workflow after it completes.
-2. Open **Settings** in the app. Enter an HTTPS OpenAI-compatible base URL, model ID, and API key. The default URL is `https://api.openai.com/v1` and the default model is `gpt-4o-mini`; both are editable.
-3. Chat by typing or tapping the microphone. The first voice-input use asks for microphone permission.
+2. In **Settings**, enter an HTTPS OpenAI-compatible base URL, model ID, and API key. Defaults are `https://api.openai.com/v1` and `gpt-4o-mini`; both are editable. Choose a model/endpoint that accepts image input for screen-aware tasks.
+3. Tap **Enable control** and enable Benson Mobile under Android Accessibility settings.
+4. Tap **Share screen** and approve Android's system capture dialog. Android then displays a persistent screen-sharing notification; tap Stop there or in the app when finished.
+5. Ask Benson to help with the screen. Use typing or tap the microphone for dictated input.
 
-The key is encrypted with AES-GCM and an Android Keystore key. It is not included in chat data or logs and is sent only in the HTTPS Authorization header to the configured endpoint. Do not point it at an endpoint you do not trust. The app keeps the current conversation in memory only; it is not stored to disk. Use **New chat** to clear it sooner. Provider requests contain the system message and conversation turns needed to answer. AI output may be inaccurate.
+The app explains that screen images and visible accessibility text are sent to the configured provider before asking Android to share the screen. Password fields exposed by Android are omitted from the accessibility text and blacked out in screenshots; known password-manager, authenticator and wallet apps are blocked. The API key is encrypted with AES-GCM and an Android Keystore key, and is sent only in the HTTPS Authorization header to the endpoint you chose. Chat history is memory-only. Use **New chat** to clear it sooner. Review each action; high-impact actions and coordinate-only taps ask for approval. Never use an untrusted API endpoint. AI output may be inaccurate, and mobile app actions are inherently more limited than the desktop builds.
 
 ## Build
 

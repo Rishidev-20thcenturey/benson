@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/a097c641-787c-4eeb-92fe-eb5b4cdb278a
 
 ## Install
 
-Desktop releases have all three desktop apps: one zip for the Mac, one zip for each kind of Windows PC, and one archive for each kind of Linux PC. An Android chat companion is also available as an APK artifact from the Android Mobile workflow; see [`android/`](android/) for its scope and build instructions.
+Desktop releases have all three desktop apps: one zip for the Mac, one zip for each kind of Windows PC, and one archive for each kind of Linux PC. An Android screen agent is also available as an APK artifact from the Android Mobile workflow; see [`android/`](android/) for its Android-specific permissions, capabilities and build instructions.
 
 ### Mac
 
@@ -111,7 +111,7 @@ API keys are stored only in the macOS Keychain, Windows Credential Manager or th
 
 ### Android mobile companion
 
-The Android APK is a **chat-only companion**, not the desktop screen-control agent. It does not capture your screen, control apps, or listen in the background. It supports typed chat, optional speech-recognition input and spoken replies, using an OpenAI-compatible provider endpoint. Add your own HTTPS endpoint, model ID and API key in Settings. The key is encrypted with Android Keystore; the current conversation is memory-only. See [`android/README.md`](android/README.md) for installation, limitations and build steps. The installable debug APK is published as a GitHub Actions artifact by the Android Mobile workflow (not yet a signed Play Store release).
+The Android APK is a **mobile screen agent**, using Android screen sharing and the Accessibility service for user-approved screen-aware help, taps, typing in non-password fields, scrolling and app launches. Android requires explicit user enablement and cannot provide all desktop OS-specific features; see [`android/README.md`](android/README.md) for details. It uses your HTTPS OpenAI-compatible endpoint, encrypts the API key with Android Keystore, and keeps chat history in memory only. The installable debug APK is published as a GitHub Actions artifact by the Android Mobile workflow (not yet a signed Play Store release).
 
 ## How it differs from OpenAI's Skydive
 
@@ -139,7 +139,7 @@ On a Mac, releases from v0.5.12 on are signed with Benson's Apple Developer ID e
 
 ## Contributing
 
-Bug reports and pull requests are welcome. This repo holds the Mac app (Swift) at the root, the Windows app (C# / .NET 9) in [`windows/`](windows/), the Linux app (C# / .NET 9 with Avalonia) in [`linux/`](linux/), and a chat-only Android companion in [`android/`](android/) that shares no desktop automation code. The desktop apps share one release workflow; Android has a separate APK build workflow.
+Bug reports and pull requests are welcome. This repo holds the Mac app (Swift) at the root, the Windows app (C# / .NET 9) in [`windows/`](windows/), the Linux app (C# / .NET 9 with Avalonia) in [`linux/`](linux/), and an Android screen agent in [`android/`](android/) that uses Android-native accessibility and screen-sharing APIs. The desktop apps share one release workflow; Android has a separate APK build workflow.
 
 ## Build from source
 

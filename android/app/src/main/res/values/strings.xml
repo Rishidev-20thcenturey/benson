@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Benson Mobile</string>
+    <string name="accessibility_service_description">Lets Benson read the visible accessibility labels and perform actions you ask for, such as tapping, typing, and scrolling. It does not run while the service is disabled. Screen images require a separate Android screen-sharing approval.</string>
+</resources>
