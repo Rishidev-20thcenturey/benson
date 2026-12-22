@@ -32,6 +32,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+      - name: Run Android agent policy tests
+        run: gradle -p android :app:testDebugUnitTest --no-daemon
       - name: Build installable debug APK
         shell: bash
         run: |
