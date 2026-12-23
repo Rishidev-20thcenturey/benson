@@ -3,81 +3,119 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rishi Raj DEV · ML engineer and game developer</title>
+<title>Rishi Raj DEV · Machine learning engineer and game developer</title>
 <meta name="description" content="Rishi Raj DEV works in computer science, on machine learning engineering and game development. Email rishirajc406@gmail.com to work together.">
-<meta name="theme-color" content="#12305c">
+<meta name="theme-color" content="#0b1f42">
 <meta property="og:title" content="Rishi Raj DEV">
-<meta property="og:description" content="Machine learning engineering and game development.">
+<meta property="og:description" content="Machine learning engineer and game developer.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://rishi-raj-dev.vercel.app/">
+<meta property="og:image" content="https://rishi-raj-dev.vercel.app/assets/share.jpg">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="assets/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header class="hero">
-  <div class="hero-copy">
-    <h1><span>Rishi</span> <span>Raj DEV</span></h1>
-    <p class="lead">I work in computer science, on machine learning engineering and game development.</p>
-    <div class="actions">
-      <a class="btn" href="mailto:rishirajc406@gmail.com">Email me</a>
-      <a class="link" href="https://github.com/Rishidev-20thcenturey">GitHub</a>
-    </div>
-  </div>
-  <figure>
-    <img src="assets/ray-ocean.webp" width="512" height="512" alt="A rough, painterly blue seascape">
-    <figcaption>“Stormy ocean waves”, made by an image model I trained.</figcaption>
-  </figure>
-</header>
+<a class="skip" href="#ai">Skip to my work</a>
+<canvas id="paint" aria-hidden="true"></canvas>
 
-<main class="wrap">
-  <section>
-    <h2>Machine learning</h2>
-    <div class="cards">
-      <article>
-        <div class="mosaic">
-          <img src="assets/ray-dunes.webp" width="512" height="512" loading="lazy" alt="Generated image: golden hour desert dunes">
-          <img src="assets/ray-glacier.webp" width="512" height="512" loading="lazy" alt="Generated image: arctic glacier">
-          <img src="assets/ray-autumn.webp" width="512" height="512" loading="lazy" alt="Generated image: autumn forest">
-          <img src="assets/ray-watercolor.webp" width="512" height="512" loading="lazy" alt="Generated image: dreamy abstract watercolor">
+<nav aria-label="Main">
+  <a href="#ai">AI work</a>
+  <a href="#games">Games</a>
+  <a class="last" href="mailto:rishirajc406@gmail.com">Email me</a>
+</nav>
+
+<main>
+  <section class="hero" data-scenes="ocean">
+    <div class="pin">
+      <img class="still" src="assets/ray-ocean.webp" width="512" height="512" alt="A painterly blue seascape made by RAY-IMAGE">
+      <div class="copy">
+        <h1>Rishi Raj DEV</h1>
+        <div class="under">
+          <p class="lead">Machine learning engineer and game developer.</p>
+          <p class="hint">Move through the paint. My AI made the picture.</p>
         </div>
-        <h3>RAY-IMAGE</h3>
-        <p>A text-to-image model I’m building from scratch and training on free Kaggle GPUs. It’s still in progress.</p>
-        <p><a href="https://github.com/Rishidev-20thcenturey/rustes-generative-ai">See the code</a></p>
-      </article>
-      <article>
-        <img class="companion" src="assets/companion.webp" width="1200" height="1500" loading="lazy" alt="A 3D anime character standing in a cosy bedroom">
-        <h3>Live Anime AI Companion</h3>
-        <p>A 3D character you can talk to in your browser. She listens and answers out loud.</p>
-        <p><a href="https://live-anime-ai-waifu.ai.studio/">Try it</a> <a href="https://github.com/Rishidev-20thcenturey/AI-WIFU-">See the code</a></p>
-      </article>
+      </div>
     </div>
   </section>
 
-  <section>
-    <h2>Game development</h2>
-    <div class="cards">
-      <article>
-        <img src="assets/hanami-drift.webp" width="1200" height="675" loading="lazy" alt="A rally car driving past cherry blossoms, with touch controls on screen">
-        <h3>Hanami Drift</h3>
-        <p>A Godot rally game for Android with touch controls, based on the open-source Sakura Rally by Summer Engine.</p>
-        <p><a href="https://github.com/Rishidev-20thcenturey/Game-development-3rd-party-/tree/main/games/sakura-rally">See the project</a></p>
-      </article>
-      <article>
-        <img src="assets/turbo-kart.webp" width="844" height="390" loading="lazy" alt="Karts on the starting grid, with touch controls on screen">
-        <h3>Turbo Kart Rally</h3>
-        <p>An open-source kart racer by bridge-mind that I packaged as an Android app. It works offline.</p>
-        <p><a href="https://github.com/Rishidev-20thcenturey/Game-development-3rd-party-/tree/main/games/turbo-kart-rally">See the project</a></p>
-      </article>
+  <section class="noise" data-scenes="noise">
+    <div class="pin">
+      <div class="copy">
+        <h2>Every image starts as noise.</h2>
+        <p class="lead">I’m training a model to find the way back.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="ray" id="ai" data-scenes="dunes glacier autumn watercolor">
+    <div class="pin">
+      <img class="still" src="assets/ray-dunes.webp" width="512" height="512" loading="lazy" alt="Desert dunes in rust and gold, made by RAY-IMAGE">
+      <div class="copy">
+        <h2>RAY-IMAGE</h2>
+        <p class="lead">My own text-to-image model, built from scratch and trained on free Kaggle GPUs. The newest version has about 482&nbsp;million parameters.</p>
+        <ul class="steps" aria-label="Prompts the model painted">
+          <li><button type="button" data-go="dunes">golden hour desert dunes</button></li>
+          <li><button type="button" data-go="glacier">arctic glacier</button></li>
+          <li><button type="button" data-go="autumn">autumn forest</button></li>
+          <li><button type="button" data-go="watercolor">dreamy abstract watercolor</button></li>
+        </ul>
+        <p class="small">These are real outputs from version 3<span class="hint">, redrawn here as brush strokes</span>. The model is still learning.</p>
+        <p class="links"><a href="https://github.com/Rishidev-20thcenturey/rustes-generative-ai">See the code</a> <a href="https://huggingface.co/Rishix500">Models on Hugging Face</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="companion" data-scenes="companion">
+    <div class="pin">
+      <img class="still" src="assets/companion.webp" width="1200" height="1611" loading="lazy" alt="A 3D anime character with white hair standing in a cosy bedroom">
+      <div class="copy">
+        <h2>Live Anime AI Companion</h2>
+        <p class="lead">A 3D character you can talk to in your browser. She listens, and answers out loud.</p>
+        <p class="links"><a class="btn" href="https://live-anime-ai-waifu.ai.studio/">Talk to her</a> <a href="https://github.com/Rishidev-20thcenturey/AI-WIFU-">See the code</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="hanami" id="games" data-scenes="spring maple">
+    <div class="pin">
+      <img class="still" src="assets/hanami-spring.webp" width="1600" height="900" loading="lazy" alt="A white rally car driving past pink cherry trees">
+      <div class="copy">
+        <h2>Hanami Drift</h2>
+        <p class="lead">A rally through the mountains of Japan, on Android with touch controls. Based on the open-source Sakura Rally by Summer Engine.</p>
+        <ul class="steps row" aria-label="Seasons">
+          <li><button type="button" data-go="spring">Spring</button></li>
+          <li><button type="button" data-go="maple">Autumn</button></li>
+        </ul>
+        <p class="links"><a class="btn" href="https://github.com/Rishidev-20thcenturey/Game-development-3rd-party-/tree/main/games/sakura-rally">See the game</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="kart" data-scenes="kart">
+    <div class="pin">
+      <img class="still" src="assets/turbo-kart.webp" width="1280" height="674" loading="lazy" alt="Karts racing on a colourful track">
+      <div class="copy">
+        <h2>Turbo Kart Rally</h2>
+        <p class="lead">An open-source kart racer by <span class="keep">bridge-mind</span> that I packaged as an Android app. It’s under 1 MB and works offline.</p>
+        <p class="links"><a class="btn" href="https://github.com/Rishidev-20thcenturey/Game-development-3rd-party-/raw/main/downloads/TurboKartRally-v1.0.0.apk">Download for Android</a> <a href="https://github.com/Rishidev-20thcenturey/Game-development-3rd-party-/tree/main/games/turbo-kart-rally">See the code</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="contact" id="contact" data-scenes="forest">
+    <div class="pin">
+      <img class="still" src="assets/ray-forest.webp" width="512" height="512" loading="lazy" alt="A dense green forest made by RAY-IMAGE">
+      <div class="copy">
+        <h2>Let’s make something together.</h2>
+        <p class="lead">A job, an internship, research or a game. Tell me what you have in mind.</p>
+        <p class="mail"><a href="mailto:rishirajc406@gmail.com">rishirajc406@gmail.com</a> <button id="copy" type="button" hidden>Copy</button> <span id="copied" role="status"></span></p>
+        <p class="links"><a href="https://github.com/Rishidev-20thcenturey">GitHub</a> <a href="https://huggingface.co/Rishix500">Hugging Face</a></p>
+      </div>
     </div>
   </section>
 </main>
-
-<footer>
-  <div class="wrap">
-    <h2>Want to work together?</h2>
-    <p class="lead">Send me an email.</p>
-    <p><a class="mail" href="mailto:rishirajc406@gmail.com">rishirajc406@gmail.com</a></p>
-  </div>
-</footer>
+<script src="script.js"></script>
 </body>
 </html>
